@@ -79,18 +79,22 @@ Tailworker resolves the approved machine and transfers images; the kit installs
 rootless Quadlet units pinned to their image IDs. The runner starts at boot and
 starts its compute; with MODEL_EGRESS=1, compute starts its smokescreen guard
 first. The optional EGRESS_ROLE (`model`, the default, or `llm`) picks the guard's
-allowlist role for compute; any other value is refused at install. Each unit
-restarts after a failure, and compute after any exit, so one that fails at boot
-holds no other down. A compute restart leaves its runner running, and the runner
-takes no job while its compute is not ready. A runner stopped at its boot gate
-exits cleanly, and one stopped mid-job releases the job as `interrupted`.
-`NAME` isolates each application's containers, networks, volumes and credentials,
-so applications can share a machine.
+allowlist role for compute; any other value is refused at install. The `llm` role
+admits the model API hosts `api.anthropic.com`, `api.openai.com` and
+`generativelanguage.googleapis.com`, each deletable from `deploy/smokescreen/allowlist.yaml`
+when its vendor is unused. Each unit restarts after a failure, and compute after any
+exit, so one that fails at boot holds no other down. A compute restart leaves its
+runner running, and the runner takes no job while its compute is not ready. A runner
+stopped at its boot gate exits cleanly, and one stopped mid-job releases the job as
+`interrupted`. `NAME` isolates each application's containers, networks, volumes and
+credentials, so applications can share a machine.
 The worker creates its own seed. Only its public key and the application's signed
 capability cross SSH; compute never mounts the runner credential. Optional
 `--secret NAME FILE` copies an owned mode-0600 provider secret into a namespaced
-Podman secret. Public settings contain secret references, never their contents.
-Compute keeps its root read-only; ephemeral `/run` supplies secret mountpoints.
+Podman secret. Public settings contain secret references, never their contents: each
+COMPUTE_SECRETS entry is `name[,target=PATH]`, and the kit mounts it as a file owned by
+compute's user (1000:1000) with mode 0400. A profile cannot choose a secret's type, owner
+or mode. Compute keeps its root read-only; ephemeral `/run` supplies secret mountpoints.
 
 Apply validates settings, drains admission without cancelling current work, waits
 for clean runner exit, installs reviewed units and requires a fresh healthy heartbeat.
@@ -124,8 +128,8 @@ The e2e tests run the `pep` and `signer` in `auth/target/debug` and skip when th
 missing, so build them first: a stale build tests old code.
 
 The Rust PEP is the only credential-verification engine. Backends receive verified
-identity and never parse credentials. Model and ingest egress use separate source-network
-roles; unknown roles are denied. The priced-work cap defaults to `$0.00`.
+identity and never parse credentials. Model, llm and ingest egress use separate
+source-network roles; unknown roles are denied. The priced-work cap defaults to `$0.00`.
 
 The PEP stops on SIGTERM or SIGINT. It stops accepting, closes each keep-alive connection
 that is waiting for its next request, lets the requests in flight finish, and exits 0

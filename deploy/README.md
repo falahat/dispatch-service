@@ -35,7 +35,9 @@ Add `--runner REVIEWED_BINARY` for an owner-reviewed command executor;
 HTTP compute instead declares its pinned runner/compute images. Public settings
 and supported fields are documented in the [README](../README.md#add-a-worker).
 No shell code or secret values belong in APP.env. Optional `--secret NAME FILE`
-installs an owned mode-0600 provider secret only for HTTP compute.
+installs an owned mode-0600 provider secret only for HTTP compute. Each COMPUTE_SECRETS
+entry is `name[,target=PATH]`; the kit mounts it as a file owned by compute's user
+(1000:1000) with mode 0400, and a profile cannot choose a secret's type, owner or mode.
 
 Installation starts nothing and refuses active application units. Enrollment
 creates a unique worker credential, signs only its public key through standard

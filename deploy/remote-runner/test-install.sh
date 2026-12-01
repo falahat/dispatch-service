@@ -110,6 +110,19 @@ grep -Fx 'Exec="--public" "value"' "$units/first-compute.container"
 grep -Fx 'Internal=true' "$units/first-model.network"
 test -f "$HOME/.config/plane-runners/first/smokescreen/allowlist.yaml"
 test -f "$HOME/.config/plane-runners/first/smokescreen/config.yaml"
+for role in model llm; do
+    sed "/^EGRESS_ROLE=/d" "$temporary/runner.env" >"$temporary/role.env"
+    test "$role" = model || printf 'EGRESS_ROLE=%s
+' "$role" >>"$temporary/role.env"
+    bash "$here/install.sh" --env "$temporary/role.env" --machine owned --secret provider "$temporary/provider"
+    grep -Fx "Environment=SMOKESCREEN_ROLE_NETS=172.30.0.0/24=$role" "$units/first-smokescreen.container"
+done
+for role in ingest default Model llm,model '' ' llm'; do
+    printf 'EGRESS_ROLE="%s"
+' "$role" | cat "$temporary/runner.env" - >"$temporary/role.env"
+    if bash "$here/install.sh" --env "$temporary/role.env" --machine owned --secret provider "$temporary/provider"; then exit 1; fi
+done
+bash "$here/install.sh" --env "$temporary/runner.env" --machine owned --secret provider "$temporary/provider"
 cmp "$temporary/second.saved" "$units/second-runner.container"
 bash "$here/enroll.sh" --name first --machine owned --signer 'printf signed-fixture' --lanes embed --note fixture
 test "$(<"$HOME/started")" = first-runner.service

@@ -1,5 +1,5 @@
 # Source-network roles have separate policies. `model` is an exact host allowlist for
-# compute downloads. `ingest` accepts arbitrary public podcast hosts; config.yaml still
+# compute downloads. `llm` reaches the one language-model API host. `ingest` accepts arbitrary public podcast hosts; config.yaml still
 # rejects private, local, metadata, link-local, and CGNAT addresses on every connection.
 ---
 version: v1
@@ -18,6 +18,12 @@ services:
       - "transfer.xethub.hf.co"
       - "download.pytorch.org"
       - "raw.githubusercontent.com"
+
+  - name: llm
+    project: easypod
+    action: enforce
+    allowed_domains:
+      - "api.anthropic.com"
 
   - name: ingest
     project: easypod

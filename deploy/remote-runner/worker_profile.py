@@ -2,6 +2,10 @@
 
 import ipaddress, json, pathlib, re, shlex, shutil, sys
 
+# The compute roles deploy/smokescreen/allowlist.yaml defines; `ingest` and the default
+# role never belong to a worker's compute.
+EGRESS_ROLES = ("model", "llm")
+
 
 def render(source, environment, stage, native):
     config = {}
@@ -47,6 +51,7 @@ def render(source, environment, stage, native):
         else {
             "SMOKESCREEN_IMAGE",
             "MODEL_SUBNET",
+            "EGRESS_ROLE",
             "COMPUTE_ENV",
             "COMPUTE_SECRETS",
             "COMPUTE_ARGS",
@@ -150,9 +155,13 @@ def render(source, environment, stage, native):
         raise ValueError("invalid plane address or lane names")
     if config["GPU"] not in ("0", "1") or config["MODEL_EGRESS"] not in ("0", "1"):
         raise ValueError("GPU and MODEL_EGRESS must be 0 or 1")
+    config.setdefault("EGRESS_ROLE", "model")
+    if config["EGRESS_ROLE"] not in EGRESS_ROLES:
+        raise ValueError("EGRESS_ROLE is one of " + ", ".join(EGRESS_ROLES))
     if config["MODEL_EGRESS"] == "0":
         config.pop("SMOKESCREEN_IMAGE", None)
         config.pop("MODEL_SUBNET", None)
+        config.pop("EGRESS_ROLE")
     config.setdefault("RUNNER_NODE", config["NAME"] + "-%H")
     options = []
     if config["GPU"] == "1":

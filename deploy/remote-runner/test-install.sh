@@ -107,6 +107,15 @@ done
 sed -n '/^\[Service\]$/,/^$/p' "$units/first-compute.container" | grep -Fx 'Restart=always'
 if grep -E '^(Requires|RequiredBy|BindsTo|PartOf)=' "$units"/first-*.container; then exit 1; fi
 grep -Fx 'Exec="--public" "value"' "$units/first-compute.container"
+# Podman's default secret mount is root-owned 0444; the kit mounts each for compute's user alone.
+grep -Fx 'Secret=first-provider,target=provider,type=mount,uid=1000,gid=1000,mode=0400' "$units/first-compute.container"
+test "$(grep -c '^Secret=' "$units/first-compute.container")" = 1
+for secrets in first-provider,mode=0444 first-provider,uid=0 first-provider,type=env \
+    first-provider,target=provider,mode=0444 First-provider first-provider,target=provider,; do
+    sed '/^COMPUTE_SECRETS=/d' "$temporary/runner.env" >"$temporary/secrets.env"
+    printf 'COMPUTE_SECRETS="%s"\n' "$secrets" >>"$temporary/secrets.env"
+    if bash "$here/install.sh" --env "$temporary/secrets.env" --machine owned --secret provider "$temporary/provider"; then exit 1; fi
+done
 grep -Fx 'Internal=true' "$units/first-model.network"
 test -f "$HOME/.config/plane-runners/first/smokescreen/allowlist.yaml"
 test -f "$HOME/.config/plane-runners/first/smokescreen/config.yaml"

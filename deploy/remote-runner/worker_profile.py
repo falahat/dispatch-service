@@ -6,6 +6,10 @@ import ipaddress, json, pathlib, re, shlex, shutil, sys
 # role never belong to a worker's compute.
 EGRESS_ROLES = ("model", "llm")
 
+# Podman mounts a secret root-owned with mode 0444 unless told otherwise; every compute
+# secret is a file only plane-compute.container's User=1000/Group=1000 can read.
+SECRET_MOUNT = ",type=mount,uid=1000,gid=1000,mode=0400"
+
 
 def render(source, environment, stage, native):
     config = {}
@@ -189,11 +193,11 @@ def render(source, environment, stage, native):
             raise ValueError("COMPUTE_ENV contains public KEY=value settings only")
         options.append("Environment=" + json.dumps(value))
     for value in shlex.split(config.get("COMPUTE_SECRETS", "")):
-        if not re.fullmatch(r"[A-Za-z0-9_.=,/-]+", value):
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*(?:,target=[A-Za-z0-9_./-]+)?", value):
             raise ValueError(
-                "COMPUTE_SECRETS contains Podman secret names and mount options only"
+                "COMPUTE_SECRETS contains Podman secret names, each with an optional target"
             )
-        options.append("Secret=" + value)
+        options.append("Secret=" + value + SECRET_MOUNT)
     if config.get("COMPUTE_ARGS"):
         options.append(
             "Exec="

@@ -1,5 +1,6 @@
 # Source-network roles have separate policies. `model` is an exact host allowlist for
-# compute downloads. `llm` reaches the one language-model API host. `ingest` accepts arbitrary public podcast hosts; config.yaml still
+# compute downloads. `llm` is an exact host allowlist for the language-model APIs.
+# `ingest` accepts arbitrary public podcast hosts; config.yaml still
 # rejects private, local, metadata, link-local, and CGNAT addresses on every connection.
 ---
 version: v1
@@ -23,7 +24,9 @@ services:
     project: easypod
     action: enforce
     allowed_domains:
-      - "api.anthropic.com"
+      - "api.anthropic.com"  # Anthropic; may be deleted when no recipe uses Anthropic
+      - "api.openai.com"  # OpenAI; may be deleted when no recipe uses OpenAI
+      - "generativelanguage.googleapis.com"  # Google; may be deleted when no recipe uses Google
 
   - name: ingest
     project: easypod

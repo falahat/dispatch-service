@@ -40,6 +40,16 @@ def command(argv, **kwargs):
     return subprocess.run(argv, check=True, text=True, **kwargs)
 
 
+def loaded(unit):
+    """Whether systemd knows ``unit``. A worker whose unit files were removed has nothing
+    left to stop, and the install that follows the drain puts its units back."""
+    shown = command(
+        ["systemctl", "--user", "show", unit, "--property=LoadState", "--value"],
+        capture_output=True,
+    )
+    return shown.stdout.strip() == "loaded"
+
+
 def image_id(value):
     digest = value.strip().removeprefix("sha256:")
     if not re.fullmatch("[0-9a-f]{64}", digest):
@@ -86,9 +96,12 @@ def worker_state(name, action):
             {"runner_id": identity, "unit": unit, "state": fields["ActiveState"]}
         )
     if action == "settle" and not native:
-        command(["systemctl", "--user", "stop", f"{name}-compute.service"])
+        units = [f"{name}-compute.service"]
         if "SMOKESCREEN_IMAGE" in profile:
-            command(["systemctl", "--user", "stop", f"{name}-smokescreen.service"])
+            units.append(f"{name}-smokescreen.service")
+        for unit in units:
+            if loaded(unit):
+                command(["systemctl", "--user", "stop", unit])
     images = {}
     if action == "inspect" and not native:
         for role in ("runner", "compute", "smokescreen"):

@@ -103,6 +103,8 @@ model warmup until cancelled, without a startup deadline. Private tailnet access
 authenticated runner/CAS doors must already be configured. No machine is provisioned
 and no cloud API is called. `bash deploy/remote-runner/test-install.sh` checks setup,
 update and their refusals without starting services or using real credentials.
+`bash deploy/remote-runner/test-worker.sh` checks the drain check before an update,
+a worker whose unit files were removed included.
 
 ## Gates
 
@@ -112,6 +114,7 @@ go test ./...
 (cd deploy/smokescreen && go test ./...)
 cargo test --manifest-path auth/Cargo.toml
 bash deploy/remote-runner/test-install.sh
+bash deploy/remote-runner/test-worker.sh
 bash deploy/remote-runner/test-ssh-exec.sh
 ```
 

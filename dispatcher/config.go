@@ -55,6 +55,10 @@ type LaneConfig struct {
 	// PersistingWatermark: count(PERSISTING) beyond this pauses leasing on the
 	// lane until the app drains its inbox (backpressure).
 	PersistingWatermark int `toml:"persisting_watermark"`
+	// CostUSDPerHour, a decimal-as-string, prices the lane's compute by the wall
+	// time of each attempt (claim to complete/fail) and books it as spend. Empty
+	// = unmetered (free machines, or priced by a per-job estimate instead).
+	CostUSDPerHour string `toml:"cost_usd_per_hour"`
 }
 
 // BudgetConfig is the cost gate. CapUSD is a decimal-as-string; $0 is the
@@ -144,6 +148,14 @@ func (c Config) Validate() error {
 	}
 	if _, err := parseUSD(c.Budget.CapUSD); err != nil {
 		return fmt.Errorf("config: budget.cap_usd: %w", err)
+	}
+	for name, lc := range c.Lanes {
+		if _, err := parseUSD(lc.CostUSDPerHour); err != nil {
+			return fmt.Errorf("config: lanes.%s.cost_usd_per_hour: %w", name, err)
+		}
+	}
+	if _, err := parseUSD(c.DefaultLane.CostUSDPerHour); err != nil {
+		return fmt.Errorf("config: default_lane.cost_usd_per_hour: %w", err)
 	}
 	return nil
 }

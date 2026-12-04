@@ -20,6 +20,7 @@ func testConfig() Config {
 	c.Lanes = map[string]LaneConfig{
 		"transcribe": {Concurrency: 1, PersistingWatermark: 2},
 		"embed":      {Concurrency: 4, PersistingWatermark: 64},
+		"cloud":      {Concurrency: 2, PersistingWatermark: 8, CostUSDPerHour: "1.42"},
 	}
 	c.DefaultLane = LaneConfig{Concurrency: 0, PersistingWatermark: 8}
 	return c
@@ -647,6 +648,48 @@ func TestCostGate(t *testing.T) {
 	}
 }
 
+func TestMeteredLaneBooksWallTime(t *testing.T) {
+	d, clk := newTestDispatcher(t)
+	hello(t, d, "R1", "cloud")
+	inv := invAddr("metered")
+	if _, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{JobKey: "e", Lane: "cloud", InvocationAddress: invAddr("e"), CostEstimateUSD: "1.00"}}}); werr == nil || werr.Code != wire.CodeInvalid {
+		t.Fatalf("estimate on a metered lane should be invalid, got %v", werr)
+	}
+	pol := &wire.Policy{MaxAttempts: intptr(2)}
+	id := enqueueOne(t, d, "m", "cloud", inv, pol)
+
+	// A failed 30-minute attempt costs $0.71, then a 90-minute success $2.13.
+	g, _ := leaseOne(t, d, "R1", "cloud")
+	clk.Advance(30 * 60 * 1000)
+	if werr := d.Fail("R1", wire.Fail{LeaseID: g.Lease.LeaseID, JobID: id, Attempt: 1, ErrorClass: wire.ClassNetwork}); werr != nil {
+		t.Fatalf("fail: %v", werr)
+	}
+	job, _ := d.GetJob(id)
+	clk.Set(job.NextAttemptAt + 1)
+	hello(t, d, "R1", "cloud") // a runner silent for long is granted nothing (D20)
+	g, _ = leaseOne(t, d, "R1", "cloud")
+	if g == nil {
+		t.Fatalf("expected retry grant")
+	}
+	clk.Advance(90 * 60 * 1000)
+	if werr := d.Complete("R1", wire.Complete{LeaseID: g.Lease.LeaseID, JobID: id, Attempt: 2, ActionResult: sampleResult(inv)}); werr != nil {
+		t.Fatalf("complete: %v", werr)
+	}
+	if werr := d.Complete("R1", wire.Complete{LeaseID: g.Lease.LeaseID, JobID: id, Attempt: 2, ActionResult: sampleResult(inv)}); werr != nil {
+		t.Fatalf("replay: %v", werr)
+	}
+	b, _ := d.Budget()
+	if b.SpentUSD != "2.84" || b.ReservedUSD != "0.00" || len(b.Ledger) != 1 || b.Ledger[0].CostUSD != "2.84" {
+		t.Fatalf("budget = %+v, want spent 2.84 on one ledger item", b)
+	}
+	if werr := d.Ack(wire.Ack{JobID: id, Disposition: wire.DispositionPersisted}); werr != nil {
+		t.Fatalf("ack: %v", werr)
+	}
+	if b, _ = d.Budget(); b.SpentUSD != "2.84" {
+		t.Fatalf("ack changed spend: %s", b.SpentUSD)
+	}
+}
+
 func TestCancelRunningAbandons(t *testing.T) {
 	d, _ := newTestDispatcher(t)
 	inv := invAddr("j")
@@ -696,5 +739,25 @@ func TestHeartbeatRenewsLease(t *testing.T) {
 	job, _ := d.GetJob(id)
 	if job.LeaseDeadlineTS <= orig {
 		t.Fatalf("lease not renewed: %d <= %d", job.LeaseDeadlineTS, orig)
+	}
+}
+
+func TestOpenStoreAddsMeteredColumnToOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE jobs DROP COLUMN metered_cents`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = OpenStore(path)
+	if err != nil {
+		t.Fatalf("reopen old schema: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(`SELECT metered_cents FROM jobs`); err != nil {
+		t.Fatalf("column missing after migrate: %v", err)
 	}
 }

@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   expected_wall_s       INTEGER NOT NULL DEFAULT 0,
   error_class_overrides TEXT NOT NULL DEFAULT '{}',
   cost_cents            INTEGER NOT NULL DEFAULT 0,
+  metered_cents         INTEGER NOT NULL DEFAULT 0,
   next_attempt_at       INTEGER NOT NULL DEFAULT 0,
   batch_scale           TEXT NOT NULL DEFAULT '',
   lease_id              TEXT,
@@ -185,6 +186,16 @@ CREATE TABLE IF NOT EXISTS approvals (
 func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
+	}
+	// Databases made before metering lack the column (CREATE IF NOT EXISTS skips them).
+	var have int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name='metered_cents'`).Scan(&have); err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	if have == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE jobs ADD COLUMN metered_cents INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("store: migrate: %w", err)
+		}
 	}
 	// Ensure the singleton budget row exists.
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO budget(id, cap_cents, reserved_cents, spent_cents) VALUES (1,0,0,0)`); err != nil {

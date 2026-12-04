@@ -166,7 +166,7 @@ func (d *Dispatcher) Budget() (wire.BudgetView, error) {
 		return wire.BudgetView{}, err
 	}
 	out := wire.BudgetView{CapUSD: Money(cap).String(), ReservedUSD: Money(reserved).String(), SpentUSD: Money(spent).String()}
-	rows, err := d.store.db.Query(`SELECT job_id, job_key, state, cost_cents FROM jobs WHERE cost_cents > 0 ORDER BY created_ts DESC LIMIT 200`)
+	rows, err := d.store.db.Query(`SELECT job_id, job_key, state, cost_cents + metered_cents FROM jobs WHERE cost_cents + metered_cents > 0 ORDER BY created_ts DESC LIMIT 200`)
 	if err != nil {
 		return wire.BudgetView{}, err
 	}

@@ -66,7 +66,7 @@ func (d *Dispatcher) Complete(runnerID string, req wire.Complete) *wire.Error {
 			if err := insertAttempt(tx, req.JobID, req.Attempt, runnerID, req.LeaseID, "complete", "", "", 0, now); err != nil {
 				return err
 			}
-			return nil
+			return d.meterAttempt(tx, job, req.LeaseID, now)
 		}
 
 		// Anything else is a stale/foreign leaseholder.
@@ -121,6 +121,10 @@ func (d *Dispatcher) Fail(runnerID string, req wire.Fail) *wire.Error {
 
 		now := d.now()
 		if err := insertAttempt(tx, req.JobID, req.Attempt, runnerID, req.LeaseID, "fail", string(req.ErrorClass), req.Message, 0, now); err != nil {
+			return err
+		}
+
+		if err := d.meterAttempt(tx, job, req.LeaseID, now); err != nil {
 			return err
 		}
 

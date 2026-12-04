@@ -70,6 +70,11 @@ func (d *Dispatcher) Enqueue(req wire.Enqueue) (wire.EnqueueResult, *wire.Error)
 				return errAbortBatch
 			}
 
+			if cost > 0 && d.laneRate(ej.Lane) > 0 {
+				budgetErr = &wire.Error{Code: wire.CodeInvalid, Message: fmt.Sprintf("enqueue: lane %q is metered by wall time; it takes no cost_estimate_usd", ej.Lane)}
+				return errAbortBatch
+			}
+
 			state := "QUEUED"
 			if cost > 0 {
 				ok, err := reserveBudget(tx, cost)
@@ -235,6 +240,38 @@ func releaseReservation(tx *sql.Tx, cost Money) error {
 		return nil
 	}
 	_, err := tx.Exec(`UPDATE budget SET reserved_cents=MAX(0, reserved_cents-?) WHERE id=1`, int64(cost))
+	return err
+}
+
+// laneRate is the lane's metered price in cents per hour (0 = unmetered). The
+// config is validated at boot, so the parse cannot fail here.
+func (d *Dispatcher) laneRate(lane string) Money {
+	rate, _ := parseUSD(d.cfg.Lane(lane).CostUSDPerHour)
+	return rate
+}
+
+// meterAttempt books the compute an attempt used on a metered lane: its server
+// wall time (claim to now) times the lane rate, rounded to the nearest cent. It
+// goes straight to spent: the machine ran whether or not the job succeeded, and
+// the cap's reservations never covered it. Retried attempts accumulate.
+func (d *Dispatcher) meterAttempt(tx *sql.Tx, job Job, leaseID string, now int64) error {
+	rate := d.laneRate(job.Lane)
+	if rate == 0 {
+		return nil
+	}
+	var claimed int64
+	if err := tx.QueryRow(
+		`SELECT started_ts FROM attempts WHERE job_id=? AND lease_id=? AND outcome='claimed'`,
+		job.JobID, leaseID).Scan(&claimed); err != nil {
+		return err
+	}
+	const msPerHour = 3600 * 1000
+	cost := (now-claimed)*int64(rate) + msPerHour/2
+	cost /= msPerHour
+	if _, err := tx.Exec(`UPDATE jobs SET metered_cents=metered_cents+? WHERE job_id=?`, cost, job.JobID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE budget SET spent_cents=spent_cents+? WHERE id=1`, cost)
 	return err
 }
 

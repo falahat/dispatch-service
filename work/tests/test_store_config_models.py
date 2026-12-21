@@ -329,3 +329,193 @@ def test_sync_models_manifest_directory(
     with pytest.raises(OSError, match="simulated swap failure"):
         sync_models(lock_path, dest_root, fetcher=_fetch_dir)
     assert (target_dir / "sub" / "weights.bin").read_bytes() == b"old-valid-data"
+
+
+def test_local_store_tiered_backing_dir_blobs_and_ac(tmp_path: Path) -> None:
+    from work import ActionRecord, Dir, File, LocalInProcExecutor, Provenance, stage, use_executor
+
+    @stage
+    def make_bundle(inp: File[None]) -> Dir[None]:
+        from work import output_dir
+
+        out = output_dir()
+        (out / "summary.txt").write_text(inp.path.read_text(encoding="utf-8") + ":done", "utf-8")
+        return Dir.from_path(out, filename="bundle")
+
+    shared = tmp_path / "gcs_shared"
+    scratch1 = tmp_path / "nvme_1"
+    scratch2 = tmp_path / "nvme_2"
+
+    store1 = LocalStore(scratch1, backing_dir=shared, identity_hex="dev1")
+    src = tmp_path / "raw.txt"
+    src.write_text("frame-data", encoding="utf-8")
+
+    # 1. Populate scratch1 with clean run -> mirrors blobs, manifest, and /ac/clean/<key>.json.
+    ex1 = LocalInProcExecutor(store1, dirty=False)
+    with use_executor(ex1):
+        out1 = make_bundle.run(File.from_path(src))
+    assert ex1.run_count_by_op[make_bundle.op] == 1
+    assert out1.ref is not None
+    assert list(shared.rglob("*.sqlite*")) == []  # ZERO SQLite files on backing_dir!
+    clean_ac_files = list((shared / "ac" / "clean").glob("*.json"))
+    assert len(clean_ac_files) == 1
+
+    # 2. Fresh scratch2 backed by shared -> full /ac/clean/ HIT, hydrates blobs with SHA-256 check!
+    store2 = LocalStore(scratch2, backing_dir=shared, identity_hex="dev2")
+    assert store2.has_blob(out1.ref.digest)
+    assert not store2.blob_path(out1.ref.digest).exists()  # Not hydrated locally yet.
+    assert store2.blob_size(out1.ref.digest) > 0
+    assert not store2.blob_path(out1.ref.digest).exists()  # blob_size does not force copy.
+
+    ex2 = LocalInProcExecutor(store2, dirty=False)
+    with use_executor(ex2):
+        out2 = make_bundle.run(File.from_path(src))
+    assert ex2.run_count_by_op.get(make_bundle.op, 0) == 0  # Full /ac/clean/ HIT!
+    assert out2.ref == out1.ref
+
+    # Materializing hydrates manifest + child blobs locally into scratch2!
+    mat = out2.materialize(store2, tmp_path / "mat")
+    assert (mat / "summary.txt").read_text(encoding="utf-8") == "frame-data:done"
+    assert store2.blob_path(out1.ref.digest).is_file()
+
+    # 3. Clean AC on backing_dir is write-once (never overwritten) and never deleted by invalidate!
+    ak = sha256_bytes(b"write-once-clean-key")
+    rec_a = ActionRecord(
+        action_key=ak,
+        invocation_address=sha256_bytes(b"inv-a"),
+        op="demo__clean",
+        env_compat_key="e",
+        stage_code_digest="c",
+        semantic_params={"v": 1},
+        inputs={},
+        outputs={},
+        meta={"tag": "first"},
+        provenance=Provenance(ak, "demo__clean", "e", "c"),
+    )
+    rec_b = ActionRecord(
+        action_key=ak,
+        invocation_address=sha256_bytes(b"inv-b"),
+        op="demo__clean",
+        env_compat_key="e",
+        stage_code_digest="c",
+        semantic_params={"v": 2},
+        inputs={},
+        outputs={},
+        meta={"tag": "second"},
+        provenance=Provenance(ak, "demo__clean", "e", "c"),
+    )
+    store1.ac_put(rec_a, dirty=False)
+    store2.ac_put(rec_b, dirty=False)  # Write-once on shared: MUST NOT overwrite rec_a!
+    store3 = LocalStore(tmp_path / "nvme_3", backing_dir=shared, identity_hex="dev3")
+    got_clean = store3.ac_get(ak, dirty=False)
+    assert got_clean is not None and got_clean.meta == {"tag": "first"}
+
+    store3.ac_invalidate(ak, dirty=False)
+    assert (shared / "ac" / "clean" / f"{ak[7:]}.json").is_file()
+
+    # 4. Dirty AC on backing_dir DOES overwrite atomically and IS removed by dirty invalidate!
+    dk = sha256_bytes(b"dirty-overwrite-key")
+    drec_1 = ActionRecord(
+        dk, sha256_bytes(b"d1"), "demo__dirty", "e", "c", {}, {}, {}, {"n": 1},
+        Provenance(dk, "demo__dirty", "e", "c", dirty=True),
+    )
+    drec_2 = ActionRecord(
+        dk, sha256_bytes(b"d2"), "demo__dirty", "e", "c", {}, {}, {}, {"n": 2},
+        Provenance(dk, "demo__dirty", "e", "c", dirty=True),
+    )
+    store1.ac_put(drec_1, dirty=True)
+    store1.ac_put(drec_2, dirty=True)
+    fresh_dev1 = LocalStore(tmp_path / "nvme_dev1_b", backing_dir=shared, identity_hex="dev1")
+    got_dirty = fresh_dev1.ac_get(dk, dirty=True)
+    assert got_dirty is not None and got_dirty.meta == {"n": 2}
+    fresh_dev1.ac_invalidate(dk, dirty=True)
+    assert not (shared / "ac" / "dirty" / "dev1" / f"{dk[7:]}.json").exists()
+
+    # 5. Corrupt blob on backing_dir MUST fail SHA-256 verification on hydration!
+    bad_ref = store1.put_bytes(b"good-data")
+    backing_blob = shared / "blobs" / "sha256" / bad_ref.digest[7:9] / bad_ref.digest[7:]
+    assert not (backing_blob.stat().st_mode & stat.S_IWRITE)
+    os.chmod(backing_blob, stat.S_IWRITE | stat.S_IREAD)
+    backing_blob.write_bytes(b"corrupted-gcs-bytes")
+    store4 = LocalStore(tmp_path / "nvme_4", backing_dir=shared)
+    with pytest.raises(IntegrityError, match="Backing CAS blob corrupted"):
+        store4.get_bytes(bad_ref.digest)
+    assert not store4.blob_path(bad_ref.digest).exists()
+
+    # 6. Strictly lazy hydration across 3 stages: Stage 1 & 2 HIT -> Stage 3 MISS hydrates ONLY
+    #    Stage 2's output, NEVER copying Stage 1's large blob onto scratch!
+    @stage
+    def s1_ingest(inp: File[None]) -> File[None]:
+        from work import output_dir
+
+        p = output_dir() / "ingest.bin"
+        p.write_bytes(inp.path.read_bytes() + b"\nINGEST-6GB")
+        return File.from_path(p)
+
+    @stage
+    def s2_geom(ing: File[None]) -> File[None]:
+        from work import output_dir
+
+        p = output_dir() / "geom.bin"
+        p.write_bytes(ing.path.read_bytes() + b"\nGEOM-50MB")
+        return File.from_path(p)
+
+    @stage
+    def s3_bake(geom: File[None], *, quality: str = "fast") -> File[None]:
+        from work import output_dir
+
+        p = output_dir() / "baked.bin"
+        p.write_bytes(geom.path.read_bytes() + f"\nBAKE:{quality}".encode())
+        return File.from_path(p)
+
+    lazy_shared = tmp_path / "lazy_gcs"
+    st_a = LocalStore(tmp_path / "lazy_s1", backing_dir=lazy_shared)
+    raw_in = tmp_path / "raw_video.bin"
+    raw_in.write_bytes(b"raw\nbytes\x00\xff")
+    with use_executor(LocalInProcExecutor(st_a, dirty=False)):
+        o1 = s1_ingest.run(File.from_path(raw_in))
+        o2 = s2_geom.run(o1)
+        _ = s3_bake.run(o2, quality="fast")
+    assert o1.ref is not None and o2.ref is not None
+    # Verify binary fidelity (\n preserved without CRLF translation under O_BINARY!).
+    backing_o1 = lazy_shared / "blobs" / "sha256" / o1.ref.digest[7:9] / o1.ref.digest[7:]
+    assert backing_o1.read_bytes() == b"raw\nbytes\x00\xff\nINGEST-6GB"
+
+    st_b = LocalStore(tmp_path / "lazy_s2", backing_dir=lazy_shared)
+    ex_b = LocalInProcExecutor(st_b, dirty=False)
+    with use_executor(ex_b):
+        h1 = s1_ingest.run(File.from_path(raw_in))
+        h2 = s2_geom.run(h1)
+        h3 = s3_bake.run(h2, quality="ultra")
+    assert ex_b.run_count_by_op.get(s1_ingest.op, 0) == 0
+    assert ex_b.run_count_by_op.get(s2_geom.op, 0) == 0
+    assert ex_b.run_count_by_op[s3_bake.op] == 1
+    assert not st_b.blob_path(o1.ref.digest).exists()  # Stage 1 blob NEVER copied to scratch!
+    assert st_b.blob_path(o2.ref.digest).is_file()  # Only Stage 2 blob hydrated for Stage 3!
+    assert h3.ref is not None and st_b.get_bytes(h3.ref.digest).endswith(b"\nBAKE:ultra")
+
+    # 7. Failed direct write-once cleans up partial file on backing_dir.
+    from work.store import _mirror_file_write_once
+
+    missing_target = lazy_shared / "blobs" / "sha256" / "ff" / ("f" * 64)
+    with pytest.raises(FileNotFoundError):
+        _mirror_file_write_once(tmp_path / "does_not_exist.bin", missing_target)
+    assert not missing_target.exists()
+
+    # 8. Async FIFO write-behind overlaps backing upload and guarantees durability on __exit__.
+    async_shared = tmp_path / "async_gcs"
+    with LocalStore(tmp_path / "async_s1", backing_dir=async_shared, async_backing=True) as st_bg:
+        bg_ref = st_bg.put_bytes(b"async-payload-bytes")
+        ak_bg = sha256_bytes(b"async-ak")
+        st_bg.ac_put(
+            ActionRecord(
+                ak_bg, sha256_bytes(b"bg-inv"), "demo__bg", "e", "c", {}, {},
+                {"out": {"address": bg_ref.digest, "size": bg_ref.size_bytes, "kind": "blob"}},
+                {"ok": True}, Provenance(ak_bg, "demo__bg", "e", "c", wall_s=12.5),
+            ),
+            dirty=False,
+        )
+    st_check = LocalStore(tmp_path / "async_s2", backing_dir=async_shared)
+    got_bg = st_check.ac_get(ak_bg, dirty=False)
+    assert got_bg is not None and got_bg.provenance.wall_s == 12.5
+    assert st_check.get_bytes(bg_ref.digest) == b"async-payload-bytes"

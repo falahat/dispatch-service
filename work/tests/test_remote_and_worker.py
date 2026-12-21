@@ -23,11 +23,13 @@ import pytest
 
 from work import (
     AckDisposition,
+    AckResult,
     ActionRecord,
     ArtifactRef,
     BudgetExceededError,
     BundleLimitError,
     CasMissError,
+    CompletionEvent,
     CompletionWorker,
     DirtyConfig,
     DirtyTreeError,
@@ -156,6 +158,7 @@ class FakePlaneClient:
         self.cas = cas
         self.enqueued: list[dict[str, Any]] = []
         self.acks: list[tuple[str, str]] = []
+        self.ack_records: list[tuple[str, str, str | None]] = []
         self.refs: dict[str, dict[str, Any]] = {}
         self.completion_queue: list[dict[str, Any]] = []
         self.fleet_runners: list[dict[str, Any]] = []
@@ -182,6 +185,7 @@ class FakePlaneClient:
     def ack(self, job_id: str, disposition: str, reason: str | None = None) -> None:
         self.cas.events.append(f"ack:{disposition}")
         self.acks.append((job_id, disposition))
+        self.ack_records.append((job_id, disposition, reason))
 
     def stop_completions(self) -> None:
         self.stop_calls += 1
@@ -830,6 +834,68 @@ def test_completion_worker_resubscribe_reject_interruptible_close(tmp_path: Path
     finally:
         stopper.cancel()
     assert time.monotonic() - t0 < 2.0
+
+
+def test_completion_worker_event_action_result_and_ack_reasons(tmp_path: Path) -> None:
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    inv_addr = cas.put(
+        canonical_json(
+            {
+                "kind": "invocation/v0",
+                "op": remote_downstream.op,
+                "op_version": 1,
+                "params": {"threshold": "0.5"},
+                "inputs": {},
+            }
+        ).encode("utf-8")
+    )
+    out_addr = cas.put(b"pdb-structure-bytes")
+    raw_ar = _wire_file_result(inv_addr, out_addr, len(b"pdb-structure-bytes"), "model.pdb")
+
+    def _comp(jid: str, key: str) -> dict[str, Any]:
+        return {"job_id": jid, "job_key": key, "action_result": raw_ar}
+
+    seen_events: list[CompletionEvent[File[None]]] = []
+    returns: list[Any] = [
+        None,
+        "persisted",
+        AckResult(AckDisposition.REJECTED, reason="invalid pdb"),
+        ("rejected", "nan coordinates"),
+    ]
+
+    with CompletionWorker(plane, cas, staging_dir=tmp_path / "ev_stage") as worker:
+        @worker.on_complete(remote_downstream)
+        def on_done(
+            event: CompletionEvent[File[None]],
+        ) -> AckDisposition | AckResult | str | tuple[str, str] | None:
+            seen_events.append(event)
+            assert event.result.path.read_bytes() == b"pdb-structure-bytes"
+            assert event.action_result == raw_ar
+            assert event.invocation["params"] == {"threshold": "0.5"}
+            val: AckDisposition | AckResult | str | tuple[str, str] | None = returns.pop(0)
+            return val
+
+        assert worker.process_one(_comp("j_1", "k1")) is AckDisposition.PERSISTED
+        assert worker.process_one(_comp("j_2", "k2")) is AckDisposition.PERSISTED
+        assert worker.process_one(_comp("j_3", "k3")) is AckDisposition.REJECTED
+        assert worker.process_one(_comp("j_4", "k4")) is AckDisposition.REJECTED
+
+        assert len(seen_events) == 4
+        assert seen_events[0].job_id == "j_1" and seen_events[0].job_key == "k1"
+        assert seen_events[0].op == remote_downstream.op
+        assert plane.ack_records == [
+            ("j_1", "persisted", None),
+            ("j_2", "persisted", None),
+            ("j_3", "rejected", "invalid pdb"),
+            ("j_4", "rejected", "nan coordinates"),
+        ]
+
+        # Invalid disposition string MUST fail without acking!
+        returns.append("bogus_disposition")
+        with pytest.raises(ValueError):
+            worker.process_one(_comp("j_5", "k5"))
+        assert len(plane.ack_records) == 4
 
 
 def _find_go_binary() -> str | None:

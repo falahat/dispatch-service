@@ -294,6 +294,24 @@ class AckDisposition(Enum):
 
 
 @dataclass(frozen=True)
+class AckResult:
+    disposition: AckDisposition | Literal["persisted", "rejected"] = AckDisposition.PERSISTED
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.disposition, AckDisposition):
+            AckDisposition(self.disposition)
+
+    @property
+    def ack_disposition(self) -> AckDisposition:
+        return (
+            self.disposition
+            if isinstance(self.disposition, AckDisposition)
+            else AckDisposition(self.disposition)
+        )
+
+
+@dataclass(frozen=True)
 class ActionRecord:
     action_key: str
     invocation_address: str

@@ -68,6 +68,7 @@ from .store import (
 )
 from .types import (
     AckDisposition,
+    AckResult,
     ActionRecord,
     ArtifactRef,
     BatchSize,
@@ -89,12 +90,13 @@ from .types import (
     WorkError,
     parse_gpu_spec,
 )
-from .worker import CompletionWorker
+from .worker import CompletionEvent, CompletionWorker
 
 __all__ = [
-    "AckDisposition", "ActionRecord", "ArtifactRef", "BatchSize", "BudgetExceededError",
-    "BundleLimitError", "CacheHit", "CasClientProtocol", "CasMissError", "ClientConfig",
-    "CompletionWorker", "Dir", "DirtyConfig", "DirtyTreeError", "DispatchPlaneExecutor",
+    "AckDisposition", "AckResult", "ActionRecord", "ArtifactRef", "BatchSize",
+    "BudgetExceededError", "BundleLimitError", "CacheHit", "CasClientProtocol", "CasMissError",
+    "ClientConfig", "CompletionEvent", "CompletionWorker", "Dir", "DirtyConfig", "DirtyTreeError",
+    "DispatchPlaneExecutor",
     "EnvLock", "EnvLockEntry", "EnvSpec", "Executor", "File", "IntegrityError",
     "LocalInProcExecutor", "LocalStore", "Model", "ModelLockEntry", "ModelRef",
     "NoQualifiedTargetError", "NotMaterializedError", "PlaneClientProtocol", "PlatformConfig",

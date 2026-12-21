@@ -11,9 +11,11 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,6 +28,8 @@ _OCTET = "application/octet-stream"
 _MANIFEST_MT = "application/vnd.dispatch.manifest+json"
 _MAX_MANIFEST_ENTRIES = 65536
 _REF_URI_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$")
+_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_O_WRITE_ONCE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 
 
 def normalize_ref_uri(uri: str) -> str:
@@ -81,6 +85,54 @@ def safe_link_or_copy(src: Path, dst: Path) -> bool:
     except OSError:
         shutil.copy2(src, dst)
         return False
+
+
+def _write_once_bytes(target: Path, data: bytes) -> bool:
+    """Publish immutable `data` at `target` via `O_CREAT|O_EXCL` (GCS FUSE atomic-on-close)."""
+    if target.is_file():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(target), _O_WRITE_ONCE, 0o444)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return True
+    except BaseException:
+        _unlink_force(target)
+        raise
+
+
+def _mirror_file_write_once(src: Path, target: Path) -> bool:
+    """Stream immutable `src` directly to `target` via `O_CREAT|O_EXCL` (no CopyObject)."""
+    if target.is_file():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(target), _O_WRITE_ONCE, 0o444)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, "wb") as wfh, src.open("rb") as rfh:
+            for chunk in iter(lambda: rfh.read(1 << 20), b""):
+                wfh.write(chunk)
+        return True
+    except BaseException:
+        _unlink_force(target)
+        raise
+
+
+def _write_atomic_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    except BaseException:
+        _unlink_force(tmp)
+        raise
 
 
 def _copy_verified(src: Path, dst: Path, expected_digest: str) -> Path:
@@ -348,28 +400,124 @@ class _IndexedStoreMixin:
 
 
 class LocalStore(_IndexedStoreMixin):
-    """Local filesystem CAS + SQLite WAL Action Cache / Refs / Invocations store."""
+    """Local filesystem CAS + SQLite WAL AC, with optional tiered shared `backing_dir`."""
 
-    def __init__(self, cas_dir: Path, ac_db: Path | None = None) -> None:
+    def __init__(
+        self,
+        cas_dir: Path,
+        ac_db: Path | None = None,
+        *,
+        backing_dir: Path | None = None,
+        identity_hex: str = "local",
+        async_backing: bool = False,
+    ) -> None:
         self.cas_dir = Path(cas_dir)
         self.blobs_dir = self.cas_dir / "blobs" / "sha256"
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
+        self.backing_dir = Path(backing_dir) if backing_dir is not None else None
+        ident = identity_hex or "local"
+        if not _IDENT_RE.match(ident):
+            raise ValueError(f"Invalid identity_hex: {identity_hex!r}")
+        self.identity_hex = ident
         self._index = _SqliteAcIndex(ac_db if ac_db is not None else (self.cas_dir / "ac.sqlite3"))
+        self._backing_lock = threading.Lock()
+        self._backing_futures: list[Future[Any]] = []
+        self._backing_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="work-cas-backing")
+            if (self.backing_dir is not None and async_backing)
+            else None
+        )
+
+    def _enqueue_backing(self, fn: Callable[..., Any], *args: Any) -> None:
+        """Run a backing-store write either inline or on the single-worker FIFO pool.
+
+        A single FIFO worker strictly preserves blobs-before-AC ordering so a crash
+        mid-upload can never publish a dangling Action Cache record on `backing_dir`.
+        """
+        if self._backing_pool is None:
+            fn(*args)
+            return
+        fut: Future[Any] = self._backing_pool.submit(fn, *args)
+        with self._backing_lock:
+            self._backing_futures = [f for f in self._backing_futures if not f.done()]
+            self._backing_futures.append(fut)
+
+    def flush(self) -> None:
+        """Wait for all queued async backing-store uploads and re-raise any error."""
+        with self._backing_lock:
+            pending = list(self._backing_futures)
+            self._backing_futures.clear()
+        for fut in pending:
+            fut.result()
+
+    def close(self) -> None:
+        """Flush pending backing uploads and shut down the background worker."""
+        try:
+            self.flush()
+        finally:
+            if self._backing_pool is not None:
+                self._backing_pool.shutdown(wait=True)
+                self._backing_pool = None
+
+    def __enter__(self) -> LocalStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def blob_path(self, digest: str) -> Path:
         h = validate_digest(digest)
         return self.blobs_dir / h[:2] / h
 
+    def _backing_blob_path(self, digest: str) -> Path | None:
+        if self.backing_dir is None:
+            return None
+        h = validate_digest(digest)
+        return self.backing_dir / "blobs" / "sha256" / h[:2] / h
+
+    def _backing_ac_path(self, action_key: str, *, dirty: bool) -> Path | None:
+        if self.backing_dir is None:
+            return None
+        key_hex = validate_digest(action_key)
+        if dirty:
+            return self.backing_dir / "ac" / "dirty" / self.identity_hex / f"{key_hex}.json"
+        return self.backing_dir / "ac" / "clean" / f"{key_hex}.json"
+
     def _require_blob(self, digest: str) -> Path:
-        if not (p := self.blob_path(digest)).is_file():
-            raise CasMissError(digest)
-        return p
+        if (local := self.blob_path(digest)).is_file():
+            return local
+        if (bp := self._backing_blob_path(digest)) is not None and bp.is_file():
+            tmp = self.blobs_dir / f".hyd.{os.getpid()}.{uuid.uuid4().hex}"
+            h = hashlib.sha256()
+            try:
+                with bp.open("rb") as rfh, tmp.open("wb") as wfh:
+                    for chunk in iter(lambda: rfh.read(1 << 20), b""):
+                        h.update(chunk)
+                        wfh.write(chunk)
+                if "sha256:" + h.hexdigest() != digest:
+                    raise IntegrityError(f"Backing CAS blob corrupted for {digest}")
+                self._commit_blob(tmp, local, digest)
+                return local
+            finally:
+                _unlink_force(tmp)
+        raise CasMissError(digest)
+
+    def _mirror_blob_to_backing(self, local_blob: Path, digest: str) -> None:
+        if (bp := self._backing_blob_path(digest)) is not None:
+            self._enqueue_backing(_mirror_file_write_once, local_blob, bp)
 
     def has_blob(self, digest: str) -> bool:
-        return self.blob_path(digest).is_file()
+        if self.blob_path(digest).is_file():
+            return True
+        bp = self._backing_blob_path(digest)
+        return bp is not None and bp.is_file()
 
     def blob_size(self, digest: str) -> int:
-        return self._require_blob(digest).stat().st_size
+        if (local := self.blob_path(digest)).is_file():
+            return local.stat().st_size
+        if (bp := self._backing_blob_path(digest)) is not None and bp.is_file():
+            return bp.stat().st_size
+        raise CasMissError(digest)
 
     def _commit_blob(self, tmp: Path, target: Path, digest: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -389,13 +537,15 @@ class LocalStore(_IndexedStoreMixin):
 
     def put_bytes(self, data: bytes, *, media_type: str = _OCTET) -> ArtifactRef:
         digest = sha256_bytes(data)
-        if not (target := self.blob_path(digest)).is_file():
+        target = self.blob_path(digest)
+        if not target.is_file():
             tmp = self.blobs_dir / f".put.{os.getpid()}.{uuid.uuid4().hex}"
             try:
                 tmp.write_bytes(data)
                 self._commit_blob(tmp, target, digest)
             finally:
                 _unlink_force(tmp)
+        self._mirror_blob_to_backing(target, digest)
         return ArtifactRef(digest, len(data), "blob", media_type)
 
     def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef:
@@ -408,10 +558,12 @@ class LocalStore(_IndexedStoreMixin):
                     wfh.write(chunk)
                     size += len(chunk)
             digest = "sha256:" + h.hexdigest()
-            if not (target := self.blob_path(digest)).is_file():
+            target = self.blob_path(digest)
+            if not target.is_file():
                 self._commit_blob(tmp, target, digest)
         finally:
             _unlink_force(tmp)
+        self._mirror_blob_to_backing(target, digest)
         return ArtifactRef(digest, size, "blob", media_type)
 
     def put_dir(self, src: Path) -> ArtifactRef:
@@ -465,19 +617,48 @@ class LocalStore(_IndexedStoreMixin):
             return _copy_verified(self._require_blob(ref.digest), Path(dest), ref.digest)
         return self._extract_manifest(ref, dest, copy_only=True)
 
+    def _read_backing_ac(self, action_key: str, *, dirty: bool) -> ActionRecord | None:
+        if (bp := self._backing_ac_path(action_key, dirty=dirty)) is None or not bp.is_file():
+            return None
+        try:
+            raw = json.loads(bp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise IntegrityError(f"Malformed backing AC JSON at {bp}: {exc}") from exc
+        if not isinstance(raw, Mapping) or raw.get("kind") != "action_record/v0":
+            raise IntegrityError(f"Invalid backing ActionRecord schema at {bp}")
+        rec = ActionRecord.from_dict(raw)
+        if rec.action_key != action_key:
+            raise IntegrityError(
+                f"Backing AC key mismatch: expected {action_key}, got {rec.action_key}"
+            )
+        return rec
+
     def ac_get(self, action_key: str, *, dirty: bool = False) -> ActionRecord | None:
-        if dirty and (rec := self._index.ac_get(action_key, "dirty:local")) is not None:
-            return rec
-        return self._index.ac_get(action_key, "clean")
+        probes = [("dirty:local", True), ("clean", False)] if dirty else [("clean", False)]
+        for ns, is_dirty in probes:
+            if (rec := self._index.ac_get(action_key, ns)) is not None:
+                return rec
+            if (rec := self._read_backing_ac(action_key, dirty=is_dirty)) is not None:
+                self._index.ac_put(rec, ns)
+                return rec
+        return None
 
     def ac_put(
         self, record: ActionRecord, *, dirty: bool = False,
         components: Mapping[str, Any] | None = None,
     ) -> None:
         self._index.ac_put(record, "dirty:local" if dirty else "clean", components)
+        if (bp := self._backing_ac_path(record.action_key, dirty=dirty)) is not None:
+            payload = canonical_json(record.to_dict()).encode("utf-8")
+            if dirty:
+                self._enqueue_backing(_write_atomic_bytes, bp, payload)
+            else:
+                self._enqueue_backing(_write_once_bytes, bp, payload)
 
     def ac_invalidate(self, action_key: str, *, dirty: bool = False) -> None:
         self._index.ac_delete(action_key)
+        if dirty and (bp := self._backing_ac_path(action_key, dirty=True)) is not None:
+            self._enqueue_backing(_unlink_force, bp)
 
 
 class RemoteStore(_IndexedStoreMixin):

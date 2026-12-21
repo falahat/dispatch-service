@@ -2,27 +2,101 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, overload
 
 from .stage import Stage, reconstruct_stage_output
 from .store import CasClientProtocol, PlaneClientProtocol, safe_rmtree
-from .types import AckDisposition, ArtifactRef, IntegrityError, Provenance
+from .types import AckDisposition, AckResult, ArtifactRef, IntegrityError, Provenance
 
 logger = logging.getLogger(__name__)
 R = TypeVar("R")
-CompletionHandler = Callable[[str, R, Provenance], AckDisposition]
+
+
+@dataclass(frozen=True)
+class CompletionEvent(Generic[R]):
+    """Typed completion payload delivered to 1-arg `@worker.on_complete` handlers."""
+
+    job_id: str
+    job_key: str
+    op: str
+    result: R
+    provenance: Provenance
+    action_result: dict[str, Any]
+    invocation: dict[str, Any]
+
+
+HandlerReturn = (
+    AckDisposition
+    | AckResult
+    | str
+    | tuple[AckDisposition | str, str | None]
+    | None
+)
+EventHandler = Callable[[CompletionEvent[R]], HandlerReturn]
+LegacyHandler = Callable[[str, R, Provenance], HandlerReturn]
+CompletionHandler = EventHandler[R] | LegacyHandler[R]
 
 
 @dataclass(frozen=True)
 class _RegisteredHandler(Generic[R]):
     stage: Stage[Any, R]
-    handler: CompletionHandler[R]
+    handler: Callable[..., HandlerReturn]
+    takes_event: bool
+
+
+def _takes_event(fn: Callable[..., Any]) -> bool:
+    params = [
+        p for p in inspect.signature(fn).parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(
+        p.kind is inspect.Parameter.VAR_POSITIONAL
+        for p in inspect.signature(fn).parameters.values()
+    )
+    return len(params) == 1 and not has_varargs
+
+
+def _normalize_ack(raw: object, op: str) -> tuple[AckDisposition, str | None]:
+    if raw is None:
+        return AckDisposition.PERSISTED, None
+    if isinstance(raw, AckDisposition):
+        return raw, None
+    if isinstance(raw, AckResult):
+        return raw.ack_disposition, raw.reason
+    if isinstance(raw, str):
+        return AckDisposition(raw), None
+    if isinstance(raw, tuple) and len(raw) == 2:
+        disp_raw, reason_raw = raw
+        if not isinstance(disp_raw, (AckDisposition, str)):
+            got = type(disp_raw).__name__
+            raise TypeError(f"Handler for {op!r} tuple[0] must be disposition, got {got}")
+        disp = disp_raw if isinstance(disp_raw, AckDisposition) else AckDisposition(disp_raw)
+        if reason_raw is not None and not isinstance(reason_raw, str):
+            got = type(reason_raw).__name__
+            raise TypeError(f"Handler for {op!r} tuple[1] reason must be str|None, got {got}")
+        return disp, reason_raw
+    raise TypeError(f"Handler for {op!r} returned unsupported ack value: {type(raw).__name__}")
+
+
+class _CompleteRegistrar(Generic[R]):
+    def __init__(self, handlers: dict[str, _RegisteredHandler[Any]], stage: Stage[Any, R]) -> None:
+        self._handlers = handlers
+        self._stage = stage
+
+    @overload
+    def __call__(self, fn: EventHandler[R]) -> EventHandler[R]: ...
+    @overload
+    def __call__(self, fn: LegacyHandler[R]) -> LegacyHandler[R]: ...
+    def __call__(self, fn: CompletionHandler[R]) -> CompletionHandler[R]:
+        self._handlers[self._stage.op] = _RegisteredHandler(self._stage, fn, _takes_event(fn))
+        return fn
 
 
 class _CasMaterializer:
@@ -86,14 +160,8 @@ class CompletionWorker:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def on_complete(
-        self, stage: Stage[Any, R]
-    ) -> Callable[[CompletionHandler[R]], CompletionHandler[R]]:
-        def _register(fn: CompletionHandler[R]) -> CompletionHandler[R]:
-            self._handlers[stage.op] = _RegisteredHandler(stage, fn)
-            return fn
-
-        return _register
+    def on_complete(self, stage: Stage[Any, R]) -> _CompleteRegistrar[R]:
+        return _CompleteRegistrar(self._handlers, stage)
 
     def process_one(self, completion: Mapping[str, Any]) -> AckDisposition:
         job_id, job_key = str(completion["job_id"]), str(completion["job_key"])
@@ -122,11 +190,18 @@ class CompletionWorker:
                 gpu_model=str(metrics_raw.get("gpu_model", "")),
                 wall_s=float(metrics_raw.get("wall_s", 0.0)),
             )
-            disp: object = entry.handler(job_key, typed_result, prov)
-            if not isinstance(disp, AckDisposition):
-                got = type(disp).__name__
-                raise TypeError(f"Handler for {op!r} must return AckDisposition, got {got}")
-            self.plane_client.ack(job_id, disp.value)
+            if entry.takes_event:
+                event: CompletionEvent[Any] = CompletionEvent(
+                    job_id, job_key, op, typed_result, prov, dict(ar), dict(inv)
+                )
+                raw_ret: object = entry.handler(event)
+            else:
+                raw_ret = entry.handler(job_key, typed_result, prov)
+            disp, reason = _normalize_ack(raw_ret, op)
+            if reason is not None:
+                self.plane_client.ack(job_id, disp.value, reason=reason)
+            else:
+                self.plane_client.ack(job_id, disp.value)
             return disp
         finally:
             safe_rmtree(job_dir)

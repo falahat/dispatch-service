@@ -110,8 +110,27 @@ def _parse_call_kwargs(args: argparse.Namespace, store: Store) -> dict[str, Any]
     return kw
 
 
-def _open_local_store(cas_dir: str | None) -> LocalStore:
-    return LocalStore(Path(cas_dir) if cas_dir else load_client_config().local_cas_dir)
+def _open_local_store(
+    cas_dir: str | None,
+    backing_cas_dir: str | None = None,
+    *,
+    async_backing: bool = False,
+) -> LocalStore:
+    cfg = load_client_config()
+    cas_path = Path(cas_dir) if cas_dir else cfg.local_cas_dir
+    raw_backing = backing_cas_dir or os.environ.get("WORK_BACKING_CAS_DIR") or ""
+    backing = Path(raw_backing).expanduser() if raw_backing.strip() else None
+    return LocalStore(
+        cas_path,
+        backing_dir=backing,
+        identity_hex=cfg.identity_hex or "local",
+        async_backing=async_backing,
+    )
+
+
+def _resolve_models_root(args: argparse.Namespace) -> Path | None:
+    raw = getattr(args, "models_root", None) or os.environ.get("MODELS_ROOT") or ""
+    return Path(str(raw)).expanduser() if str(raw).strip() else None
 
 
 def _load_platform_for_cli(platform_arg: str | None) -> PlatformConfig:
@@ -236,23 +255,26 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
             _emit_run_result(result, rstore, args.out, stdout)
         return 0
-    store = _open_local_store(args.cas_dir)
-    if args.clean:
-        lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
-        rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
-        ensure_clean_or_warn(
-            repo_root=Path.cwd(), clean_required=True, image_revision=rev,
-            interactive=False, stderr=stderr,
+    with _open_local_store(
+        args.cas_dir, getattr(args, "backing_cas_dir", None), async_backing=True
+    ) as store:
+        if args.clean:
+            lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
+            rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
+            ensure_clean_or_warn(
+                repo_root=Path.cwd(), clean_required=True, image_revision=rev,
+                interactive=False, stderr=stderr,
+            )
+        ex = LocalInProcExecutor(
+            store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
+            models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
+            models_root=_resolve_models_root(args),
+            stderr=stderr,
         )
-    ex = LocalInProcExecutor(
-        store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
-        models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
-        stderr=stderr,
-    )
-    kw = _parse_call_kwargs(args, store)
-    with use_executor(ex):
-        result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
-    _emit_run_result(result, store, args.out, stdout)
+        kw = _parse_call_kwargs(args, store)
+        with use_executor(ex):
+            result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
+        _emit_run_result(result, store, args.out, stdout)
     return 0
 
 
@@ -281,10 +303,12 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if not isinstance(target, Stage):
         stdout.write(f"  workflow {getattr(target, 'name', args.target)} (dynamic DAG)\n")
         return 0
+    miss_reasons: list[str] = []
     if not args.local:
         with _open_remote_runtime(args, stderr) as (rstore, rex):
             kw = _parse_call_kwargs(args, rstore)
-            hit = rex.lookup(target, (), kw)
+            prep = rex._prepare(target, (), kw)
+            hit = rex._lookup_with_prov(target, prep)
             res = target.resolve_resources(target.bind_arguments(**kw))
             try:
                 chosen = select_target(
@@ -293,10 +317,18 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
             except Exception as exc:
                 tgt = f"UNAVAILABLE ({exc})"
+            if hit is None and args.explain_miss:
+                miss_reasons = _plan_miss_reasons(rstore, target.op, prep.components)
     else:
-        store = _open_local_store(args.cas_dir)
+        store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
         kw = _parse_call_kwargs(args, store)
-        hit = LocalInProcExecutor(store, dirty=not args.clean).lookup(target, (), kw)
+        lex = LocalInProcExecutor(
+            store, dirty=not args.clean,
+            models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
+            models_root=_resolve_models_root(args),
+        )
+        prep = lex._prepare(target, (), kw)
+        hit = lex._lookup_with_prov(target, prep)
         res = target.resolve_resources(target.bind_arguments(**kw))
         try:
             chosen = select_target(
@@ -306,15 +338,33 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
         except Exception as exc:
             tgt = f"UNAVAILABLE ({exc})"
+        if hit is None and args.explain_miss:
+            miss_reasons = _plan_miss_reasons(store, target.op, prep.components)
+    cache_note = (
+        f"HIT (saved {hit[1].wall_s:.2f}s from {hit[1].runner_node})"
+        if hit is not None
+        else "MISS"
+    )
     stdout.write(
-        f"  {target.op:<32} {'HIT' if hit is not None else 'MISS':<8} "
+        f"  {target.op:<32} {cache_note:<34} "
         f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
     )
+    for reason in miss_reasons:
+        stdout.write(f"    miss: {reason}\n")
     return 0
 
 
+def _plan_miss_reasons(
+    store: Store, op: str, new_components: dict[str, Any]
+) -> list[str]:
+    if not (hist := store.ac_get_history(op, limit=1)):
+        return [f"no prior ActionKey history for {op}"]
+    return explain_key_diff(hist[0][1], new_components) or ["cached output blobs missing/evicted"]
+
+
 def _cmd_cache_explain(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    store, op = _open_local_store(args.cas_dir), args.stage
+    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
+    op = args.stage
     if (":" in op or "." in op) and isinstance(obj := _load_target_obj(op), Stage):
         op = obj.op
         if not (hist := store.ac_get_history(op, limit=1)):
@@ -347,7 +397,8 @@ def _cmd_cache_explain(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO
 
 
 def _cmd_debug(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    if (inv := _open_local_store(args.cas_dir).get_invocation(args.job)) is None:
+    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
+    if (inv := store.get_invocation(args.job)) is None:
         raise KeyError(f"No recorded invocation for job {args.job!r}")
     if args.in_container:
         mount = shlex.quote(f"{Path.cwd().as_posix()}:/app/src")
@@ -362,12 +413,13 @@ def _cmd_debug(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int
 
 
 def _cmd_lineage(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    stdout.write(render_lineage(args.target, _open_local_store(args.cas_dir)) + "\n")
+    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
+    stdout.write(render_lineage(args.target, store) + "\n")
     return 0
 
 
 def _cmd_asset(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    store = _open_local_store(args.cas_dir)
+    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
     if args.asset_cmd == "put":
         if not args.ref_uri.startswith("ref://"):
             raise ValueError(f"Destination must be an explicit ref:// URI, got {args.ref_uri!r}")
@@ -416,7 +468,8 @@ def _cmd_models_sync(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) 
 
 def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     t0 = time.monotonic()
-    store, target = _open_local_store(args.cas_dir), _load_target_obj(args.target)
+    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
+    target = _load_target_obj(args.target)
     kw = _parse_call_kwargs(args, store)
     with use_executor(LocalInProcExecutor(store, dirty=True, stderr=stderr)):
         result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
@@ -447,11 +500,11 @@ def _opts(p: argparse.ArgumentParser, *items: tuple[str, str | None]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     cas_p, io_p, mode_p = (argparse.ArgumentParser(add_help=False) for _ in range(3))
-    _opts(cas_p, ("--cas-dir", None))
+    _opts(cas_p, ("--cas-dir", None), ("--backing-cas-dir", None))
     for n in ("--input", "--param"):
         io_p.add_argument(n, action="append", default=[])
     mode_p.add_argument("--local", action=argparse.BooleanOptionalAction, default=True)
-    _flags(mode_p, "--dirty", "--clean")
+    _flags(mode_p, "--dirty", "--clean", "--explain-miss")
     _opts(
         mode_p,
         ("--budget", "0.00"),
@@ -461,6 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--platform", None),
         ("--env-lock", None),
         ("--models-lock", None),
+        ("--models-root", None),
     )
     mode_p.add_argument("--prefer", action="append", default=[])
 
@@ -469,7 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = _add_sub(sub, "run", _cmd_run, [cas_p, io_p, mode_p])
     p_run.add_argument("target")
-    _flags(p_run, "--explain-miss", "--pdb")
+    _flags(p_run, "--pdb")
     _opts(p_run, ("--out", None))
 
     _add_sub(sub, "plan", _cmd_plan, [cas_p, io_p, mode_p]).add_argument("target")

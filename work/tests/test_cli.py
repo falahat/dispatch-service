@@ -420,3 +420,156 @@ def test_cli_remote_plan_and_run_via_dispatch_plane(tmp_path: Path, monkeypatch:
         for name in list(sys.modules):
             if name == "cli_demo" or name.startswith("cli_demo."):
                 del sys.modules[name]
+
+
+def test_cli_backing_cas_dir_models_root_and_plan_explain_miss(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import json
+
+    from work.hashing import sha256_bytes
+
+    pkg = tmp_path / "cloud_demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "infer.py").write_text(
+        "import work\n"
+        "from work import File, Model, ModelRef, stage\n"
+        "@stage(gpu='6g')\n"
+        "def run_infer(\n"
+        "    raw: File[None],\n"
+        "    *, tag: str = 'v1',\n"
+        "    weights: ModelRef = Model('tiny-net'),\n"
+        ") -> File[None]:\n"
+        "    out = work.output_dir() / 'pred.txt'\n"
+        "    w = weights.path.read_text(encoding='utf-8')\n"
+        "    out.write_text(f'{raw.path.read_text(\"utf-8\")}:{tag}:{w}', encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+
+    weights_root = tmp_path / "weights"
+    (weights_root / "tiny").mkdir(parents=True)
+    w_bytes = b"weights-v1"
+    (weights_root / "tiny" / "model.bin").write_bytes(w_bytes)
+    models_lock = tmp_path / "models.lock.json"
+    models_lock.write_text(
+        json.dumps(
+            {
+                "tiny-net": {
+                    "digest": sha256_bytes(w_bytes),
+                    "size_bytes": len(w_bytes),
+                    "kind": "blob",
+                    "mount_path": "tiny/model.bin",
+                    "source": "gcs://bucket/tiny/model.bin",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    src = tmp_path / "sample.txt"
+    src.write_text("img0", encoding="utf-8")
+    scratch1, scratch2, backing = tmp_path / "s1", tmp_path / "s2", tmp_path / "gcs_cas"
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        # 1. Run with --backing-cas-dir + --models-lock + --models-root!
+        out_dir = tmp_path / "out1"
+        rc, out, err = _run_cli(
+            [
+                "run",
+                "cloud_demo.infer:run_infer",
+                "--local",
+                "--cas-dir",
+                str(scratch1),
+                "--backing-cas-dir",
+                str(backing),
+                "--models-lock",
+                str(models_lock),
+                "--models-root",
+                str(weights_root),
+                "--input",
+                f"raw={src}",
+                "--out",
+                str(out_dir),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_dir / "pred.txt").read_text(encoding="utf-8") == "img0:v1:weights-v1"
+
+        # 2. Fresh scratch2 using WORK_BACKING_CAS_DIR + MODELS_ROOT env vars sees HIT in plan!
+        monkeypatch.setenv("WORK_BACKING_CAS_DIR", str(backing))
+        monkeypatch.setenv("MODELS_ROOT", str(weights_root))
+        rc, out, err = _run_cli(
+            [
+                "plan",
+                "cloud_demo.infer:run_infer",
+                "--cas-dir",
+                str(scratch2),
+                "--models-lock",
+                str(models_lock),
+                "--input",
+                f"raw={src}",
+            ]
+        )
+        assert rc == 0, err
+        assert "HIT" in out
+
+        # 3. work plan --explain-miss on changed param shows exact param diff!
+        rc, out, err = _run_cli(
+            [
+                "plan",
+                "cloud_demo.infer:run_infer",
+                "--cas-dir",
+                str(scratch1),
+                "--models-lock",
+                str(models_lock),
+                "--input",
+                f"raw={src}",
+                "--param",
+                "tag=v2",
+                "--explain-miss",
+            ]
+        )
+        assert rc == 0, err
+        assert "MISS" in out
+        assert "semantic_params.tag" in out and "'v1' -> 'v2'" in out
+
+        # 4. Edit infer.py -> work plan --explain-miss pinpoints infer.py right beneath MISS!
+        (pkg / "infer.py").write_text(
+            "import work\n"
+            "from work import File, Model, ModelRef, stage\n"
+            "@stage(gpu='6g')\n"
+            "def run_infer(\n"
+            "    raw: File[None],\n"
+            "    *, tag: str = 'v1',\n"
+            "    weights: ModelRef = Model('tiny-net'),\n"
+            ") -> File[None]:\n"
+            "    out = work.output_dir() / 'pred.txt'\n"
+            "    w = weights.path.read_text(encoding='utf-8')\n"
+            "    out.write_text(f'{raw.path.read_text(\"utf-8\")}::{tag}::{w}', encoding='utf-8')\n"
+            "    return File.from_path(out)\n",
+            encoding="utf-8",
+        )
+        rc, out, err = _run_cli(
+            [
+                "plan",
+                "cloud_demo.infer:run_infer",
+                "--cas-dir",
+                str(scratch1),
+                "--models-lock",
+                str(models_lock),
+                "--input",
+                f"raw={src}",
+                "--explain-miss",
+            ]
+        )
+        assert rc == 0, err
+        assert "MISS" in out
+        assert "cloud_demo/infer.py" in out
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "cloud_demo" or name.startswith("cloud_demo."):
+                del sys.modules[name]

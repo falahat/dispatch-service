@@ -184,12 +184,16 @@ func (d *Dispatcher) PinnedAddresses() (map[artifact.Address]bool, error) {
 			rows.Close()
 			return nil, err
 		}
-		pinned[artifact.Address(inv)] = true
+		if inv != "" {
+			pinned[artifact.Address(inv)] = true
+		}
 		if state == "PERSISTING" && result.Valid && result.String != "" {
 			var ar artifact.ActionResult
 			if json.Unmarshal([]byte(result.String), &ar) == nil {
 				for _, o := range ar.Outputs {
-					pinned[o.Address] = true
+					if o.Kind != artifact.KindLocal && o.Address != "" {
+						pinned[o.Address] = true
+					}
 				}
 			}
 		}
@@ -203,15 +207,36 @@ func (d *Dispatcher) PinnedAddresses() (map[artifact.Address]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer logs.Close()
 	for logs.Next() {
 		var address artifact.Address
 		if err := logs.Scan(&address); err != nil {
+			logs.Close()
 			return nil, err
 		}
-		pinned[address] = true
+		if address != "" {
+			pinned[address] = true
+		}
 	}
-	return pinned, logs.Err()
+	err = logs.Err()
+	logs.Close()
+	if err != nil {
+		return nil, err
+	}
+	refs, err := d.store.db.Query(`SELECT DISTINCT digest FROM refs`)
+	if err != nil {
+		return nil, err
+	}
+	defer refs.Close()
+	for refs.Next() {
+		var digest artifact.Address
+		if err := refs.Scan(&digest); err != nil {
+			return nil, err
+		}
+		if digest != "" {
+			pinned[digest] = true
+		}
+	}
+	return pinned, refs.Err()
 }
 
 // PinnedAddressesTransitive returns the transitive set of CAS addresses pinned
@@ -331,32 +356,9 @@ func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]b
 
 	for _, ref := range refs {
 		pinned[ref.digest] = true
-		switch ref.mediaType {
-		case "application/vnd.dispatch.manifest+json":
+		if ref.mediaType == "application/vnd.dispatch.manifest+json" {
 			if err := pinManifest(ref.digest); err != nil {
 				return nil, err
-			}
-		case "", "application/json":
-			if !visitedManifest[ref.digest] {
-				if err := ref.digest.Validate(); err != nil {
-					return nil, fmt.Errorf("sweep: ref address: %w", err)
-				}
-				raw, err := fetch(ref.digest)
-				if err != nil {
-					return nil, fmt.Errorf("sweep: fetch ref %s: %w", ref.digest, err)
-				}
-				if !ref.digest.Matches(raw) {
-					return nil, fmt.Errorf("sweep: ref %s integrity mismatch", ref.digest)
-				}
-				var hdr struct {
-					Kind string `json:"kind"`
-				}
-				if json.Unmarshal(raw, &hdr) == nil && hdr.Kind == artifact.ManifestKind {
-					visitedManifest[ref.digest] = true
-					if err := pinManifestBytes(ref.digest, raw); err != nil {
-						return nil, err
-					}
-				}
 			}
 		}
 	}

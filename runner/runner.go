@@ -47,15 +47,16 @@ type Runner struct {
 	log     *slog.Logger
 	wrapper FrameWrapper // nil in direct mode
 
-	mu         sync.Mutex
-	progressMu sync.Mutex
-	current    *liveJob
-	draining   bool
-	leaseAfter int64  // ms; do not lease before this (throttle)
-	gpu        string // live GPU descriptor (compute-reported; seeded from cfg.GPU)
-	vramFreeMB *int   // live free VRAM (MB), compute-reported; nil until the first probe
-	offered    []wire.GPUReading
-	gpuWarned  time.Time
+	mu                sync.Mutex
+	progressMu        sync.Mutex
+	current           *liveJob
+	draining          bool
+	leaseAfter        int64  // ms; do not lease before this (throttle)
+	gpu               string // live GPU descriptor (compute-reported; seeded from cfg.GPU)
+	vramFreeMB        *int   // live usable free VRAM (MB), including reclaimable warm-model VRAM
+	vramReclaimableMB *int   // compute-reported reclaimable VRAM (MB) from idle warm models
+	offered           []wire.GPUReading
+	gpuWarned         time.Time
 }
 
 type liveJob struct {
@@ -134,8 +135,13 @@ func (r *Runner) refreshGPU(ctx context.Context) {
 	if h.GPU != "" {
 		r.gpu = h.GPU
 	}
+	r.vramReclaimableMB = h.VRAMReclaimableMB
 	if h.VRAMFreeMB != nil {
-		r.vramFreeMB = h.VRAMFreeMB
+		free := *h.VRAMFreeMB
+		if h.VRAMReclaimableMB != nil && *h.VRAMReclaimableMB > 0 {
+			free += *h.VRAMReclaimableMB
+		}
+		r.vramFreeMB = &free
 	}
 	r.mu.Unlock()
 }

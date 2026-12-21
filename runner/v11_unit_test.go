@@ -2,8 +2,8 @@ package runner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,8 +67,6 @@ func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
 			return
 		}
 		gets.Add(1)
-		sum := sha256.Sum256(payload)
-		_ = hex.EncodeToString(sum[:])
 		w.Write(payload)
 	}))
 	defer srv.Close()
@@ -231,6 +229,50 @@ func TestMountModelsIsolatesHostDeduplicatesAndRemoveAllSafe(t *testing.T) {
 	}
 	if _, err := os.Stat(roDir); !os.IsNotExist(err) {
 		t.Fatalf("roDir still exists after removeAllSafe: %v", err)
+	}
+}
+
+func TestGetBytesStatusClassificationAndTelemetry(t *testing.T) {
+	// 503 on GetBytes must classify as casUnreachable (transient), not casOther.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	cas := NewCAS(srv.URL, nil, nil)
+	_, err := cas.GetBytes(context.Background(), artifact.ComputeAddress([]byte("x")))
+	var ce *casError
+	if !errors.As(err, &ce) || ce.kind != casUnreachable {
+		t.Fatalf("GetBytes 503 err = %v, want casUnreachable", err)
+	}
+
+	// Host RAM reading returns a valid MiB figure on Windows and Linux.
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		ram := readRAMFreeMB()
+		if ram == nil || *ram < 0 || *ram > 4194304 {
+			t.Fatalf("readRAMFreeMB() = %v, want in [0, 4194304]", ram)
+		}
+	}
+
+	// refreshGPU folds VRAMReclaimableMB into usable vramFreeMB and stores it.
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"ready": true, "op": "echo", "op_version": 1,
+			"gpu": "RTX 4090", "vram_free_mb": 10000, "vram_reclaimable_mb": 4000,
+		})
+	}))
+	defer healthSrv.Close()
+	r := New(Config{
+		RunnerID: "rt", Node: "n1", Lanes: []string{"embed"},
+		ComputeAddr: strings.TrimPrefix(healthSrv.URL, "http://"),
+	}, nil, nil, nil)
+	r.refreshGPU(context.Background())
+	st, _ := r.currentStatus()
+	if st.VRAMFreeMB == nil || *st.VRAMFreeMB != 14000 {
+		t.Fatalf("status VRAMFreeMB = %v, want 14000 (10000 free + 4000 reclaimable)", st.VRAMFreeMB)
+	}
+	if r.vramReclaimableMB == nil || *r.vramReclaimableMB != 4000 {
+		t.Fatalf("vramReclaimableMB = %v, want 4000", r.vramReclaimableMB)
 	}
 }
 

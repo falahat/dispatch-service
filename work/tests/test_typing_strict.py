@@ -255,3 +255,56 @@ def test_sequence_and_optional_roundtrip(tmp_path: Path) -> None:
         assert some_res is not None
         assert some_res.meta == ViewsMeta(num_views=3, width=320)
         assert AckDisposition.PERSISTED.value == "persisted"
+
+
+def test_nested_models_mixed_seq_slot_collision_and_raw_wire_file_none(tmp_path: Path) -> None:
+    from work.hashing import sha256_bytes
+    from work.stage import _slot_key, extract_stage_inputs, reconstruct_stage_output
+
+    @dataclass(frozen=True)
+    class NestedSpec:
+        img: File[None]
+        model: ModelRef
+        tag: str
+
+    @stage
+    def process_items(items: list[NestedSpec], mixed: list[object]) -> File[None]:
+        out = work.output_dir() / "res.txt"
+        out.write_text(
+            f"{len(items)}:{items[0].model.name}:{items[0].tag}:{mixed[1]}", encoding="utf-8"
+        )
+        return File.from_path(out)
+
+    # 1. Long / non-ASCII slot keys get collision-free hash suffix <= 64 chars.
+    k1 = _slot_key("very_long_nested_prefix_" + "a" * 50 + "_one")
+    k2 = _slot_key("very_long_nested_prefix_" + "a" * 50 + "_two")
+    assert len(k1) <= 64 and len(k2) <= 64 and k1 != k2
+    assert k1.isascii() and k2.isascii()
+
+    # 2. list[DataclassWithFile], nested ModelRef, and mixed-sequence scalars all stay distinct!
+    f = tmp_path / "img.bin"
+    f.write_bytes(b"img-bytes")
+    store = LocalStore(tmp_path / "cas")
+    h = File.from_path(f)
+
+    spec_a = NestedSpec(img=h, model=Model("moge2"), tag="alpha")
+    spec_b = NestedSpec(img=h, model=Model("moge2"), tag="alpha")
+    inputs1, params1, models1 = extract_stage_inputs(
+        {"items": [spec_a], "mixed": [h, "scalar-1", 42]}, {}, store
+    )
+    _, params2, _ = extract_stage_inputs(
+        {"items": [spec_b], "mixed": [h, "scalar-2", 42]}, {}, store
+    )
+    assert len(inputs1) == 2
+    assert any(m.name == "moge2" for m in models1.values())
+    assert params1 != params2  # Mixed-sequence scalar difference MUST affect semantic_params!
+
+    # 3. Raw-wire File[None] MUST coerce non-empty ActionResult.Meta to None (never leak a dict)!
+    digest = sha256_bytes(b"wire-bytes")
+    raw_handle = reconstruct_stage_output(
+        File[None],
+        {"out": {"address": digest, "size": 10, "kind": "blob"}},
+        {"extra_estimator_hint": 999},
+    )
+    assert isinstance(raw_handle, File)
+    assert raw_handle.meta is None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
 import sys
@@ -15,67 +16,16 @@ from .runner import SubprocessRunner
 from .server import ComputeServer
 
 
-def _parse_ops(raw_ops: list[str]) -> list[str]:
-    ops: list[str] = []
-    for item in raw_ops:
-        for part in item.split(","):
-            name = part.strip()
-            if name and name not in ops:
-                ops.append(name)
-    return ops
-
-
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="dispatch-compute-py",
-        description="Serve a Python compute module over the dispatch-service invoke contract.",
-        allow_abbrev=False,
-    )
-    parser.add_argument(
-        "--module",
-        required=True,
-        help="Python module (or module:attr) implementing HANDLERS, get_handler, or handle",
-    )
-    parser.add_argument(
-        "--op",
-        action="append",
-        default=[],
-        help="Op name(s) served by this container (repeatable or comma-separated)",
-    )
-    parser.add_argument(
-        "--op-version",
-        type=int,
-        default=1,
-        help="Reported op_version in /healthz (default: 1)",
-    )
-    parser.add_argument(
-        "--warm",
-        action="store_true",
-        help="Enable opt-in per-op ModelHost warm worker pool (bypassed on dirty=true)",
-    )
-    parser.add_argument(
-        "--idle-evict-s",
-        type=float,
-        default=120.0,
-        help="Idle warm worker eviction timeout in seconds (default: 120)",
-    )
-    parser.add_argument(
-        "--max-warm-ops",
-        type=int,
-        default=1,
-        help="Maximum resident warm op workers (default: 1)",
-    )
-    parser.add_argument(
-        "--addr",
-        default=None,
-        help="Listen address (host:port or unix socket path; default: $INVOKE_ADDR)",
-    )
-    parser.add_argument(
-        "--module-path",
-        action="append",
-        default=[],
-        help="Extra directory appended to worker sys.path (operator-controlled)",
-    )
+    parser = argparse.ArgumentParser(prog="dispatch-compute-py", allow_abbrev=False)
+    parser.add_argument("--module", required=True, help="Module (or mod:attr) serving ops")
+    parser.add_argument("--op", action="append", default=[], help="Served op(s), comma-separated")
+    parser.add_argument("--op-version", type=int, default=1)
+    parser.add_argument("--warm", action="store_true", help="Enable per-op ModelHost warm pool")
+    parser.add_argument("--idle-evict-s", type=float, default=120.0)
+    parser.add_argument("--max-warm-ops", type=int, default=1)
+    parser.add_argument("--addr", default=None, help="Listen address (default: $INVOKE_ADDR)")
+    parser.add_argument("--module-path", action="append", default=[])
     return parser
 
 
@@ -86,10 +36,11 @@ def main(argv: list[str] | None = None) -> int:
         print("dispatch-compute-py: INVOKE_ADDR is not set (or pass --addr)", file=sys.stderr)
         return 1
 
-    ops = _parse_ops(args.op)
-    executor: Executor
-    if args.warm:
-        executor = ModelHost(
+    ops = list(
+        dict.fromkeys(part.strip() for item in args.op for part in item.split(",") if part.strip())
+    )
+    executor: Executor = (
+        ModelHost(
             args.module,
             ops=ops,
             op_version=args.op_version,
@@ -97,14 +48,14 @@ def main(argv: list[str] | None = None) -> int:
             idle_evict_s=args.idle_evict_s,
             module_paths=args.module_path,
         )
-    else:
-        executor = SubprocessRunner(
+        if args.warm
+        else SubprocessRunner(
             args.module,
             ops=ops,
             op_version=args.op_version,
             module_paths=args.module_path,
         )
-
+    )
     try:
         server = ComputeServer(addr, executor)
     except (OSError, ValueError) as exc:
@@ -116,12 +67,9 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     for sig_name in ("SIGINT", "SIGTERM"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            try:
+        if (sig := getattr(signal, sig_name, None)) is not None:
+            with contextlib.suppress(ValueError):
                 signal.signal(sig, _handle_signal)
-            except ValueError:
-                pass
 
     print(f"dispatch-compute-py ready on {server.address}", file=sys.stderr, flush=True)
     try:

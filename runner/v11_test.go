@@ -209,10 +209,11 @@ func TestV11InvokeHintsFilenameModelsDirtyAndMeta(t *testing.T) {
 	}
 }
 
-// TestMissingModelsRootOrModelFailsBadInput verifies that requesting models
-// without ModelsRoot configured, or requesting a nonexistent model, fails the
-// job cleanly as bad_input (terminal).
-func TestMissingModelsRootOrModelFailsBadInput(t *testing.T) {
+// TestMissingModelsRootOrModelReleasesWrongHardware verifies that a runner
+// without ModelsRoot configured, or lacking a requested model, releases the job
+// with wrong_hardware rather than dead-lettering it as bad_input, allowing
+// another runner with the model to complete it.
+func TestMissingModelsRootOrModelReleasesWrongHardware(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		modelsRoot string
@@ -236,15 +237,19 @@ func TestMissingModelsRootOrModelFailsBadInput(t *testing.T) {
 			})
 			invAddr := cas.put(invBytes)
 
+			capOne := 1
 			app := dialApp(t, srv.AppAddr())
-			env := app.call("e1", wire.TypeEnqueue, wire.Enqueue{Jobs: []wire.EnqueueJob{
-				{JobKey: "mfail-" + tc.name, Lane: "embed", InvocationAddress: invAddr},
-			}})
+			env := app.call("e1", wire.TypeEnqueue, wire.Enqueue{Jobs: []wire.EnqueueJob{{
+				JobKey:            "mrel-" + tc.name,
+				Lane:              "embed",
+				InvocationAddress: invAddr,
+				Policy:            &wire.Policy{ReleaseCap: &capOne},
+			}}})
 			er, _ := wire.DecodeBody[wire.EnqueueResult](env)
 			jobID := er.Results[0].JobID
 
 			rn := runner.New(runner.Config{
-				RunnerID: "Rmfail", Node: "n1", Version: "runner/test",
+				RunnerID: "Rmrel", Node: "n1", Version: "runner/test",
 				DispatcherAddr: srv.RunnerAddr(), CASBaseURL: casSrv.URL,
 				ComputeAddr: strings.TrimPrefix(computeSrv.URL, "http://"),
 				WorkRoot:    t.TempDir(), ModelsRoot: tc.modelsRoot,
@@ -259,8 +264,8 @@ func TestMissingModelsRootOrModelFailsBadInput(t *testing.T) {
 			if err != nil {
 				t.Fatalf("wait decode: %v", err)
 			}
-			if view.State != "FAILED" || view.Reason != "fail:bad_input" {
-				t.Fatalf("got state=%s reason=%q, want FAILED fail:bad_input", view.State, view.Reason)
+			if view.State != "FAILED" || view.Reason != "unstartable:wrong_hardware" {
+				t.Fatalf("got state=%s reason=%q, want FAILED unstartable:wrong_hardware", view.State, view.Reason)
 			}
 		})
 	}

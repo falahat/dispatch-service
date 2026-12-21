@@ -1,19 +1,9 @@
-"""Default thin isolated subprocess executor.
-
-Every invocation runs in a fresh child process:
-
-* Clean jobs (``dirty=False``) spawn ``python -I -m dispatch_compute_py._worker`` with
-  ``PYTHONPATH`` stripped and ``PYTHONNOUSERSITE=1``.
-* Dirty jobs (``dirty=True``) strictly resolve ``inputs["work_code"]`` inside
-  ``workdir`` (never falling back to ``/app/src``), set ``PYTHONPATH=<code_dir>`` and
-  ``PYTHONNOUSERSITE=1``, and spawn ``python -I -m dispatch_compute_py._worker`` with
-  ``--code-dir <code_dir>`` so the runtime bootstraps cleanly before the dirty overlay is
-  prepended to ``sys.path``.
-"""
+"""Default thin isolated subprocess executor."""
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import signal
@@ -26,30 +16,27 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ._worker import decode_reply, parse_gpu_telemetry
 from .protocol import (
     BadInputError,
     FatalError,
     HealthStatus,
-    InvokeError,
     InvokeRequest,
     InvokeResponse,
     OomError,
     TimeoutError_,
 )
 
-_MAX_RESPONSE_BYTES = 16 << 20  # 16 MiB cap on worker JSON response file
+_MAX_RESPONSE_BYTES = 16 << 20
 
 
 def build_worker_env(*, dirty: bool, code_dir: Path | None) -> dict[str, str]:
-    """Construct a sanitized subprocess environment.
-
-    Strips ambient Python injection variables (``PYTHONPATH``, ``PYTHONSTARTUP``,
-    ``PYTHONINSPECT``), forces ``PYTHONNOUSERSITE=1``, and for ``dirty=True`` exposes
-    ONLY ``PYTHONPATH=<code_dir>``.
-    """
-    env = dict(os.environ)
-    for var in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONINSPECT"):
-        env.pop(var, None)
+    """Sanitized worker environment: strips ambient Python hooks; dirty exposes ONLY code_dir."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONINSPECT")
+    }
     env["PYTHONNOUSERSITE"] = "1"
     if dirty:
         if code_dir is None:
@@ -59,26 +46,50 @@ def build_worker_env(*, dirty: bool, code_dir: Path | None) -> dict[str, str]:
 
 
 def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate a worker subprocess and (on POSIX) its entire process group."""
     if proc.poll() is not None:
         return
     if sys.platform != "win32":
-        try:
+        with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
             return
-        except OSError:
-            pass
-    try:
+    with contextlib.suppress(OSError):
         proc.kill()
-    except OSError:
-        pass
 
 
 def default_op_label(module: str, ops: Sequence[str]) -> str:
-    if ops:
-        return ",".join(sorted(set(ops)))
-    base = module.partition(":")[0].rsplit(".", 1)[-1]
-    return base or "default"
+    return (
+        ",".join(sorted(set(ops)))
+        if ops
+        else (module.partition(":")[0].rsplit(".", 1)[-1] or "default")
+    )
+
+
+def _read_regular_nofollow(path: Path, max_bytes: int) -> bytes:
+    """TOCTOU-free regular-file read refusing symlinks via ``O_NOFOLLOW`` + ``fstat``."""
+    if path.is_symlink():
+        raise FatalError("worker response file must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FatalError("worker response file must not be a symlink") from exc
+        raise FatalError(f"cannot open worker response: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FatalError("worker response must be a regular file")
+        if st.st_size > max_bytes:
+            raise FatalError(f"worker response exceeds {max_bytes} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > max_bytes:
+        raise FatalError(f"worker response exceeds {max_bytes} bytes")
+    return raw
 
 
 class SubprocessRunner:
@@ -118,15 +129,11 @@ class SubprocessRunner:
     def execute(self, request: InvokeRequest) -> InvokeResponse:
         if self._ops and request.op not in self._ops:
             raise BadInputError(f"op {request.op!r} is not served by this compute container")
-
         remaining = request.remaining_seconds()
         if remaining is not None and remaining <= 0:
             raise TimeoutError_("deadline already passed")
 
-        code_dir: Path | None = None
-        if request.dirty:
-            code_dir = request.resolve_work_code()
-
+        code_dir = request.resolve_work_code() if request.dirty else None
         env = build_worker_env(dirty=request.dirty, code_dir=code_dir)
 
         with tempfile.TemporaryDirectory(prefix="dcp-job-") as tmp_dir:
@@ -140,12 +147,9 @@ class SubprocessRunner:
                 self._module,
                 "--response-file",
                 str(response_file),
+                *(["--code-dir", str(code_dir)] if code_dir is not None else []),
+                *[arg for mp in self._module_paths for arg in ("--module-path", mp)],
             ]
-            if code_dir is not None:
-                cmd.extend(["--code-dir", str(code_dir)])
-            for mp in self._module_paths:
-                cmd.extend(["--module-path", mp])
-
             req_bytes = json.dumps(request.to_dict(), separators=(",", ":")).encode("utf-8")
             proc = subprocess.Popen(
                 cmd,
@@ -161,10 +165,8 @@ class SubprocessRunner:
                     _stdout, stderr = proc.communicate(input=req_bytes, timeout=remaining)
                 except subprocess.TimeoutExpired:
                     kill_process_tree(proc)
-                    try:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
                         proc.communicate(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
                     raise TimeoutError_("invocation exceeded deadline_ts") from None
             finally:
                 if proc.poll() is None:
@@ -177,63 +179,33 @@ class SubprocessRunner:
                             stream.close()
 
             if not response_file.is_symlink() and not response_file.exists():
-                err_tail = stderr.decode("utf-8", "replace").strip()[-1024:]
-                return self._raise_crash(proc.returncode, err_tail)
+                tail = stderr.decode("utf-8", "replace").strip()[-1024:]
+                lower = tail.lower()
+                if (
+                    proc.returncode in (-9, 137)
+                    or "out of memory" in lower
+                    or "alloc_failed" in lower
+                ):
+                    raise OomError(f"worker terminated (exit {proc.returncode}): {tail}")
+                raise FatalError(f"worker exited unexpectedly with code {proc.returncode}: {tail}")
 
-            return self._decode_worker_payload(response_file)
+            return self._decode_worker_payload(response_file, request=request)
 
-    def _decode_worker_payload(self, response_file: Path) -> InvokeResponse:
-        if response_file.is_symlink():
-            raise FatalError("worker response file must not be a symlink")
-        try:
-            st = response_file.lstat()
-        except OSError as exc:
-            raise FatalError(f"cannot stat worker response: {exc}") from exc
-        if not stat.S_ISREG(st.st_mode):
-            raise FatalError("worker response must be a regular file")
-        if st.st_size > _MAX_RESPONSE_BYTES:
-            raise FatalError(f"worker response exceeds {_MAX_RESPONSE_BYTES} bytes")
-        try:
-            with response_file.open("rb") as fh:
-                raw_bytes = fh.read(_MAX_RESPONSE_BYTES + 1)
-        except OSError as exc:
-            raise FatalError(f"unreadable worker response: {exc}") from exc
-        if len(raw_bytes) > _MAX_RESPONSE_BYTES:
-            raise FatalError(f"worker response exceeds {_MAX_RESPONSE_BYTES} bytes")
+    def _decode_worker_payload(
+        self, response_file: Path, *, request: InvokeRequest | None = None
+    ) -> InvokeResponse:
+        raw_bytes = _read_regular_nofollow(response_file, _MAX_RESPONSE_BYTES)
         try:
             doc: Any = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise FatalError(f"unreadable worker response: {exc}") from exc
-        if not isinstance(doc, dict):
-            raise FatalError("worker response is not a JSON object")
+        return decode_reply(doc, request=request, on_telemetry=self._record_telemetry)
 
-        self._record_telemetry(doc.get("telemetry"))
-
-        if doc.get("ok") is True:
-            return InvokeResponse.from_dict(doc.get("response"))
-
-        err_class = doc.get("error_class")
-        message = str(doc.get("message") or "worker failed")
-        if not isinstance(err_class, str):
-            raise FatalError(message)
-        raise InvokeError(message, error_class=err_class)
-
-    def _record_telemetry(self, telemetry: Any) -> None:
-        if not isinstance(telemetry, dict):
-            return
-        gpu = telemetry.get("gpu")
-        free_mb = telemetry.get("vram_free_mb")
-        if isinstance(gpu, str) and isinstance(free_mb, int) and not isinstance(free_mb, bool):
+    def _record_telemetry(self, telemetry: dict[str, Any]) -> None:
+        gpu, free_mb, _used = parse_gpu_telemetry(telemetry)
+        if gpu is not None and free_mb is not None:
             with self._telemetry_lock:
-                self._gpu = gpu
-                self._vram_free_mb = free_mb
-
-    @staticmethod
-    def _raise_crash(returncode: int, stderr_tail: str) -> InvokeResponse:
-        lower = stderr_tail.lower()
-        if returncode in (-9, 137) or "out of memory" in lower or "alloc_failed" in lower:
-            raise OomError(f"worker terminated (exit {returncode}): {stderr_tail}")
-        raise FatalError(f"worker exited unexpectedly with code {returncode}: {stderr_tail}")
+                self._gpu, self._vram_free_mb = gpu, free_mb
 
     def close(self) -> None:
         pass

@@ -464,13 +464,41 @@ def test_batch_scale_rejects_non_finite_and_non_positive(tmp_path: Path, bad_sca
 
 @pytest.mark.parametrize(
     "bad_output",
-    ["../escape.json", "/etc/passwd", "inputs/stolen.json", "outputs", "outputs/../evil.json"],
+    ["../escape.json", "/etc/passwd", "outputs", "outputs/../evil.json"],
 )
-def test_invoke_response_rejects_outputs_outside_outputs_dir(bad_output: str) -> None:
+def test_invoke_response_rejects_invalid_output_paths_on_construction(bad_output: str) -> None:
     with pytest.raises(FatalError):
         InvokeResponse.from_dict({"outputs": {"res": bad_output}, "metrics": {}})
     with pytest.raises(FatalError):
-        InvokeResponse(outputs={"res": bad_output}).to_dict()
+        InvokeResponse(outputs={"res": bad_output})
+
+
+def test_invoke_response_validates_against_request_outputs_dir(tmp_path: Path) -> None:
+    # Default outputs_dir="outputs" rejects outputs pointing to inputs/.
+    work = _make_workdir(tmp_path, "out_dir_check")
+    req_default = InvokeRequest(
+        job_id="j_out1",
+        invocation={"op": "demo"},
+        workdir=str(work),
+        inputs={},
+        outputs_dir="outputs",
+    )
+    resp_wrong = InvokeResponse(outputs={"res": "inputs/stolen.json"})
+    with pytest.raises(FatalError, match="must lie inside"):
+        resp_wrong.validate_for_request(req_default)
+
+    # Non-default outputs_dir="custom_out" accepts custom_out/* and rejects outputs/*.
+    (work / "custom_out").mkdir()
+    req_custom = InvokeRequest(
+        job_id="j_out2",
+        invocation={"op": "demo"},
+        workdir=str(work),
+        inputs={},
+        outputs_dir="custom_out",
+    )
+    InvokeResponse(outputs={"res": "custom_out/result.json"}).validate_for_request(req_custom)
+    with pytest.raises(FatalError, match="must lie inside"):
+        InvokeResponse(outputs={"res": "outputs/result.json"}).validate_for_request(req_custom)
 
 
 def test_decode_worker_payload_rejects_symlink_and_oversized_file(

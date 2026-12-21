@@ -134,6 +134,8 @@ func (r *Runner) offerGPUs(ctx context.Context) []wire.GPUReading {
 			r.gpuWarned = time.Now()
 		}
 		gpus = nil
+	} else if !whole && len(gpus) == 1 && r.vramReclaimableMB != nil && *r.vramReclaimableMB > 0 {
+		gpus[0].FreeMB = min(gpus[0].TotalMB, gpus[0].FreeMB+*r.vramReclaimableMB)
 	}
 	r.offered = gpus
 	return gpus

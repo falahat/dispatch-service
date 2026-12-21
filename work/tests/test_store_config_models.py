@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 
@@ -192,9 +193,7 @@ def test_sync_models_verifies_existing_fetches_missing_and_rejects_corrupt(tmp_p
     assert not (bad_dir / "moge2" / "weights.pt").exists()
 
 
-def test_windows_materialize_preserves_cas_readonly_and_concurrent_put(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_windows_materialize_preserves_cas_readonly_and_concurrent_put(tmp_path: Path) -> None:
     store = LocalStore(tmp_path / "cas")
     ref = store.put_bytes(b"protected-blob")
     blob_path = store.blob_path(ref.digest)
@@ -209,24 +208,42 @@ def test_windows_materialize_preserves_cas_readonly_and_concurrent_put(
     assert not (blob_path.stat().st_mode & stat.S_IWRITE)
     assert store.get_bytes(ref.digest) == b"protected-blob"
 
-    # Concurrent Windows put hitting PermissionError on existing identical blob succeeds cleanly.
-    orig_replace = os.replace
-    real_blob = store.blob_path(sha256_bytes(b"race-bytes"))
-    store.put_bytes(b"race-bytes")
+    # Real concurrent puts of identical bytes across threads MUST all succeed cleanly.
+    payload = b"concurrent-race-bytes" * 64
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        refs = list(pool.map(lambda _: store.put_bytes(payload), range(16)))
+    assert len({r.digest for r in refs}) == 1
+    assert store.get_bytes(refs[0].digest) == payload
 
-    def _race_replace(src: object, dst: object) -> None:
-        if Path(str(dst)) == real_blob:
-            raise PermissionError("WinError 5 on existing readonly blob")
-        orig_replace(str(src), str(dst))
+    # Single-pass put_file matches put_bytes digest and leaves no stray temps.
+    src_file = tmp_path / "streamed.bin"
+    src_file.write_bytes(payload)
+    file_ref = store.put_file(src_file)
+    assert file_ref.digest == refs[0].digest
 
-    monkeypatch.setattr(os, "replace", _race_replace)
-    # Force _commit_blob path by calling it directly with a temp file.
-    tmp_f = real_blob.with_name(".race.tmp")
-    tmp_f.write_bytes(b"race-bytes")
-    store._commit_blob(tmp_f, real_blob, sha256_bytes(b"race-bytes"))
-    if tmp_f.exists():
-        os.chmod(tmp_f, stat.S_IWRITE | stat.S_IREAD)
-        tmp_f.unlink()
+    # LocalStore.ac_invalidate(key, dirty=True) MUST invalidate both dirty and clean fallback!
+    from work import ActionRecord, Provenance
+
+    ak = sha256_bytes(b"advisory-clean-fallback")
+    rec = ActionRecord(
+        action_key=ak,
+        invocation_address=sha256_bytes(b"inv"),
+        op="demo__op",
+        env_compat_key="local",
+        stage_code_digest="c",
+        semantic_params={},
+        inputs={},
+        outputs={},
+        meta={},
+        provenance=Provenance(
+            action_key=ak, op="demo__op", env_compat_key="local", stage_code_digest="c"
+        ),
+    )
+    store.ac_put(rec, dirty=False)
+    assert store.ac_get(ak, dirty=True) is not None
+    store.ac_invalidate(ak, dirty=True)
+    assert store.ac_get(ak, dirty=True) is None
+    assert store.ac_get(ak, dirty=False) is None
 
 
 def test_ref_ls_escapes_like_wildcards(tmp_path: Path) -> None:
@@ -242,8 +259,22 @@ def test_ref_ls_escapes_like_wildcards(tmp_path: Path) -> None:
     assert store.ref_ls("ref://%") == []
 
 
-def test_sync_models_manifest_directory(tmp_path: Path) -> None:
+def test_sync_models_manifest_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from work.models import hash_manifest_dir
+
+    # Validate place_path restrictions on mount_path.
+    for bad_mount in (".", "./weights", "a//b", "a/b/", "a/./b", "a/../b", "a\x00b"):
+        with pytest.raises(ValueError, match="Unsafe model mount_path"):
+            ModelLockEntry(
+                name="bad",
+                digest=sha256_bytes(b"x"),
+                size_bytes=1,
+                kind="blob",
+                mount_path=bad_mount,
+                source="https://ex/a",
+            )
 
     src_model = tmp_path / "src_model"
     (src_model / "sub").mkdir(parents=True)
@@ -283,3 +314,18 @@ def test_sync_models_manifest_directory(tmp_path: Path) -> None:
     # Second call verifies manifest digest and skips re-fetch!
     sync_models(lock_path, dest_root, fetcher=_fetch_dir)
     assert fetches == ["sapiens-seg"]
+
+    # If atomic swap fails mid-replace, existing target directory MUST be restored from backup!
+    (res["sapiens-seg"] / "sub" / "weights.bin").write_bytes(b"old-valid-data")
+    orig_replace = os.replace
+    target_dir = res["sapiens-seg"]
+
+    def _fail_swap(src: object, dst: object) -> None:
+        if Path(str(dst)) == target_dir and ".sync." in Path(str(src)).name:
+            raise OSError("simulated swap failure")
+        orig_replace(str(src), str(dst))
+
+    monkeypatch.setattr(os, "replace", _fail_swap)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        sync_models(lock_path, dest_root, fetcher=_fetch_dir)
+    assert (target_dir / "sub" / "weights.bin").read_bytes() == b"old-valid-data"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 import tarfile
 import time
@@ -74,6 +75,19 @@ def test_save_tar_deterministic_and_rejects_symlinks(tmp_path: Path) -> None:
             assert m.uname == ""
             assert m.gname == ""
             assert m.mode == 0o644
+
+
+def test_save_tar_rejects_real_symlink(tmp_path: Path) -> None:
+    sym_dir = tmp_path / "sym_root"
+    sym_dir.mkdir()
+    real_file = sym_dir / "real.txt"
+    real_file.write_text("ok", encoding="utf-8")
+    try:
+        os.symlink(real_file, sym_dir / "link.txt")
+    except OSError:
+        pytest.skip("OS does not allow creating symlinks in this environment")
+    with pytest.raises(ValueError, match="Symlink"):
+        work_io.save_tar(tmp_path / "sym.tar", sym_dir)
 
 
 def test_normalize_op_and_canonicalize_param() -> None:

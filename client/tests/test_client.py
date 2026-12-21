@@ -508,3 +508,47 @@ def test_client_rejects_reply_from_another_request(dispatcher, monkeypatch):
         pytest.raises(frame.FrameError, match="reply ID"),
     ):
         client.fleet()
+
+
+def test_ref_verbs_against_real_dispatcher(dispatcher):
+    """End-to-end ref_put/ref_get/ref_ls/ref_rm against the real Go dispatcherd."""
+    digest_a = "sha256:" + "1" * 64
+    digest_b = "sha256:" + "2" * 64
+
+    with DispatchClient(dispatcher.app_addr, retry_requests=False) as client:
+        assert client.ref_ls() == []
+
+        put_a = client.ref_put("datasets/audio/ep1.mp3", digest_a, media_type="audio/mpeg")
+        assert put_a["uri"] == "datasets/audio/ep1.mp3"
+        assert put_a["digest"] == digest_a
+        assert put_a["media_type"] == "audio/mpeg"
+        assert isinstance(put_a["updated_ts"], int) and put_a["updated_ts"] > 0
+
+        put_b = client.ref_put("models/whisper/v3", digest_b)
+        assert put_b["uri"] == "models/whisper/v3"
+        assert put_b["digest"] == digest_b
+
+        assert client.ref_get("datasets/audio/ep1.mp3") == put_a
+        assert [r["uri"] for r in client.ref_ls()] == [
+            "datasets/audio/ep1.mp3",
+            "models/whisper/v3",
+        ]
+        assert [r["uri"] for r in client.ref_ls(prefix="datasets/")] == ["datasets/audio/ep1.mp3"]
+
+        # Upsert updates digest in place.
+        updated = client.ref_put("datasets/audio/ep1.mp3", digest_b)
+        assert updated["digest"] == digest_b
+        assert client.ref_get("datasets/audio/ep1.mp3")["digest"] == digest_b
+
+        # Delete is idempotent.
+        client.ref_rm("datasets/audio/ep1.mp3")
+        client.ref_rm("datasets/audio/ep1.mp3")
+        assert [r["uri"] for r in client.ref_ls()] == ["models/whisper/v3"]
+
+        with pytest.raises(DispatchError) as missing:
+            client.ref_get("datasets/audio/ep1.mp3")
+        assert missing.value.code == "gone"
+
+        with pytest.raises(DispatchError) as bad_uri:
+            client.ref_put("../escape", digest_a)
+        assert bad_uri.value.code == "invalid"

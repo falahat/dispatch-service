@@ -1355,27 +1355,22 @@ async fn ac_capability_isolation_and_escalate_by_attenuation_denied_403() {
 
 // ---------- adversarial: /ac/* PUT size cap & Content-Length (invariant 4) ----------
 
-/// Send a PUT declaring `content_length` without waiting for a huge body write to finish
-/// before reading an early `413` response (on Windows, a server returning `413` and closing
-/// the socket before draining a >1 MiB body causes `hyper`'s client write to abort with
-/// WSAECONNABORTED before it polls the response).
-async fn send_declared_put(
-    base: &str,
-    path: &str,
-    headers: &[(&str, String)],
-    content_length: u64,
-) -> Resp {
+/// Send a raw HTTP/1.1 PUT with caller-controlled framing headers and optional wire body,
+/// returning `(status, body)`. Ignores write errors on `raw_body` so early `400`/`413`
+/// rejections with immediate socket close are read cleanly on Windows and Unix alike.
+async fn send_raw_put(base: &str, path: &str, headers: &[(&str, String)], raw_body: &[u8]) -> Resp {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let authority = base.strip_prefix("http://").unwrap();
     let mut stream = TcpStream::connect(authority).await.unwrap();
-    let mut req = format!(
-        "PUT {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: {content_length}\r\nConnection: close\r\n"
-    );
+    let mut req = format!("PUT {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
+    if !raw_body.is_empty() {
+        let _ = stream.write_all(raw_body).await;
+    }
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut chunk = [0u8; 512];
@@ -1399,6 +1394,19 @@ async fn send_declared_put(
         .map(|(_, b)| b.to_string())
         .unwrap_or_default();
     Resp { status, body }
+}
+
+/// Send a PUT declaring `content_length` without waiting for a huge body write to finish
+/// before reading an early `413` response.
+async fn send_declared_put(
+    base: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    content_length: u64,
+) -> Resp {
+    let mut all = headers.to_vec();
+    all.push(("content-length", content_length.to_string()));
+    send_raw_put(base, path, &all, b"").await
 }
 
 #[tokio::test]
@@ -1452,17 +1460,27 @@ async fn ac_put_without_content_length_is_400() {
     let store = StatefulStore::start().await;
     let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
     let (sk, pk) = holder();
-    let cred = pep.mint(&pk, &["ac_put_clean", "ac_put_dirty"]);
+    let cred = pep.mint(&pk, &["cas_put", "ac_put_clean", "ac_put_dirty"]);
 
-    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+    // Raw HTTP/1.1 PUT with NEITHER Content-Length NOR Transfer-Encoding hits the
+    // dedicated `content_length_required` branch (not the Transfer-Encoding guard).
+    for path in [
+        blob_path(ADDR),
+        ac_clean_path(ADDR),
+        ac_dirty_path(&pk, ADDR),
+    ] {
         let nonce = nonce_b64();
         let pop = sign_cas(&sk, "PUT", &path, &nonce, NOW);
         let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
-        let r = send_chunked(&pep.addr, "PUT", &path, &hdrs, b"x").await;
+        let r = send_raw_put(&pep.addr, &path, &hdrs, b"").await;
         assert_eq!(
             r.status, 400,
-            "chunked PUT {path} without Content-Length must be 400: {}",
+            "PUT {path} with neither Content-Length nor Transfer-Encoding must be 400: {}",
             r.body
+        );
+        assert_eq!(
+            r.body, "content_length_required",
+            "expected content_length_required for {path}"
         );
     }
     assert!(store.seen().is_empty());
@@ -1763,16 +1781,53 @@ async fn put_with_transfer_encoding_is_rejected_400() {
     ] {
         let nonce = nonce_b64();
         let pop = sign_cas(&sk, "PUT", &path, &nonce, NOW);
-        let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
-        let r = send_chunked(&pep.addr, "PUT", &path, &hdrs, b"hello").await;
+        let mut hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+        hdrs.push(("transfer-encoding", "chunked".to_string()));
+        let r = send_raw_put(&pep.addr, &path, &hdrs, b"5\r\nhello\r\n0\r\n\r\n").await;
         assert_eq!(
             r.status, 400,
             "Transfer-Encoding on PUT {path} must be 400: {}",
             r.body
         );
+        assert_eq!(
+            r.body, "transfer_encoding_not_allowed",
+            "expected transfer_encoding_not_allowed for {path}"
+        );
     }
     assert!(
         store.seen().is_empty(),
         "rejected Transfer-Encoding PUT must never reach backend"
+    );
+}
+
+#[tokio::test]
+async fn put_with_transfer_encoding_and_content_length_smuggling_is_400() {
+    // Classic CL.TE smuggling attempt: both Transfer-Encoding: chunked and Content-Length
+    // on the same PUT must fail closed with 400 and never reach the backend.
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["cas_put", "ac_put_clean", "ac_put_dirty"]);
+
+    for path in [
+        blob_path(ADDR),
+        ac_clean_path(ADDR),
+        ac_dirty_path(&pk, ADDR),
+    ] {
+        let nonce = nonce_b64();
+        let pop = sign_cas(&sk, "PUT", &path, &nonce, NOW);
+        let mut hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+        hdrs.push(("transfer-encoding", "chunked".to_string()));
+        hdrs.push(("content-length", "5".to_string()));
+        let r = send_raw_put(&pep.addr, &path, &hdrs, b"5\r\nhello\r\n0\r\n\r\n").await;
+        assert_eq!(
+            r.status, 400,
+            "CL+TE smuggling PUT {path} must be 400: {}",
+            r.body
+        );
+    }
+    assert!(
+        store.seen().is_empty(),
+        "smuggled PUT must never reach backend"
     );
 }

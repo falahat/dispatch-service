@@ -225,11 +225,19 @@ func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPURe
 		// another: a single runner serves one job at a time, and taking the globally
 		// oldest job let an older transcribe backlog starve embed for 36h (2026-07). Rotate
 		// the starting lane each claim; within a lane, oldest-runnable still wins.
+		var activeByLane map[string]map[string]bool
+		if d.cfg.LocalPreferWaitS > 0 && !ok {
+			activeByLane, err = d.activePreferredNodesByLane(tx, open, now)
+			if err != nil {
+				return err
+			}
+		}
 		numLanes := len(open)
 		start := int(d.claimSeq.Add(1) % uint64(numLanes))
 		filter := filterFor(offered, reserve)
 		for i := 0; i < numLanes && !ok; i++ {
-			job, ok, err = d.selectClaimableInLane(tx, open[(start+i)%numLanes], node, ramFreeMB, now, filter)
+			lane := open[(start+i)%numLanes]
+			job, ok, err = d.selectClaimableInLane(tx, lane, node, ramFreeMB, now, filter, activeByLane[lane])
 			if err != nil {
 				return err
 			}
@@ -349,13 +357,17 @@ func (d *Dispatcher) Unclaim(g wire.Grant) error {
 	return err
 }
 
+// preferCandidateLimit bounds how many queued jobs one lane scan examines when
+// skipping jobs temporarily deferred for preferred nodes.
+const preferCandidateLimit = 64
+
 // selectClaimableInLane returns the oldest runnable QUEUED job in ONE lane that a
 // runner on node may run and its GPUs and RAM admit: next_attempt_at in the past,
 // ordered by priority then age. When LocalPreferWaitS > 0, jobs naming prefer_nodes
 // are briefly deferred for non-preferred runners while an online, non-held,
 // non-draining runner on a preferred node is heard from. The caller rotates over
 // the open lanes for cross-lane fairness (see tryClaim), so this stays a single-lane query.
-func (d *Dispatcher) selectClaimableInLane(tx *sql.Tx, lane, node string, ramFreeMB *int, now int64, f gpuFilter) (Job, bool, error) {
+func (d *Dispatcher) selectClaimableInLane(tx *sql.Tx, lane, node string, ramFreeMB *int, now int64, f gpuFilter, activeNodes map[string]bool) (Job, bool, error) {
 	gpuCond, gpuArgs := f.sql()
 	nodeCond, nodeArgs := onNode(node)
 	args := []any{lane, now}
@@ -367,7 +379,7 @@ func (d *Dispatcher) selectClaimableInLane(tx *sql.Tx, lane, node string, ramFre
 		args = append(args, *ramFreeMB)
 	}
 
-	if d.cfg.LocalPreferWaitS <= 0 {
+	if d.cfg.LocalPreferWaitS <= 0 || len(activeNodes) == 0 {
 		query := `SELECT ` + jobColumns + ` FROM jobs
 			WHERE state='QUEUED' AND lane=? AND next_attempt_at<=? AND ` + gpuCond + ` AND ` + nodeCond + ramCond + `
 			ORDER BY priority ASC, created_ts ASC LIMIT 1`
@@ -382,15 +394,11 @@ func (d *Dispatcher) selectClaimableInLane(tx *sql.Tx, lane, node string, ramFre
 		return job, true, nil
 	}
 
-	activeNodes, err := d.activePreferredNodes(tx, lane, now)
-	if err != nil {
-		return Job{}, false, err
-	}
 	waitMS := int64(d.cfg.LocalPreferWaitS) * 1000
 	query := `SELECT ` + jobColumns + ` FROM jobs
 		WHERE state='QUEUED' AND lane=? AND next_attempt_at<=? AND ` + gpuCond + ` AND ` + nodeCond + ramCond + `
-		ORDER BY priority ASC, created_ts ASC`
-	rows, err := tx.Query(query, args...)
+		ORDER BY priority ASC, created_ts ASC LIMIT ?`
+	rows, err := tx.Query(query, append(args, preferCandidateLimit)...)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -424,9 +432,13 @@ func shouldDeferForPreferred(job Job, node string, now, waitMS int64, activeNode
 	return false
 }
 
-// activePreferredNodes returns the set of nodes with at least one online, non-held,
-// non-draining, non-quarantined runner serving lane.
-func (d *Dispatcher) activePreferredNodes(tx *sql.Tx, lane string, now int64) (map[string]bool, error) {
+// activePreferredNodesByLane computes, once per claim, the set of nodes with at
+// least one online, non-held, non-draining, non-quarantined runner per requested lane.
+func (d *Dispatcher) activePreferredNodesByLane(tx *sql.Tx, wantedLanes []string, now int64) (map[string]map[string]bool, error) {
+	wanted := make(map[string]bool, len(wantedLanes))
+	for _, l := range wantedLanes {
+		wanted[l] = true
+	}
 	since := d.heardSince(now)
 	rows, err := tx.Query(
 		`SELECT r.node, r.lanes FROM runners r
@@ -439,7 +451,7 @@ func (d *Dispatcher) activePreferredNodes(tx *sql.Tx, lane string, now int64) (m
 		return nil, err
 	}
 	defer rows.Close()
-	active := map[string]bool{}
+	byLane := map[string]map[string]bool{}
 	for rows.Next() {
 		var rnode, lanesJSON sql.NullString
 		if err := rows.Scan(&rnode, &lanesJSON); err != nil {
@@ -449,11 +461,20 @@ func (d *Dispatcher) activePreferredNodes(tx *sql.Tx, lane string, now int64) (m
 			continue
 		}
 		var lanes []string
-		if json.Unmarshal([]byte(lanesJSON.String), &lanes) == nil && slices.Contains(lanes, lane) {
-			active[rnode.String] = true
+		if json.Unmarshal([]byte(lanesJSON.String), &lanes) != nil {
+			continue
+		}
+		for _, lane := range lanes {
+			if !wanted[lane] {
+				continue
+			}
+			if byLane[lane] == nil {
+				byLane[lane] = map[string]bool{}
+			}
+			byLane[lane][rnode.String] = true
 		}
 	}
-	return active, rows.Err()
+	return byLane, rows.Err()
 }
 
 // laneCount counts jobs in a lane in a given state.

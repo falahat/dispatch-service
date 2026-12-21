@@ -269,44 +269,26 @@ impl CasProxy {
             Err(e) => return deny(&method, &path, e),
         };
 
-        match &route {
-            CasPath::AcClean { .. } | CasPath::AcDirty { .. } => {
-                // Defense-in-depth fail-closed guard (also enforced in Datalog): runners
-                // (`right("lease")`) NEVER access `/ac/*`, even when `self.leases` is None,
-                // and credentials whose authority rights cannot be read are denied too.
-                let runner = authority_rights(&areq.biscuit_b64, &self.root_pub)
-                    .is_none_or(|rights| rights.iter().any(|right| right == "lease"));
-                if runner {
-                    log::warn!(
-                        "cas: {} {} denied: runner credential forbidden on /ac/ ({})",
-                        method,
-                        printable(&path),
-                        identity.id
-                    );
-                    return text(StatusCode::FORBIDDEN, "forbidden");
-                }
-            }
-            CasPath::Blob { hex } => {
-                // Per-lease narrowing of runner credentials.
-                if let Some(book) = &self.leases {
-                    let runner = authority_rights(&areq.biscuit_b64, &self.root_pub)
-                        .is_none_or(|rights| rights.iter().any(|right| right == "lease"));
-                    let allowed = !runner
-                        || if method == Method::GET {
-                            book.may_read(&identity.id, hex, now)
-                        } else {
-                            book.holds_lease(&identity.id, now)
-                        };
-                    if !allowed {
-                        log::warn!(
-                            "cas: {} {} denied: not in a live lease of {}",
-                            method,
-                            printable(&path),
-                            identity.id
-                        );
-                        return text(StatusCode::FORBIDDEN, "not_in_lease");
-                    }
-                }
+        // Runner credentials (`right("lease")`) are already denied unconditionally on `/ac/*`
+        // inside `verify()` via Datalog `deny if right("lease")` (even when `self.leases` is
+        // None). On `/blobs/*`, narrow runner credentials to their live leases.
+        if let (CasPath::Blob { hex }, Some(book)) = (&route, &self.leases) {
+            let runner = authority_rights(&areq.biscuit_b64, &self.root_pub)
+                .is_none_or(|rights| rights.iter().any(|right| right == "lease"));
+            let allowed = !runner
+                || if method == Method::GET {
+                    book.may_read(&identity.id, hex, now)
+                } else {
+                    book.holds_lease(&identity.id, now)
+                };
+            if !allowed {
+                log::warn!(
+                    "cas: {} {} denied: not in a live lease of {}",
+                    method,
+                    printable(&path),
+                    identity.id
+                );
+                return text(StatusCode::FORBIDDEN, "not_in_lease");
             }
         }
 

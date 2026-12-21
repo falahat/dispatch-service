@@ -1,16 +1,8 @@
-"""Single-flight HTTP/1.1 invoke server (TCP ``host:port`` or Unix domain socket).
-
-Implements ``contracts/INVOKE.md``:
-
-* ``GET /healthz`` -> readiness + op metadata + live GPU / reclaimable VRAM telemetry.
-* ``POST /invoke`` -> atomic single-flight lock (``409 {"error": "busy"}`` on overlap),
-  ``200`` with ``outputs``/``metrics``/``meta?`` or ``500`` with ``error_class``/``message``.
-* ``Connection: close`` on every response so cancelled or rejected requests never
-  misalign a reused connection.
-"""
+"""Single-flight HTTP/1.1 invoke server (TCP ``host:port`` or Unix domain socket)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -21,17 +13,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Self
 
-from .protocol import (
-    BadInputError,
-    Contained,
-    Executor,
-    InvokeRequest,
-    InvokeResponse,
-    classify_exception,
-)
+from .protocol import BadInputError, Executor, InvokeRequest, classify_exception
 
-_MAX_REQUEST_BODY_BYTES = 16 << 20  # 16 MiB cap on /invoke JSON control payload
-DEFAULT_REQUEST_TIMEOUT_S = 30.0  # socket read/write timeout bounding stalled peers
+_MAX_REQUEST_BODY_BYTES = 16 << 20
+DEFAULT_REQUEST_TIMEOUT_S = 30.0
 
 
 def parse_invoke_addr(addr: str) -> tuple[str, str | tuple[str, int]]:
@@ -45,12 +30,10 @@ def parse_invoke_addr(addr: str) -> tuple[str, str | tuple[str, int]]:
         return "unix", sock_path
     if addr.startswith(("/", "./", "../")):
         return "unix", addr
-
     host, sep, port_str = addr.rpartition(":")
     if not sep or not host:
         raise ValueError(f"INVOKE_ADDR must be host:port or a unix socket path, got {addr!r}")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     try:
         port = int(port_str)
     except ValueError as exc:
@@ -61,20 +44,18 @@ def parse_invoke_addr(addr: str) -> tuple[str, str | tuple[str, int]]:
 
 
 def _build_handler(
-    executor: Executor,
-    invoke_lock: threading.Lock,
-    *,
-    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    executor: Executor, invoke_lock: threading.Lock, *, request_timeout_s: float
 ) -> type[BaseHTTPRequestHandler]:
     class InvokeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = request_timeout_s
 
         def address_string(self) -> str:
-            # UnixStreamServer yields an empty string client_address rather than (host, port).
-            if isinstance(self.client_address, tuple) and self.client_address:
-                return str(self.client_address[0])
-            return "unix"
+            return (
+                str(self.client_address[0])
+                if isinstance(self.client_address, tuple) and self.client_address
+                else "unix"
+            )
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -86,20 +67,6 @@ def _build_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _drain_body(self) -> None:
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is None:
-                return
-            try:
-                remaining = min(max(int(raw_len), 0), _MAX_REQUEST_BODY_BYTES)
-            except ValueError:
-                return
-            while remaining > 0:
-                chunk = self.rfile.read(min(remaining, 65536))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-
         def _read_json_body(self) -> Any:
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
@@ -108,10 +75,8 @@ def _build_handler(
                 length = int(raw_len)
             except ValueError as exc:
                 raise BadInputError("invalid Content-Length header") from exc
-            if length < 0:
-                raise BadInputError("negative Content-Length header")
-            if length > _MAX_REQUEST_BODY_BYTES:
-                raise BadInputError(f"request body exceeds {_MAX_REQUEST_BODY_BYTES} bytes")
+            if length < 0 or length > _MAX_REQUEST_BODY_BYTES:
+                raise BadInputError(f"Content-Length out of bounds: {length}")
             raw = self.rfile.read(length) if length else b""
             try:
                 return json.loads(raw.decode("utf-8"))
@@ -127,26 +92,19 @@ def _build_handler(
 
         def do_POST(self) -> None:
             if self.path != "/invoke":
-                self._drain_body()
                 self._send_json(404, {"error_class": "bad_input", "message": "not found"})
                 return
-
             if not invoke_lock.acquire(blocking=False):
-                self._drain_body()
                 self._send_json(409, {"error": "busy"})
                 return
-
             try:
-                response: InvokeResponse | None = None
-                with Contained() as box:
-                    raw = self._read_json_body()
-                    request = InvokeRequest.from_dict(raw)
-                    response = executor.execute(request)
-                if box.error is not None:
-                    self._send_json(500, classify_exception(box.error).to_dict())
+                try:
+                    request = InvokeRequest.from_dict(self._read_json_body())
+                    payload = executor.execute(request).to_dict()
+                except Exception as exc:
+                    self._send_json(500, classify_exception(exc).to_dict())
                     return
-                assert response is not None
-                self._send_json(200, response.to_dict())
+                self._send_json(200, payload)
             finally:
                 invoke_lock.release()
 
@@ -164,8 +122,7 @@ if sys.platform != "win32":
 
         def server_bind(self) -> None:
             super().server_bind()
-            self.server_name = "unix"
-            self.server_port = 0
+            self.server_name, self.server_port = "unix", 0
 
 
 def _create_http_server(
@@ -180,7 +137,6 @@ def _create_http_server(
             sock_path.unlink(missing_ok=True)
             return _ThreadingUnixHTTPServer(str(sock_path), handler_cls), sock_path
         raise ValueError("Unix domain sockets are not supported on this platform")
-
     assert isinstance(target, tuple)
     host, port = target
     if ":" in host:
@@ -196,18 +152,12 @@ class ComputeServer:
     """Single-flight HTTP/1.1 server hosting an :class:`Executor`."""
 
     def __init__(
-        self,
-        addr: str,
-        executor: Executor,
-        *,
-        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+        self, addr: str, executor: Executor, *, request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
     ) -> None:
         self._executor = executor
         self._invoke_lock = threading.Lock()
         handler_cls = _build_handler(
-            executor,
-            self._invoke_lock,
-            request_timeout_s=request_timeout_s,
+            executor, self._invoke_lock, request_timeout_s=request_timeout_s
         )
         self._httpd, self._unix_path = _create_http_server(addr, handler_cls)
         self._closed = False
@@ -216,20 +166,17 @@ class ComputeServer:
     def address(self) -> str:
         if self._unix_path is not None:
             return str(self._unix_path)
-        server_addr = self._httpd.server_address
-        if isinstance(server_addr, tuple) and len(server_addr) >= 2:
-            host_str = str(server_addr[0])
-            port = server_addr[1]
-            if ":" in host_str:
-                return f"[{host_str}]:{port}"
-            return f"{host_str}:{port}"
-        return str(server_addr)
+        addr = self._httpd.server_address
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            host = str(addr[0])
+            return f"[{host}]:{addr[1]}" if ":" in host else f"{host}:{addr[1]}"
+        return str(addr)
 
     @property
     def url(self) -> str:
-        if self._unix_path is not None:
-            return f"unix:{self._unix_path}"
-        return f"http://{self.address}"
+        return (
+            f"unix:{self._unix_path}" if self._unix_path is not None else f"http://{self.address}"
+        )
 
     def serve_forever(self) -> None:
         self._httpd.serve_forever()
@@ -245,10 +192,8 @@ class ComputeServer:
             self._httpd.server_close()
         finally:
             if self._unix_path is not None:
-                try:
+                with contextlib.suppress(OSError):
                     os.unlink(self._unix_path)
-                except OSError:
-                    pass
             self._executor.close()
 
     def __enter__(self) -> Self:

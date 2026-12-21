@@ -433,3 +433,28 @@ def test_warm_worker_evicted_on_oom_and_timeout(tmp_path: Path) -> None:
         assert _read_out(w3)["pid"] != pid2
     finally:
         host.close()
+
+
+def test_concurrent_direct_execute_is_serialized(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    mod_dir = tmp_path / "mods"
+    mod_dir.mkdir()
+    (mod_dir / "multi_ops.py").write_text(_MULTI_OP_MODULE, encoding="utf-8")
+
+    host = ModelHost(
+        "multi_ops",
+        ops=["op_a"],
+        max_warm_ops=1,
+        idle_evict_s=60.0,
+        module_paths=[mod_dir],
+    )
+    try:
+        pairs = [_make_req(tmp_path, f"conc_{i}", "op_a") for i in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda p: host.execute(p[0]), pairs))
+        outs = [_read_out(w) for _r, w in pairs]
+        assert len({o["pid"] for o in outs}) == 1
+        assert sorted(o["calls"] for o in outs) == [1, 2, 3, 4]
+    finally:
+        host.close()

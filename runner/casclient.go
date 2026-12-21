@@ -358,11 +358,19 @@ func (c *CAS) GetBytes(ctx context.Context, a artifact.Address) ([]byte, error) 
 	}
 	if c.cacheDir != "" {
 		cp := c.cachePath(a)
-		if b, err := os.ReadFile(cp); err == nil {
-			if a.Matches(b) {
-				return b, nil
+		if f, err := os.Open(cp); err == nil {
+			fi, serr := f.Stat()
+			if serr != nil || !fi.Mode().IsRegular() {
+				f.Close()
+				removeReadOnly(cp)
+			} else {
+				b, rerr := io.ReadAll(f)
+				f.Close()
+				if rerr == nil && a.Matches(b) {
+					return b, nil
+				}
+				removeReadOnly(cp)
 			}
-			removeReadOnly(cp)
 		}
 	}
 	req, err := c.newReq(ctx, http.MethodGet, a, nil)
@@ -378,7 +386,7 @@ func (c *CAS) GetBytes(ctx context.Context, a artifact.Address) ([]byte, error) 
 		return nil, &casError{casMiss, fmt.Errorf("blob %s not found", a)}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &casError{casOther, fmt.Errorf("GET %s: status %d", a, resp.StatusCode)}
+		return nil, &casError{casKindForStatus(resp.StatusCode), fmt.Errorf("GET %s: status %d", a, resp.StatusCode)}
 	}
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {

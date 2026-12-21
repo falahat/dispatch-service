@@ -1,17 +1,4 @@
-"""Opt-in per-op warm worker pool (``ModelHost``).
-
-Keeps model-heavy ops warm across invocations without coupling unrelated ops into one
-process:
-
-* Keyed **per-op** (e.g. ``embed`` never boots ``transcribe`` / Whisper).
-* Caps resident warm ops (``max_warm_ops=1`` per GPU by default), synchronously stopping
-  the evicted op's subprocess before spawning a new one so CUDA contexts are freed first.
-* Background idle reaper shuts down warm subprocesses after ``idle_evict_s`` (default
-  120 s) so VRAM returns to 0 and never starves ``dispatcherd`` placement.
-* Reports ``vram_reclaimable_mb`` in ``/healthz`` for resident warm workers.
-* **Security invariant:** ``dirty=True`` requests ALWAYS bypass warm pools and run in a
-  fresh isolated :class:`SubprocessRunner`.
-"""
+"""Opt-in per-op warm worker pool (``ModelHost``)."""
 
 from __future__ import annotations
 
@@ -28,10 +15,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ._worker import read_frame, write_frame
+from ._worker import decode_reply, parse_gpu_telemetry, read_frame, write_frame
 from .protocol import (
     BadInputError,
-    Contained,
     FatalError,
     HealthStatus,
     InvokeError,
@@ -43,19 +29,14 @@ from .runner import SubprocessRunner, build_worker_env, default_op_label, kill_p
 
 _ENDS_WORKER = frozenset({"oom", "fatal", "timeout"})
 _STOP_TIMEOUT_S = 5.0
-_STDERR_RING_BYTES = 64 * 1024  # bounded stderr ring buffer per warm worker
+_STDERR_RING_BYTES = 64 * 1024
 
 
 class _WarmWorker:
-    """Handle to a single long-lived warm worker subprocess for one op."""
+    """Handle to one long-lived warm worker subprocess for a single op."""
 
     def __init__(
-        self,
-        module: str,
-        op: str,
-        *,
-        module_paths: tuple[str, ...],
-        python_executable: str,
+        self, module: str, op: str, *, module_paths: tuple[str, ...], python_executable: str
     ) -> None:
         self.op = op
         self._state_lock = threading.Lock()
@@ -64,7 +45,6 @@ class _WarmWorker:
         self._vram_free_mb: int | None = None
         self._vram_used_mb: int | None = None
         self._stopped = False
-
         self._stderr_lock = threading.Lock()
         self._stderr_buf = bytearray()
 
@@ -78,38 +58,30 @@ class _WarmWorker:
             module,
             "--op",
             op,
+            *[arg for mp in module_paths for arg in ("--module-path", mp)],
         ]
-        for mp in module_paths:
-            cmd.extend(["--module-path", mp])
-
-        env = build_worker_env(dirty=False, code_dir=None)
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env,
+            env=build_worker_env(dirty=False, code_dir=None),
             start_new_session=(os.name != "nt"),
         )
-        assert self._proc.stdin is not None
-        assert self._proc.stdout is not None
-        assert self._proc.stderr is not None
-        self._stdin = self._proc.stdin
-        self._stdout = self._proc.stdout
-        self._stderr = self._proc.stderr
-
-        # Dedicated reader thread enables portable deadline timeouts on Windows pipes.
-        self._replies: queue.Queue[dict[str, Any] | BaseException | None] = queue.Queue()
+        assert self._proc.stdin and self._proc.stdout and self._proc.stderr
+        self._stdin, self._stdout, self._stderr = (
+            self._proc.stdin,
+            self._proc.stdout,
+            self._proc.stderr,
+        )
+        self._replies: queue.Queue[dict[str, Any] | Exception | None] = queue.Queue()
         self._reader = threading.Thread(
             target=self._read_loop, name=f"warm-reader-{op}", daemon=True
         )
-        self._reader.start()
-
-        # Continuously drain stderr (which also carries redirected user stdout) into a bounded
-        # ring buffer so verbose logs can never fill the OS pipe buffer and deadlock the worker.
         self._stderr_drainer = threading.Thread(
             target=self._drain_stderr, name=f"warm-stderr-{op}", daemon=True
         )
+        self._reader.start()
         self._stderr_drainer.start()
 
     @property
@@ -119,8 +91,7 @@ class _WarmWorker:
     @property
     def alive(self) -> bool:
         with self._state_lock:
-            stopped = self._stopped
-        return not stopped and self._proc.poll() is None
+            return not self._stopped and self._proc.poll() is None
 
     @property
     def last_used(self) -> float:
@@ -131,42 +102,32 @@ class _WarmWorker:
         with self._state_lock:
             return self._gpu, self._vram_free_mb, self._vram_used_mb
 
-    def stderr_tail(self, limit: int = 1024) -> str:
-        with self._stderr_lock:
-            return bytes(self._stderr_buf[-limit:]).decode("utf-8", "replace").strip()
-
     def _drain_stderr(self) -> None:
-        with Contained():
-            while True:
-                chunk = self._stderr.read(8192)
-                if not chunk:
-                    return
+        with contextlib.suppress(Exception):
+            while chunk := self._stderr.read(8192):
                 with self._stderr_lock:
                     self._stderr_buf.extend(chunk)
-                    excess = len(self._stderr_buf) - _STDERR_RING_BYTES
-                    if excess > 0:
-                        del self._stderr_buf[:excess]
+                    if len(self._stderr_buf) > _STDERR_RING_BYTES:
+                        del self._stderr_buf[: len(self._stderr_buf) - _STDERR_RING_BYTES]
 
     def _read_loop(self) -> None:
-        with Contained() as box:
+        try:
             while True:
                 frame = read_frame(self._stdout)
                 self._replies.put(frame)
                 if frame is None:
                     return
-        if box.error is not None:
-            self._replies.put(box.error)
+        except Exception as exc:
+            self._replies.put(exc)
 
     def invoke(self, request: InvokeRequest) -> InvokeResponse:
         remaining = request.remaining_seconds()
         if remaining is not None and remaining <= 0:
             raise TimeoutError_("deadline already passed")
-
         try:
             write_frame(self._stdin, {"cmd": "invoke", "request": request.to_dict()})
         except OSError as exc:
             raise FatalError(f"warm worker pipe write failed: {exc}") from exc
-
         try:
             item = self._replies.get(timeout=remaining)
         except queue.Empty:
@@ -179,38 +140,24 @@ class _WarmWorker:
         if item is None:
             self._proc.poll()
             self._stderr_drainer.join(timeout=0.5)
-            tail = self.stderr_tail()
+            with self._stderr_lock:
+                tail = bytes(self._stderr_buf[-1024:]).decode("utf-8", "replace").strip()
             suffix = f": {tail}" if tail else ""
             raise FatalError(
-                f"warm worker for {self.op!r} exited unexpectedly"
-                f" (code {self._proc.returncode}){suffix}"
+                f"warm worker for {self.op!r} exited (code {self._proc.returncode}){suffix}"
             )
-        if isinstance(item, BaseException):
+        if isinstance(item, Exception):
             raise FatalError(f"warm worker protocol error: {item}") from item
+        return decode_reply(item, request=request, on_telemetry=self._update_telemetry)
 
-        self._update_telemetry(item.get("telemetry"))
-
-        if item.get("ok") is True:
-            return InvokeResponse.from_dict(item.get("response"))
-
-        err_class = item.get("error_class")
-        message = str(item.get("message") or "warm worker failed")
-        if not isinstance(err_class, str):
-            raise FatalError(message)
-        raise InvokeError(message, error_class=err_class)
-
-    def _update_telemetry(self, telemetry: Any) -> None:
-        if not isinstance(telemetry, dict):
-            return
-        gpu = telemetry.get("gpu")
-        free_mb = telemetry.get("vram_free_mb")
-        used_mb = telemetry.get("vram_used_mb")
+    def _update_telemetry(self, telemetry: dict[str, Any]) -> None:
+        gpu, free_mb, used_mb = parse_gpu_telemetry(telemetry)
         with self._state_lock:
-            if isinstance(gpu, str):
+            if gpu is not None:
                 self._gpu = gpu
-            if isinstance(free_mb, int) and not isinstance(free_mb, bool) and free_mb >= 0:
+            if free_mb is not None:
                 self._vram_free_mb = free_mb
-            if isinstance(used_mb, int) and not isinstance(used_mb, bool) and used_mb >= 0:
+            if used_mb is not None:
                 self._vram_used_mb = used_mb
 
     def stop(self, *, force: bool = False) -> None:
@@ -223,21 +170,20 @@ class _WarmWorker:
         elif self._proc.poll() is None:
             with contextlib.suppress(OSError):
                 write_frame(self._stdin, {"cmd": "stop"})
-            try:
-                self._proc.wait(timeout=_STOP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                kill_process_tree(self._proc)
         try:
             self._proc.wait(timeout=_STOP_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             kill_process_tree(self._proc)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self._proc.wait(timeout=2.0)
-        for stream in (self._stdin, self._stdout, self._stderr):
-            with contextlib.suppress(OSError):
-                stream.close()
-        self._reader.join(timeout=2.0)
-        self._stderr_drainer.join(timeout=2.0)
+
+        with contextlib.suppress(OSError):
+            self._stdin.close()
+        for thread, stream in ((self._reader, self._stdout), (self._stderr_drainer, self._stderr)):
+            thread.join(timeout=1.0)
+            if not thread.is_alive():
+                with contextlib.suppress(OSError):
+                    stream.close()
 
 
 class ModelHost:
@@ -256,13 +202,8 @@ class ModelHost:
         module_paths: Sequence[str | Path] = (),
         python_executable: str | None = None,
     ) -> None:
-        if not module:
-            raise ValueError("module must be non-empty")
-        if max_warm_ops < 1:
-            raise ValueError("max_warm_ops must be >= 1")
-        if idle_evict_s <= 0:
-            raise ValueError("idle_evict_s must be > 0")
-
+        if not module or max_warm_ops < 1 or idle_evict_s <= 0:
+            raise ValueError("module must be non-empty, max_warm_ops >= 1, and idle_evict_s > 0")
         self._module = module
         self._ops = frozenset(ops)
         self._op_label = default_op_label(module, ops)
@@ -284,13 +225,14 @@ class ModelHost:
             python_executable=python_executable,
         )
 
+        self._exec_lock = threading.Lock()
         self._lock = threading.Lock()
         self._workers: OrderedDict[str, _WarmWorker] = OrderedDict()
         self._active_op: str | None = None
         self._evict_gen = 0
         self._gpu: str | None = None
         self._vram_free_mb: int | None = None
-        self._saw_vram_accounting = False
+        self._saw_vram = False
         self._closed = False
 
         self._stop_reaper = threading.Event()
@@ -301,38 +243,33 @@ class ModelHost:
         atexit.register(self.close)
 
     def warm_ops(self) -> list[str]:
-        """Currently resident warm ops (ordered least- to most-recently used)."""
         with self._lock:
             return [op for op, w in self._workers.items() if w.alive]
 
     def worker_pid(self, op: str) -> int | None:
-        """PID of the resident warm worker for ``op``, or ``None`` if cold."""
         with self._lock:
-            worker = self._workers.get(op)
-            return worker.pid if worker is not None and worker.alive else None
+            w = self._workers.get(op)
+            return w.pid if w is not None and w.alive else None
 
     def health(self) -> HealthStatus:
         with self._lock:
             reclaimable_total = 0
             any_used = False
-            gpu = self._gpu
-            free_mb = self._vram_free_mb
+            gpu, free_mb = self._gpu, self._vram_free_mb
             for worker in self._workers.values():
                 if not worker.alive:
                     continue
                 w_gpu, w_free, w_used = worker.telemetry_snapshot()
-                if w_gpu is not None:
-                    gpu = w_gpu
-                if w_free is not None:
-                    free_mb = w_free
+                gpu = w_gpu if w_gpu is not None else gpu
+                free_mb = w_free if w_free is not None else free_mb
                 if w_used is not None:
                     reclaimable_total += w_used
                     any_used = True
-            reclaimable: int | None = None
-            if any_used:
-                reclaimable = reclaimable_total
-            elif self._saw_vram_accounting or gpu is not None:
-                reclaimable = 0
+            reclaimable = (
+                reclaimable_total
+                if any_used
+                else (0 if self._saw_vram or gpu is not None else None)
+            )
             return HealthStatus(
                 ready=not self._closed,
                 op=self._op_label,
@@ -345,30 +282,27 @@ class ModelHost:
     def execute(self, request: InvokeRequest) -> InvokeResponse:
         if self._ops and request.op not in self._ops:
             raise BadInputError(f"op {request.op!r} is not served by this compute container")
-
-        # CRITICAL SECURITY INVARIANT: dirty code overlays NEVER share or touch warm workers.
-        # Evict all resident warm workers first so any held GPU VRAM is freed before fallback runs.
-        if request.dirty:
-            self.evict_all()
-            return self._fallback.execute(request)
-
-        worker = self._acquire_worker(request.op)
-        try:
-            response = worker.invoke(request)
-            self._sync_telemetry(worker)
-            return response
-        except InvokeError as exc:
-            self._sync_telemetry(worker)
-            if exc.error_class in _ENDS_WORKER or not worker.alive:
+        with self._exec_lock:
+            if request.dirty:
+                self.evict_all()
+                return self._fallback.execute(request)
+            worker = self._acquire_worker(request.op)
+            try:
+                response = worker.invoke(request)
+                self._sync_telemetry(worker)
+                return response
+            except InvokeError as exc:
+                self._sync_telemetry(worker)
+                if exc.error_class in _ENDS_WORKER or not worker.alive:
+                    self._evict_worker(request.op, worker)
+                raise
+            except BaseException:
                 self._evict_worker(request.op, worker)
-            raise
-        except BaseException:
-            self._evict_worker(request.op, worker)
-            raise
-        finally:
-            with self._lock:
-                if self._active_op == request.op:
-                    self._active_op = None
+                raise
+            finally:
+                with self._lock:
+                    if self._active_op == request.op:
+                        self._active_op = None
 
     def _acquire_worker(self, op: str) -> _WarmWorker:
         to_stop: list[_WarmWorker] = []
@@ -381,25 +315,17 @@ class ModelHost:
                     self._workers.move_to_end(op)
                     self._active_op = op
                     return existing
-                self._workers.pop(op, None)
-                to_stop.append(existing)
-
-            # Evict oldest warm ops before spawning so GPU VRAM is freed first.
+                to_stop.append(self._workers.pop(op))
             while len(self._workers) >= self._max_warm_ops:
-                _old_op, old_worker = self._workers.popitem(last=False)
-                to_stop.append(old_worker)
+                to_stop.append(self._workers.popitem(last=False)[1])
             self._active_op = op
             spawn_gen = self._evict_gen
 
         for dead in to_stop:
             dead.stop()
-
         try:
             worker = _WarmWorker(
-                self._module,
-                op,
-                module_paths=self._module_paths,
-                python_executable=self._python,
+                self._module, op, module_paths=self._module_paths, python_executable=self._python
             )
         except BaseException:
             with self._lock:
@@ -407,14 +333,18 @@ class ModelHost:
                     self._active_op = None
             raise
 
+        stale = False
         with self._lock:
             if self._closed or self._evict_gen != spawn_gen:
                 if self._active_op == op:
                     self._active_op = None
-                worker.stop(force=True)
-                raise FatalError("model host evicted or closed during worker startup")
-            self._workers[op] = worker
-            return worker
+                stale = True
+            else:
+                self._workers[op] = worker
+        if stale:
+            worker.stop(force=True)
+            raise FatalError("model host evicted or closed during worker startup")
+        return worker
 
     def _sync_telemetry(self, worker: _WarmWorker) -> None:
         w_gpu, w_free, w_used = worker.telemetry_snapshot()
@@ -424,7 +354,7 @@ class ModelHost:
             if w_free is not None:
                 self._vram_free_mb = w_free
             if w_used is not None:
-                self._saw_vram_accounting = True
+                self._saw_vram = True
 
     def _evict_worker(self, op: str, worker: _WarmWorker) -> None:
         with self._lock:
@@ -437,28 +367,25 @@ class ModelHost:
             self.reap_idle()
 
     def reap_idle(self) -> list[str]:
-        """Evict any idle warm workers past ``idle_evict_s`` (or already dead)."""
         now = time.monotonic()
         expired: list[tuple[str, _WarmWorker]] = []
         with self._lock:
-            for op, worker in list(self._workers.items()):
-                if op == self._active_op:
-                    continue
-                if not worker.alive or (now - worker.last_used) >= self._idle_evict_s:
-                    self._workers.pop(op)
-                    expired.append((op, worker))
-        for _op, worker in expired:
-            worker.stop()
+            for op, w in list(self._workers.items()):
+                if op != self._active_op and (
+                    not w.alive or (now - w.last_used) >= self._idle_evict_s
+                ):
+                    expired.append((op, self._workers.pop(op)))
+        for _op, w in expired:
+            w.stop()
         return [op for op, _ in expired]
 
     def evict_all(self) -> None:
-        """Stop all resident warm workers immediately."""
         with self._lock:
             self._evict_gen += 1
             workers = list(self._workers.values())
             self._workers.clear()
-        for worker in workers:
-            worker.stop()
+        for w in workers:
+            w.stop()
 
     def close(self) -> None:
         with self._lock:

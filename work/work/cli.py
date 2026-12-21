@@ -8,10 +8,10 @@ import json
 import shlex
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from .config import (
     hash_uv_lock_slice,
@@ -20,44 +20,31 @@ from .config import (
     load_platform_config,
     write_env_lock,
 )
-from .executor import (
-    LocalInProcExecutor,
-    TargetSpec,
-    ensure_clean_or_warn,
-    select_target,
-)
+from .executor import LocalInProcExecutor, TargetSpec, ensure_clean_or_warn, select_target
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import load_models_lock, sync_models
-from .stage import (
-    Stage,
-    Workflow,
-    collect_output_handles,
-    use_executor,
-)
+from .stage import Stage, Workflow, collect_output_handles, use_executor
 from .store import LocalStore, Store
 from .types import ArtifactRef, Dir, File, validate_digest
 
+_CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
+
 
 def _load_target_obj(spec: str) -> Any:
-    """Resolve `module:attr`, `module.attr`, or `module` (single Workflow/Stage)."""
     if ":" in spec:
         mod_name, attr = spec.split(":", 1)
-        mod = importlib.import_module(mod_name)
-        return getattr(mod, attr)
+        return getattr(importlib.import_module(mod_name), attr)
     try:
         mod = importlib.import_module(spec)
     except ModuleNotFoundError:
         if "." not in spec:
             raise
         mod_name, attr = spec.rsplit(".", 1)
-        mod = importlib.import_module(mod_name)
-        return getattr(mod, attr)
-    for obj in vars(mod).values():
-        if isinstance(obj, Workflow):
-            return obj
-    for obj in vars(mod).values():
-        if isinstance(obj, Stage):
-            return obj
+        return getattr(importlib.import_module(mod_name), attr)
+    for kind in (Workflow, Stage):
+        for obj in vars(mod).values():
+            if isinstance(obj, kind):
+                return obj
     raise LookupError(f"No @workflow or @stage found in module {spec!r}")
 
 
@@ -78,94 +65,72 @@ def _parse_param_value(raw: str) -> Any:
         return raw
 
 
-def _resolve_input_arg(raw: str, store: Store) -> File[None] | Dir[None]:
-    """Resolve `ref://...`, `cas://sha256:...`, or local filesystem path into a handle."""
-    if raw.startswith("ref://"):
-        entry = store.ref_get(raw)
-        if entry is None:
-            raise FileNotFoundError(f"Asset ref not found: {raw}")
+def _ref_from_uri(uri: str, store: Store) -> tuple[ArtifactRef, str]:
+    if uri.startswith("ref://"):
+        if (entry := store.ref_get(uri)) is None:
+            raise FileNotFoundError(f"Ref not found: {uri}")
         digest = str(entry["digest"])
-        size = store.blob_size(digest)
-        name = Path(raw[6:]).name or "file"
-        media_type = str(entry.get("media_type", "application/octet-stream"))
-        if "manifest" in media_type:
-            return Dir(
-                ref=ArtifactRef(
-                    digest=digest, size_bytes=size, kind="manifest", media_type=media_type
-                ),
-                filename=name,
-            )
-        return File(
-            ref=ArtifactRef(digest=digest, size_bytes=size, kind="blob", media_type=media_type),
-            filename=name,
-        )
-    if raw.startswith("cas://"):
-        digest = raw[6:]
+        mt = str(entry.get("media_type", "application/octet-stream"))
+        kind: Literal["blob", "manifest"] = "manifest" if "manifest" in mt else "blob"
+        return ArtifactRef(digest, store.blob_size(digest), kind, mt), Path(uri[6:]).name or "file"
+    if uri.startswith("cas://"):
+        digest = uri[6:]
         validate_digest(digest)
-        size = store.blob_size(digest)
-        return File(ref=ArtifactRef(digest=digest, size_bytes=size, kind="blob"), filename="blob")
+        return ArtifactRef(digest, store.blob_size(digest), "blob"), "blob"
+    raise ValueError(f"Expected explicit ref:// or cas:// URI, got {uri!r}")
+
+
+def _resolve_input_arg(raw: str, store: Store) -> File[None] | Dir[None]:
+    if raw.startswith(("ref://", "cas://")):
+        ref, name = _ref_from_uri(raw, store)
+        return Dir(ref, filename=name) if ref.kind == "manifest" else File(ref, filename=name)
     p = Path(raw)
     if p.is_dir():
-        ref = store.put_dir(p)
-        return Dir(ref=ref, filename=p.name or "dir", _local_path=p)
+        return Dir(store.put_dir(p), p.name or "dir", None, p)
     if p.is_file():
-        ref = store.put_file(p)
-        return File(ref=ref, filename=p.name, _local_path=p)
+        return File(store.put_file(p), p.name, None, p)
     raise FileNotFoundError(f"Input path does not exist: {raw}")
 
 
+def _parse_call_kwargs(args: argparse.Namespace, store: Store) -> dict[str, Any]:
+    kw: dict[str, Any] = {
+        k: _resolve_input_arg(v, store) for k, v in _parse_kv_pairs(args.input).items()
+    }
+    kw.update({k: _parse_param_value(v) for k, v in _parse_kv_pairs(args.param).items()})
+    return kw
+
+
 def _open_local_store(cas_dir: str | None) -> LocalStore:
-    if cas_dir:
-        base = Path(cas_dir)
+    return LocalStore(Path(cas_dir) if cas_dir else load_client_config().local_cas_dir)
+
+
+def render_lineage(target: str, store: Store, *, max_depth: int = 16) -> str:
+    if target.startswith(("ref://", "cas://")):
+        digest = _ref_from_uri(target, store)[0].digest
+        short = f"{digest[:19]}..."
+        label = f"{target} ({short})" if target.startswith("ref://") else short
+    elif target.startswith("sha256:"):
+        digest, label = target, target
     else:
-        base = load_client_config().local_cas_dir
-    return LocalStore(base)
-
-
-def render_lineage(
-    target: str,
-    store: Store,
-    *,
-    max_depth: int = 16,
-) -> str:
-    """Recursive ~40-LOC provenance tree reader directly over `/ac/` `ActionRecord` JSON."""
-    digest = target
-    label = target
-    if target.startswith("ref://"):
-        entry = store.ref_get(target)
-        if entry is None:
-            raise FileNotFoundError(f"Ref not found: {target}")
-        digest = str(entry["digest"])
-        label = f"{target} ({digest[:19]}...)"
-    elif target.startswith("cas://"):
-        digest = target[6:]
-        label = f"{digest[:19]}..."
-    elif not target.startswith("sha256:"):
-        p = Path(target)
-        if not p.is_file():
+        if not (p := Path(target)).is_file():
             raise FileNotFoundError(f"Lineage target not found: {target}")
         digest = sha256_file(p)
         label = f"{p.name} ({digest[:19]}...)"
-
     validate_digest(digest)
-    lines: list[str] = [label]
-    visited: set[str] = set()
+    lines, visited = [label], set[str]()
 
-    def _walk(cur_digest: str, indent: str, depth: int) -> None:
-        if depth > max_depth or cur_digest in visited:
+    def _walk(cur: str, indent: str, depth: int) -> None:
+        if depth > max_depth or cur in visited or (rec := store.ac_find_by_output(cur)) is None:
             return
-        visited.add(cur_digest)
-        rec = store.ac_find_by_output(cur_digest)
-        if rec is None:
-            return
-        params_str = ", ".join(f"{k}={v!r}" for k, v in sorted(rec.semantic_params.items()))
-        dirty_tag = "-dirty" if rec.provenance.dirty else ""
-        lines.append(f"{indent}+- produced_by: {rec.op}{dirty_tag} ({params_str})")
+        visited.add(cur)
+        params_s = ", ".join(f"{k}={v!r}" for k, v in sorted(rec.semantic_params.items()))
+        tag = "-dirty" if rec.provenance.dirty else ""
+        lines.append(f"{indent}+- produced_by: {rec.op}{tag} ({params_s})")
         for slot, inp in sorted(rec.inputs.items()):
-            inp_addr = str(inp.get("address", ""))
-            lines.append(f"{indent}|   +- {slot}: {inp_addr[:19]}...")
-            if inp_addr.startswith("sha256:"):
-                _walk(inp_addr, indent + "|   |   ", depth + 1)
+            addr = str(inp.get("address", ""))
+            lines.append(f"{indent}|   +- {slot}: {addr[:19]}...")
+            if addr.startswith("sha256:"):
+                _walk(addr, indent + "|   |   ", depth + 1)
         lines.append(
             f"{indent}+- runtime: env={rec.env_compat_key[:19]} "
             f"(node={rec.provenance.runner_node}, wall={rec.provenance.wall_s:.2f}s)"
@@ -178,101 +143,68 @@ def render_lineage(
 def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
-    budget = Decimal(args.budget)
-    if budget < Decimal("0.00"):
+    if Decimal(args.budget) < Decimal("0.00"):
         raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
+    if not args.local:
+        cfg = load_client_config()
+        if not cfg.control_plane or not cfg.cas_url:
+            raise ValueError("Remote execution (--no-local) requires control_plane and cas_url")
+        raise NotImplementedError("Remote CLI transport requires dispatch_client connection setup")
     store = _open_local_store(args.cas_dir)
     if args.clean:
-        env_lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
-        img_rev = ""
-        if env_lock and env_lock.envs:
-            img_rev = next(iter(env_lock.envs.values())).image_revision
+        lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
+        rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
         ensure_clean_or_warn(
-            repo_root=Path.cwd(),
-            clean_required=True,
-            image_revision=img_rev,
-            interactive=False,
-            stderr=stderr,
+            repo_root=Path.cwd(), clean_required=True, image_revision=rev,
+            interactive=False, stderr=stderr,
         )
     target = _load_target_obj(args.target)
-    models_lock = load_models_lock(Path(args.models_lock)) if args.models_lock else {}
-    executor = LocalInProcExecutor(
-        store,
-        dirty=not args.clean,
-        explain_miss=args.explain_miss,
-        pdb_on_error=args.pdb,
-        models_lock=models_lock,
+    ex = LocalInProcExecutor(
+        store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
+        models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
         stderr=stderr,
     )
-    call_kwargs: dict[str, Any] = {}
-    for k, v in _parse_kv_pairs(args.input).items():
-        call_kwargs[k] = _resolve_input_arg(v, store)
-    for k, v in _parse_kv_pairs(args.param).items():
-        call_kwargs[k] = _parse_param_value(v)
-
-    if isinstance(target, Stage):
-        bound = target.bind_arguments(**call_kwargs)
-        res = target.resolve_resources(bound)
-        local_targets = [
-            TargetSpec(node="local", lane="local", tier="local", vram_mb=12288, ram_mb=32768)
-        ]
-        select_target(res, local_targets, budget_usd=budget, prefer_nodes=args.prefer)
-
-    with use_executor(executor):
-        result = target.run(**call_kwargs) if isinstance(target, Stage) else target(**call_kwargs)
-
+    kw = _parse_call_kwargs(args, store)
+    with use_executor(ex):
+        result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
     if args.out:
         out_dir = Path(args.out)
         out_dir.mkdir(parents=True, exist_ok=True)
-        for slot_name, handle in collect_output_handles(result):
-            ref = handle.ref
-            if ref is None:
-                ref = store.put_file(handle.path) if isinstance(handle, File) else store.put_dir(
-                    handle.path
-                )
-            dest_name = handle.filename if isinstance(handle, File) else slot_name
-            exported = store.export_output(ref, out_dir / dest_name)
-            stdout.write(f"Copied output -> {exported}\n")
+        for slot, h in collect_output_handles(result):
+            ref = h.ref or (
+                store.put_file(h.path) if isinstance(h, File) else store.put_dir(h.path)
+            )
+            dest = out_dir / (h.filename if isinstance(h, File) else slot)
+            stdout.write(f"Copied output -> {store.export_output(ref, dest)}\n")
     else:
         stdout.write(f"OK: {result!r}\n")
     return 0
 
 
 def _cmd_plan(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    """Stateless read-only preview — NEVER writes plan.json."""
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
     store = _open_local_store(args.cas_dir)
-    target = _load_target_obj(args.target)
-    budget = Decimal(args.budget)
-    default_targets = [
-        TargetSpec(node="local", lane="local", tier="local", vram_mb=12288, ram_mb=32768),
-    ]
+    target, budget = _load_target_obj(args.target), Decimal(args.budget)
     stdout.write(
         f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; "
         "policy: idle free local > idle free LAN > cheapest cloud):\n"
     )
     if isinstance(target, Stage):
-        call_kwargs: dict[str, Any] = {}
-        for k, v in _parse_kv_pairs(args.input).items():
-            call_kwargs[k] = _resolve_input_arg(v, store)
-        for k, v in _parse_kv_pairs(args.param).items():
-            call_kwargs[k] = _parse_param_value(v)
-        executor = LocalInProcExecutor(store, dirty=not args.clean)
-        hit = executor.lookup(target, (), call_kwargs)
-        bound = target.bind_arguments(**call_kwargs)
-        res = target.resolve_resources(bound)
+        kw = _parse_call_kwargs(args, store)
+        hit = LocalInProcExecutor(store, dirty=not args.clean).lookup(target, (), kw)
+        res = target.resolve_resources(target.bind_arguments(**kw))
         try:
             chosen = select_target(
-                res, default_targets, budget_usd=budget, prefer_nodes=args.prefer
+                res, [TargetSpec("local", "local", "local", 12288, 32768)],
+                budget_usd=budget, prefer_nodes=args.prefer,
             )
-            tgt_desc = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
+            tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
         except Exception as exc:
-            tgt_desc = f"UNAVAILABLE ({exc})"
-        status = "HIT" if hit is not None else "MISS"
+            tgt = f"UNAVAILABLE ({exc})"
         stdout.write(
-            f"  {target.op:<32} {status:<8} "
-            f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt_desc}\n"
+            f"  {target.op:<32} {'HIT' if hit is not None else 'MISS':<8} "
+            f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
         )
     else:
         stdout.write(f"  workflow {getattr(target, 'name', args.target)} (dynamic DAG)\n")
@@ -280,291 +212,207 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
 
 
 def _cmd_cache_explain(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    store = _open_local_store(args.cas_dir)
-    op = args.stage
-    if ":" in op or "." in op:
-        obj = _load_target_obj(op)
-        if isinstance(obj, Stage):
-            op = obj.op
-            history = store.ac_get_history(op, limit=1)
-            if not history:
-                stdout.write(f"No cached ActionKey history for {op}\n")
-                return 0
-            code_digest, code_files = stage_code_digest(
-                obj.fn, data_files=obj.data_files, dynamic_modules=obj.dynamic_modules
-            )
-            prev_comp = history[0][1]
-            cur_comp = dict(prev_comp)
-            cur_comp["stage_code_digest"] = code_digest
-            cur_comp["code_files"] = code_files
-            diffs = explain_key_diff(prev_comp, cur_comp)
-            if not diffs:
-                stdout.write(f"{op}: UP-TO-DATE (no code changes since {history[0][0][:19]})\n")
-            else:
-                for line in diffs:
-                    stdout.write(f"{op}: {line}\n")
+    store, op = _open_local_store(args.cas_dir), args.stage
+    if (":" in op or "." in op) and isinstance(obj := _load_target_obj(op), Stage):
+        op = obj.op
+        if not (hist := store.ac_get_history(op, limit=1)):
+            stdout.write(f"No cached ActionKey history for {op}\n")
             return 0
-
-    history = store.ac_get_history(op, limit=2)
-    if not history:
-        stdout.write(f"No cached ActionKey history for {op}\n")
+        cd, cf = stage_code_digest(
+            obj.fn, data_files=obj.data_files, dynamic_modules=obj.dynamic_modules
+        )
+        diffs = explain_key_diff(
+            hist[0][1], {**hist[0][1], "stage_code_digest": cd, "code_files": cf}
+        )
+        stdout.write(
+            "".join(f"{op}: {d}\n" for d in diffs)
+            or f"{op}: UP-TO-DATE (no code changes since {hist[0][0][:19]})\n"
+        )
         return 0
-    if len(history) == 1:
-        stdout.write(f"{op}: 1 recorded entry ({history[0][0]})\n")
+    if len(hist := store.ac_get_history(op, limit=2)) < 2:
+        msg = (
+            f"{op}: 1 recorded entry ({hist[0][0]})"
+            if hist else f"No cached ActionKey history for {op}"
+        )
+        stdout.write(msg + "\n")
         return 0
-    diffs = explain_key_diff(history[1][1], history[0][1])
-    if not diffs:
-        stdout.write(f"{op}: latest two entries have identical components\n")
-    else:
-        for line in diffs:
-            stdout.write(f"{op}: {line}\n")
+    diffs = explain_key_diff(hist[1][1], hist[0][1])
+    stdout.write(
+        "".join(f"{op}: {d}\n" for d in diffs)
+        or f"{op}: latest two entries have identical components\n"
+    )
     return 0
 
 
 def _cmd_debug(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    store = _open_local_store(args.cas_dir)
-    inv = store.get_invocation(args.job)
-    if inv is None:
+    if (inv := _open_local_store(args.cas_dir).get_invocation(args.job)) is None:
         raise KeyError(f"No recorded invocation for job {args.job!r}")
     if args.in_container:
-        image = args.image or "work-env:latest"
-        mount_arg = shlex.quote(f"{Path.cwd().as_posix()}:/app/src")
+        mount = shlex.quote(f"{Path.cwd().as_posix()}:/app/src")
         pdb_flag = " --pdb" if args.pdb else ""
-        cmd = (
-            f"docker run -it --rm -v {mount_arg} "
-            f"{shlex.quote(image)} python -I -m work debug --job {shlex.quote(args.job)}{pdb_flag}"
+        stdout.write(
+            f"docker run -it --rm -v {mount} {shlex.quote(args.image or 'work-env:latest')} "
+            f"python -I -m work debug --job {shlex.quote(args.job)}{pdb_flag}\n"
         )
-        stdout.write(f"{cmd}\n")
         return 0
     stdout.write(json.dumps(inv, indent=2, sort_keys=True) + "\n")
     return 0
 
 
 def _cmd_lineage(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    store = _open_local_store(args.cas_dir)
-    stdout.write(render_lineage(args.target, store) + "\n")
+    stdout.write(render_lineage(args.target, _open_local_store(args.cas_dir)) + "\n")
     return 0
 
 
 def _cmd_asset(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
     store = _open_local_store(args.cas_dir)
-    action = args.asset_cmd
-    if action == "put":
+    if args.asset_cmd == "put":
+        if not args.ref_uri.startswith("ref://"):
+            raise ValueError(f"Destination must be an explicit ref:// URI, got {args.ref_uri!r}")
         src = Path(args.source)
         ref = (
             store.put_dir(src)
-            if src.is_dir()
-            else store.put_file(src, media_type=args.media_type)
+            if src.is_dir() else store.put_file(src, media_type=args.media_type)
         )
-        if not args.ref_uri.startswith("ref://"):
-            raise ValueError(f"Destination must be an explicit ref:// URI, got {args.ref_uri!r}")
         store.ref_put(args.ref_uri, ref.digest, media_type=ref.media_type)
         stdout.write(f"Registered {args.ref_uri} -> {ref.digest} ({ref.size_bytes} bytes)\n")
         return 0
-    if action == "get":
-        uri: str = args.uri
-        if uri.startswith("ref://"):
-            entry = store.ref_get(uri)
-            if entry is None:
-                raise FileNotFoundError(f"Ref not found: {uri}")
-            digest = str(entry["digest"])
-            kind = "manifest" if "manifest" in str(entry.get("media_type", "")) else "blob"
-        elif uri.startswith("cas://"):
-            digest = uri[6:]
-            validate_digest(digest)
-            kind = "blob"
-        else:
-            raise ValueError(f"asset get requires explicit ref:// or cas:// URI, got {uri!r}")
-        size = store.blob_size(digest)
-        ref = ArtifactRef(
-            digest=digest, size_bytes=size, kind="manifest" if kind == "manifest" else "blob"
-        )
-        exported = store.export_output(ref, Path(args.dest))
-        stdout.write(f"Copied {uri} -> {exported}\n")
+    if args.asset_cmd == "get":
+        ref, _ = _ref_from_uri(args.uri, store)
+        stdout.write(f"Copied {args.uri} -> {store.export_output(ref, Path(args.dest))}\n")
         return 0
-    if action == "ls":
+    if args.asset_cmd == "ls":
         for item in store.ref_ls(args.prefix or ""):
             stdout.write(f"ref://{item['uri']}\t{item['digest']}\n")
         return 0
-    if action == "rm":
-        removed = store.ref_rm(args.ref_uri)
-        stdout.write(f"{'Removed' if removed else 'Not found'}: {args.ref_uri}\n")
-        return 0 if removed else 1
-    raise ValueError(f"Unknown asset subcommand: {action!r}")
+    removed = store.ref_rm(args.ref_uri)
+    stdout.write(f"{'Removed' if removed else 'Not found'}: {args.ref_uri}\n")
+    return 0 if removed else 1
 
 
 def _cmd_env_lock(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    platform = load_platform_config(Path(args.platform))
-    env_spec = platform.env_for(args.env_name)
-    uv_lock_path = Path(args.uv_lock) if args.uv_lock else None
-    uv_hash = hash_uv_lock_slice(uv_lock_path, env_spec.uv_lock_group)
-    lock = write_env_lock(
-        Path(args.lock),
-        env_spec.name,
-        image_digest=args.digest,
-        image_revision=args.revision or "",
-        base_abi=env_spec.base_abi,
-        uv_lock_slice_hash=uv_hash,
-        cache_epoch=env_spec.cache_epoch,
-    )
-    entry = lock.envs[env_spec.name]
+    spec = load_platform_config(Path(args.platform)).env_for(args.env_name)
+    uv_hash = hash_uv_lock_slice(Path(args.uv_lock) if args.uv_lock else None, spec.uv_lock_group)
+    entry = write_env_lock(
+        Path(args.lock), spec.name, image_digest=args.digest, image_revision=args.revision or "",
+        base_abi=spec.base_abi, uv_lock_slice_hash=uv_hash, cache_epoch=spec.cache_epoch,
+    ).envs[spec.name]
     stdout.write(
-        f"Locked env {env_spec.name} in {args.lock}: "
+        f"Locked env {spec.name} in {args.lock}: "
         f"digest={entry.image_digest} compat={entry.env_compat_key[:19]}...\n"
     )
     return 0
 
 
 def _cmd_models_sync(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
-    names = args.names if args.names else None
-    synced = sync_models(Path(args.lock), Path(args.dest), names=names)
-    for name, path in sorted(synced.items()):
+    for name, path in sorted(
+        sync_models(Path(args.lock), Path(args.dest), names=args.names or None).items()
+    ):
         stdout.write(f"Verified model {name} -> {path}\n")
     return 0
 
 
 def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     t0 = time.monotonic()
-    store = _open_local_store(args.cas_dir)
-    target = _load_target_obj(args.target)
-    executor = LocalInProcExecutor(store, dirty=True, stderr=stderr)
-    call_kwargs: dict[str, Any] = {}
-    for k, v in _parse_kv_pairs(args.input).items():
-        call_kwargs[k] = _resolve_input_arg(v, store)
-    for k, v in _parse_kv_pairs(args.param).items():
-        call_kwargs[k] = _parse_param_value(v)
-    with use_executor(executor):
-        result = target.run(**call_kwargs) if isinstance(target, Stage) else target(**call_kwargs)
-    for _slot, handle in collect_output_handles(result):
-        if handle.ref is not None and not store.has_blob(handle.ref.digest):
-            raise RuntimeError(f"Smoke output missing from CAS: {handle.ref.digest}")
+    store, target = _open_local_store(args.cas_dir), _load_target_obj(args.target)
+    kw = _parse_call_kwargs(args, store)
+    with use_executor(LocalInProcExecutor(store, dirty=True, stderr=stderr)):
+        result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
+    for _, h in collect_output_handles(result):
+        if h.ref is not None and not store.has_blob(h.ref.digest):
+            raise RuntimeError(f"Smoke output missing from CAS: {h.ref.digest}")
     stdout.write(f"SMOKE PASS {args.target} in {time.monotonic() - t0:.2f}s\n")
     return 0
 
 
+def _add_sub(
+    sub: Any, name: str, func: _CmdHandler, parents: Sequence[argparse.ArgumentParser] = ()
+) -> argparse.ArgumentParser:
+    p: argparse.ArgumentParser = sub.add_parser(name, parents=list(parents))
+    p.set_defaults(func=func)
+    return p
+
+
+def _flags(p: argparse.ArgumentParser, *names: str) -> None:
+    for n in names:
+        p.add_argument(n, action="store_true", default=False)
+
+
+def _opts(p: argparse.ArgumentParser, *items: tuple[str, str | None]) -> None:
+    for name, default in items:
+        p.add_argument(name, default=default)
+
+
 def build_parser() -> argparse.ArgumentParser:
+    cas_p, io_p, mode_p = (argparse.ArgumentParser(add_help=False) for _ in range(3))
+    _opts(cas_p, ("--cas-dir", None))
+    for n in ("--input", "--param"):
+        io_p.add_argument(n, action="append", default=[])
+    mode_p.add_argument("--local", action=argparse.BooleanOptionalAction, default=True)
+    _flags(mode_p, "--dirty", "--clean")
+    _opts(mode_p, ("--budget", "0.00"))
+    mode_p.add_argument("--prefer", action="append", default=[])
+
     parser = argparse.ArgumentParser(prog="work", description="Typed workflow & Action Cache CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_run = sub.add_parser("run", help="Run a @stage or @workflow")
+    p_run = _add_sub(sub, "run", _cmd_run, [cas_p, io_p, mode_p])
     p_run.add_argument("target")
-    p_run.add_argument("--local", action="store_true", default=True)
-    p_run.add_argument("--dirty", action="store_true", default=False)
-    p_run.add_argument("--clean", action="store_true", default=False)
-    p_run.add_argument("--budget", default="0.00")
-    p_run.add_argument("--prefer", action="append", default=[])
-    p_run.add_argument("--explain-miss", action="store_true", default=False)
-    p_run.add_argument("--out", default=None)
-    p_run.add_argument("--pdb", action="store_true", default=False)
-    p_run.add_argument("--input", action="append", default=[])
-    p_run.add_argument("--param", action="append", default=[])
-    p_run.add_argument("--cas-dir", default=None)
-    p_run.add_argument("--env-lock", default=None)
-    p_run.add_argument("--models-lock", default=None)
+    _flags(p_run, "--explain-miss", "--pdb")
+    _opts(p_run, ("--out", None), ("--env-lock", None), ("--models-lock", None))
 
-    p_plan = sub.add_parser("plan", help="Stateless read-only cache and routing preview")
-    p_plan.add_argument("target")
-    p_plan.add_argument("--local", action="store_true", default=True)
-    p_plan.add_argument("--dirty", action="store_true", default=False)
-    p_plan.add_argument("--clean", action="store_true", default=False)
-    p_plan.add_argument("--budget", default="0.00")
-    p_plan.add_argument("--prefer", action="append", default=[])
-    p_plan.add_argument("--input", action="append", default=[])
-    p_plan.add_argument("--param", action="append", default=[])
-    p_plan.add_argument("--cas-dir", default=None)
+    _add_sub(sub, "plan", _cmd_plan, [cas_p, io_p, mode_p]).add_argument("target")
+    c_sub = sub.add_parser("cache").add_subparsers(dest="cache_cmd", required=True)
+    _add_sub(c_sub, "explain", _cmd_cache_explain, [cas_p]).add_argument("stage")
 
-    p_cache = sub.add_parser("cache", help="Inspect Action Cache keys and misses")
-    cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)
-    p_cexp = cache_sub.add_parser("explain", help="Explain ActionKey diff for a stage")
-    p_cexp.add_argument("stage")
-    p_cexp.add_argument("--cas-dir", default=None)
-
-    p_dbg = sub.add_parser("debug", help="Reproduce a recorded invocation locally or in container")
+    p_dbg = _add_sub(sub, "debug", _cmd_debug, [cas_p])
     p_dbg.add_argument("--job", required=True)
-    p_dbg.add_argument("--in-container", action="store_true", default=False)
-    p_dbg.add_argument("--pdb", action="store_true", default=False)
-    p_dbg.add_argument("--image", default=None)
-    p_dbg.add_argument("--cas-dir", default=None)
+    _flags(p_dbg, "--in-container", "--pdb")
+    _opts(p_dbg, ("--image", None))
 
-    p_lin = sub.add_parser("lineage", help="Print recursive provenance tree from /ac/ records")
-    p_lin.add_argument("target")
-    p_lin.add_argument("--cas-dir", default=None)
+    _add_sub(sub, "lineage", _cmd_lineage, [cas_p]).add_argument("target")
 
-    p_asset = sub.add_parser("asset", help="Manage CAS blobs and explicit ref:// aliases")
-    asset_sub = p_asset.add_subparsers(dest="asset_cmd", required=True)
-    p_aput = asset_sub.add_parser("put")
+    a_sub = sub.add_parser("asset").add_subparsers(dest="asset_cmd", required=True)
+    p_aput = _add_sub(a_sub, "put", _cmd_asset, [cas_p])
     p_aput.add_argument("source")
     p_aput.add_argument("ref_uri")
-    p_aput.add_argument("--media-type", default="application/octet-stream")
-    p_aput.add_argument("--cas-dir", default=None)
-    p_aget = asset_sub.add_parser("get")
+    _opts(p_aput, ("--media-type", "application/octet-stream"))
+    p_aget = _add_sub(a_sub, "get", _cmd_asset, [cas_p])
     p_aget.add_argument("uri")
     p_aget.add_argument("dest")
-    p_aget.add_argument("--cas-dir", default=None)
-    p_als = asset_sub.add_parser("ls")
-    p_als.add_argument("prefix", nargs="?", default="")
-    p_als.add_argument("--cas-dir", default=None)
-    p_arm = asset_sub.add_parser("rm")
-    p_arm.add_argument("ref_uri")
-    p_arm.add_argument("--cas-dir", default=None)
+    _add_sub(a_sub, "ls", _cmd_asset, [cas_p]).add_argument("prefix", nargs="?", default="")
+    _add_sub(a_sub, "rm", _cmd_asset, [cas_p]).add_argument("ref_uri")
 
-    p_env = sub.add_parser("env", help="Manage env.lock.json without mutating platform.toml")
-    env_sub = p_env.add_subparsers(dest="env_cmd", required=True)
-    p_elock = env_sub.add_parser("lock")
+    e_sub = sub.add_parser("env").add_subparsers(dest="env_cmd", required=True)
+    p_elock = _add_sub(e_sub, "lock", _cmd_env_lock)
     p_elock.add_argument("env_name")
     p_elock.add_argument("--digest", required=True)
-    p_elock.add_argument("--revision", default="")
-    p_elock.add_argument("--platform", default="platform.toml")
-    p_elock.add_argument("--lock", default="env.lock.json")
-    p_elock.add_argument("--uv-lock", default=None)
+    _opts(
+        p_elock, ("--revision", ""), ("--platform", "platform.toml"),
+        ("--lock", "env.lock.json"), ("--uv-lock", None),
+    )
 
-    p_models = sub.add_parser("models", help="Verify and sync pinned model weights")
-    models_sub = p_models.add_subparsers(dest="models_cmd", required=True)
-    p_msync = models_sub.add_parser("sync")
-    p_msync.add_argument("--lock", default="models.lock.json")
+    m_sub = sub.add_parser("models").add_subparsers(dest="models_cmd", required=True)
+    p_msync = _add_sub(m_sub, "sync", _cmd_models_sync)
+    _opts(p_msync, ("--lock", "models.lock.json"))
     p_msync.add_argument("--dest", required=True)
     p_msync.add_argument("names", nargs="*")
 
-    p_smoke = sub.add_parser("smoke", help="Run a smoke workflow and verify outputs")
+    p_smoke = _add_sub(sub, "smoke", _cmd_smoke, [cas_p, io_p])
     p_smoke.add_argument("target")
-    p_smoke.add_argument("--local", action="store_true", default=True)
-    p_smoke.add_argument("--input", action="append", default=[])
-    p_smoke.add_argument("--param", action="append", default=[])
-    p_smoke.add_argument("--cas-dir", default=None)
-
+    p_smoke.add_argument("--local", action=argparse.BooleanOptionalAction, default=True)
     return parser
 
 
 def main(
-    argv: Sequence[str] | None = None,
-    *,
-    stdout: TextIO | None = None,
-    stderr: TextIO | None = None,
+    argv: Sequence[str] | None = None, *,
+    stdout: TextIO | None = None, stderr: TextIO | None = None,
 ) -> int:
-    out = stdout if stdout is not None else sys.stdout
-    err = stderr if stderr is not None else sys.stderr
+    out, err = stdout or sys.stdout, stderr or sys.stderr
     args = build_parser().parse_args(list(argv) if argv is not None else None)
-
+    handler: _CmdHandler = args.func
     try:
-        if args.command == "run":
-            return _cmd_run(args, out, err)
-        if args.command == "plan":
-            return _cmd_plan(args, out, err)
-        if args.command == "cache" and args.cache_cmd == "explain":
-            return _cmd_cache_explain(args, out, err)
-        if args.command == "debug":
-            return _cmd_debug(args, out, err)
-        if args.command == "lineage":
-            return _cmd_lineage(args, out, err)
-        if args.command == "asset":
-            return _cmd_asset(args, out, err)
-        if args.command == "env" and args.env_cmd == "lock":
-            return _cmd_env_lock(args, out, err)
-        if args.command == "models" and args.models_cmd == "sync":
-            return _cmd_models_sync(args, out, err)
-        if args.command == "smoke":
-            return _cmd_smoke(args, out, err)
+        return handler(args, out, err)
     except Exception as exc:
         err.write(f"work error: {exc}\n")
         return 1
-    return 1

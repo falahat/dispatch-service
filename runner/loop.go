@@ -178,8 +178,9 @@ func (r *Runner) reconnect(ctx context.Context, dc *dispatcherConn) error {
 // lease long-polls for a job. A nil grant with nil error means "no work".
 func (r *Runner) lease(ctx context.Context, dc *dispatcherConn) (*wire.Grant, error) {
 	gpus := r.offerGPUs(ctx) // before the wait starts: a slow reading must not use up the long-poll's time
+	ramFree := readRAMFreeMB()
 	wait := time.Duration(r.cfg.LeaseWaitS+15) * time.Second
-	env, err := dc.call(wire.TypeLease, wire.Lease{Lanes: r.cfg.Lanes, WaitS: r.cfg.LeaseWaitS, GPUs: gpus}, wait)
+	env, err := dc.call(wire.TypeLease, wire.Lease{Lanes: r.cfg.Lanes, WaitS: r.cfg.LeaseWaitS, GPUs: gpus, RAMFreeMB: ramFree}, wait)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +351,16 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 	}
 	models, err := r.mountModels(workdir, inv.Models)
 	if err != nil {
-		r.fail(ctx, dc, g, wire.ClassBadInput, err.Error())
+		var unavail *modelUnavailable
+		var bad *modelBadInput
+		switch {
+		case errors.As(err, &unavail):
+			r.release(ctx, dc, g, wire.ReleaseWrongHardware, err.Error())
+		case errors.As(err, &bad):
+			r.fail(ctx, dc, g, wire.ClassBadInput, err.Error())
+		default:
+			r.release(ctx, dc, g, wire.ReleaseShipping, "mount models: "+err.Error())
+		}
 		return
 	}
 

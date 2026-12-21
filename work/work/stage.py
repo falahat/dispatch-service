@@ -1,13 +1,11 @@
-"""`@stage`, `@workflow`, `Stage[P, R]`, `output_dir()`, and typed handle serialization.
-
-Preserves exact `ParamSpec` `P` and return type `R` across `__call__`, `.run`, and `.lookup`,
-while `.submit` preserves return type `R` under `mypy --strict` with zero plugins.
-"""
+"""`@stage`, `@workflow`, `Stage[P, R]`, `output_dir()`, and typed handle serialization."""
 
 from __future__ import annotations
 
 import contextvars
 import dataclasses
+import functools
+import hashlib
 import inspect
 import json
 import math
@@ -36,11 +34,13 @@ from .hashing import canonical_json, canonicalize_param, check_stage_layout, nor
 from .store import Store
 from .types import (
     MAX_META_BYTES,
+    ArtifactKind,
     ArtifactRef,
     BatchSize,
     CacheHit,
     Dir,
     File,
+    MaterializeStore,
     ModelRef,
     Resources,
     SubmittedJob,
@@ -49,55 +49,30 @@ from .types import (
 
 P = ParamSpec("P")
 R = TypeVar("R")
+PathKey = tuple[str | int, ...]
 
-_current_output_dir: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
-    "work_output_dir", default=None
-)
-_active_executor: contextvars.ContextVar[Executor | None] = contextvars.ContextVar(
-    "work_executor", default=None
-)
-
+_out_var: contextvars.ContextVar[Path | None] = contextvars.ContextVar("work_out", default=None)
+_exec_var: contextvars.ContextVar[Executor | None] = contextvars.ContextVar("work_ex", default=None)
 _registered_stages: dict[str, list[str]] = {}
 _registered_workflows: dict[str, list[str]] = {}
-_stages_by_op: dict[str, Stage[Any, Any]] = {}
 RESERVED_STAGE_PARAMS: frozenset[str] = frozenset({"work_code", "_work_dirty"})
 
 
 class Executor(Protocol):
-    """Rule-of-Two Port #2: Stage execution backend (`LocalInProc` vs `DispatchPlane`)."""
-
-    def run(
-        self,
-        stage: Stage[Any, R],
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> R: ...
-
+    def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R: ...
     def lookup(
-        self,
-        stage: Stage[Any, R],
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> R | None: ...
-
     def submit(
-        self,
-        stage: Stage[Any, R],
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        *,
-        job_key: str,
-        budget_usd: Decimal,
-        cost_estimate_usd: Decimal | None,
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any], *,
+        job_key: str, budget_usd: Decimal | None, cost_estimate_usd: Decimal | None,
     ) -> CacheHit[R] | SubmittedJob[R]: ...
 
 
 def output_dir() -> Path:
-    """Return the active per-invocation outputs directory, creating it on demand."""
-    cur = _current_output_dir.get()
-    if cur is None:
+    if (cur := _out_var.get()) is None:
         cur = Path(tempfile.mkdtemp(prefix="work_out_"))
-        _current_output_dir.set(cur)
+        _out_var.set(cur)
     cur.mkdir(parents=True, exist_ok=True)
     return cur
 
@@ -105,46 +80,40 @@ def output_dir() -> Path:
 @contextmanager
 def use_output_dir(path: Path) -> Iterator[Path]:
     path.mkdir(parents=True, exist_ok=True)
-    token = _current_output_dir.set(path)
+    tok = _out_var.set(path)
     try:
         yield path
     finally:
-        _current_output_dir.reset(token)
+        _out_var.reset(tok)
 
 
 @contextmanager
 def use_executor(executor: Executor) -> Iterator[Executor]:
-    token = _active_executor.set(executor)
+    tok = _exec_var.set(executor)
     try:
         yield executor
     finally:
-        _active_executor.reset(token)
+        _exec_var.reset(tok)
 
 
 def active_executor() -> Executor | None:
-    return _active_executor.get()
-
-
-def get_registered_stage(op: str) -> Stage[Any, Any] | None:
-    return _stages_by_op.get(op)
+    return _exec_var.get()
 
 
 def check_registered_layout() -> list[str]:
-    """Check all imported `@stage` and `@workflow` functions for file co-location warnings."""
     return check_stage_layout(_registered_stages, _registered_workflows)
 
 
-def _record_module_symbol(registry: dict[str, list[str]], fn: Callable[..., Any]) -> None:
+def _record_symbol(reg: dict[str, list[str]], fn: Callable[..., Any]) -> None:
     src = inspect.getsourcefile(fn) or getattr(fn, "__module__", "<unknown>")
-    key = Path(src).as_posix() if src != "<unknown>" else src
-    names = registry.setdefault(key, [])
+    names = reg.setdefault(Path(src).as_posix() if src != "<unknown>" else src, [])
     if fn.__qualname__ not in names:
         names.append(fn.__qualname__)
 
 
-def _safe_type_hints(fn: Callable[..., Any]) -> dict[str, Any]:
+def _safe_hints(obj: Any) -> dict[str, Any]:
     try:
-        return get_type_hints(fn, include_extras=True)
+        return get_type_hints(obj, include_extras=True)
     except Exception:
         return {}
 
@@ -153,71 +122,57 @@ class Stage(Generic[P, R]):
     """Typed leaf compute stage supporting direct call, `.run`, `.lookup`, and `.submit`."""
 
     def __init__(
-        self,
-        fn: Callable[P, R],
-        *,
-        gpu: str | Resources | None = None,
+        self, fn: Callable[P, R], *, gpu: str | Resources | None = None,
         resources: Resources | Callable[..., Resources] | None = None,
-        env: str | None = None,
-        data_files: Sequence[str | Path] = (),
-        dynamic_modules: Sequence[str] = (),
-        op: str | None = None,
-        op_version: int = 1,
-        lane: str | None = None,
+        env: str | None = None, data_files: Sequence[str | Path] = (),
+        dynamic_modules: Sequence[str] = (), op: str | None = None,
+        op_version: int = 1, lane: str | None = None,
     ) -> None:
         self.fn = fn
         self.op = op if op is not None else normalize_op(fn.__module__, fn.__qualname__)
-        self.op_version = op_version
-        self.env = env
-        self.lane = lane
+        self.op_version, self.env, self.lane = op_version, env, lane
         self.data_files = tuple(Path(p) for p in data_files)
         self.dynamic_modules = tuple(dynamic_modules)
         self._resources_spec: Resources | Callable[..., Resources] = (
             resources if resources is not None else parse_gpu_spec(gpu)
         )
-        self.__name__ = fn.__name__
-        self.__qualname__ = fn.__qualname__
-        self.__module__ = fn.__module__
-        self.__doc__ = fn.__doc__
-        self._signature = inspect.signature(fn)
-        reserved = sorted(set(self._signature.parameters.keys()) & RESERVED_STAGE_PARAMS)
-        if reserved:
-            raise ValueError(
-                f"Stage {self.op} uses reserved parameter name(s): {', '.join(reserved)}"
-            )
-        self._hints = _safe_type_hints(fn)
-        _record_module_symbol(_registered_stages, fn)
-        _stages_by_op[self.op] = self
+        functools.update_wrapper(self, fn)
+        self._sig = inspect.signature(fn)
+        if reserved := sorted(set(self._sig.parameters) & RESERVED_STAGE_PARAMS):
+            raise ValueError(f"Stage {self.op} uses reserved parameter(s): {', '.join(reserved)}")
+        self._hints = _safe_hints(fn)
+        _record_symbol(_registered_stages, fn)
+
+    @property
+    def signature(self) -> inspect.Signature:
+        return self._sig
+
+    @property
+    def type_hints(self) -> Mapping[str, Any]:
+        return self._hints
 
     @property
     def return_type(self) -> Any:
         return self._hints.get("return", Any)
 
     def bind_arguments(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        bound = self._signature.bind(*args, **kwargs)
+        bound = self._sig.bind(*args, **kwargs)
         bound.apply_defaults()
         return dict(bound.arguments)
 
     def batch_size_params(self) -> dict[str, BatchSize]:
-        """Return `{param_name: BatchSize}` for all `Annotated[int, BatchSize(...)]` parameters."""
-        found: dict[str, BatchSize] = {}
-        for name, hint in self._hints.items():
-            if name == "return":
-                continue
-            if get_origin(hint) is Annotated:
-                for extra in get_args(hint)[1:]:
-                    if isinstance(extra, BatchSize):
-                        found[name] = extra
-        return found
+        return {
+            name: extra
+            for name, hint in self._hints.items()
+            if name != "return" and get_origin(hint) is Annotated
+            for extra in get_args(hint)[1:]
+            if isinstance(extra, BatchSize)
+        }
 
     def apply_batch_scale(
-        self,
-        bound_args: Mapping[str, Any],
-        batch_scale: float | Decimal | str,
+        self, bound_args: Mapping[str, Any], batch_scale: float | Decimal | str
     ) -> dict[str, Any]:
-        """Scale all `BatchSize`-annotated parameters by `batch_scale`, clamping to `spec.min`."""
-        scale = float(batch_scale)
-        if scale <= 0:
+        if (scale := float(batch_scale)) <= 0:
             raise ValueError(f"batch_scale must be > 0, got {batch_scale!r}")
         updated = dict(bound_args)
         for name, spec in self.batch_size_params().items():
@@ -228,96 +183,54 @@ class Stage(Generic[P, R]):
     def resolve_resources(self, bound_args: Mapping[str, Any]) -> Resources:
         if isinstance(self._resources_spec, Resources):
             return self._resources_spec
-        res_sig = inspect.signature(self._resources_spec)
-        filtered = {k: v for k, v in bound_args.items() if k in res_sig.parameters}
-        return self._resources_spec(**filtered)
+        params = inspect.signature(self._resources_spec).parameters
+        return self._resources_spec(**{k: v for k, v in bound_args.items() if k in params})
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Direct in-process call with zero CAS or dispatch overhead (ideal for pytest)."""
         return self.fn(*args, **kwargs)
 
+    def _require_executor(self, method: str) -> Executor:
+        if (ex := _exec_var.get()) is None:
+            raise RuntimeError(f"No active work executor for {self.op}.{method}()")
+        return ex
+
     def run(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Synchronous `/ac/`-checked execution via the active executor."""
-        ex = _active_executor.get()
-        if ex is None:
-            raise RuntimeError(
-                f"No active work executor for {self.op}. "
-                "Wrap execution in `use_executor(...)` or run via `work run`."
-            )
-        return ex.run(self, args, kwargs)
+        return self._require_executor("run").run(self, args, kwargs)
 
     def lookup(self, *args: P.args, **kwargs: P.kwargs) -> R | None:
-        """Instant read-only `/ac/` probe returning cached handles or `None`."""
-        ex = _active_executor.get()
-        if ex is None:
-            raise RuntimeError(f"No active work executor for {self.op}.lookup()")
-        return ex.lookup(self, args, kwargs)
+        return self._require_executor("lookup").lookup(self, args, kwargs)
 
     def submit(
-        self,
-        *args: Any,
-        job_key: str,
-        budget_usd: Decimal = Decimal("0.00"),
-        cost_estimate_usd: Decimal | None = None,
-        **kwargs: Any,
+        self, *args: Any, job_key: str, budget_usd: Decimal | None = None,
+        cost_estimate_usd: Decimal | None = None, **kwargs: Any,
     ) -> CacheHit[R] | SubmittedJob[R]:
-        """Non-blocking `/ac/`-checked submit for 24/7 daemons and FastAPI endpoints."""
-        ex = _active_executor.get()
-        if ex is None:
-            raise RuntimeError(f"No active work executor for {self.op}.submit()")
-        return ex.submit(
-            self,
-            args,
-            kwargs,
-            job_key=job_key,
-            budget_usd=budget_usd,
-            cost_estimate_usd=cost_estimate_usd,
+        return self._require_executor("submit").submit(
+            self, args, kwargs, job_key=job_key,
+            budget_usd=budget_usd, cost_estimate_usd=cost_estimate_usd,
         )
 
 
 @overload
 def stage(fn: Callable[P, R]) -> Stage[P, R]: ...
-
-
 @overload
 def stage(
-    *,
-    gpu: str | Resources | None = None,
+    *, gpu: str | Resources | None = None,
     resources: Resources | Callable[..., Resources] | None = None,
-    env: str | None = None,
-    data_files: Sequence[str | Path] = (),
-    dynamic_modules: Sequence[str] = (),
-    op: str | None = None,
-    op_version: int = 1,
-    lane: str | None = None,
+    env: str | None = None, data_files: Sequence[str | Path] = (),
+    dynamic_modules: Sequence[str] = (), op: str | None = None,
+    op_version: int = 1, lane: str | None = None,
 ) -> Callable[[Callable[P, R]], Stage[P, R]]: ...
-
-
 def stage(
-    fn: Callable[P, R] | None = None,
-    *,
-    gpu: str | Resources | None = None,
+    fn: Callable[P, R] | None = None, *, gpu: str | Resources | None = None,
     resources: Resources | Callable[..., Resources] | None = None,
-    env: str | None = None,
-    data_files: Sequence[str | Path] = (),
-    dynamic_modules: Sequence[str] = (),
-    op: str | None = None,
-    op_version: int = 1,
-    lane: str | None = None,
+    env: str | None = None, data_files: Sequence[str | Path] = (),
+    dynamic_modules: Sequence[str] = (), op: str | None = None,
+    op_version: int = 1, lane: str | None = None,
 ) -> Stage[P, R] | Callable[[Callable[P, R]], Stage[P, R]]:
-    """Decorate a leaf compute function as a typed, cacheable `Stage[P, R]`."""
-
     def _wrap(target: Callable[P, R]) -> Stage[P, R]:
         return Stage(
-            target,
-            gpu=gpu,
-            resources=resources,
-            env=env,
-            data_files=data_files,
-            dynamic_modules=dynamic_modules,
-            op=op,
-            op_version=op_version,
-            lane=lane,
+            target, gpu=gpu, resources=resources, env=env, data_files=data_files,
+            dynamic_modules=dynamic_modules, op=op, op_version=op_version, lane=lane,
         )
 
     return _wrap(fn) if fn is not None else _wrap
@@ -329,11 +242,8 @@ class Workflow(Generic[P, R]):
     def __init__(self, fn: Callable[P, R], *, name: str | None = None) -> None:
         self.fn = fn
         self.name = name or normalize_op(fn.__module__, fn.__qualname__)
-        self.__name__ = fn.__name__
-        self.__qualname__ = fn.__qualname__
-        self.__module__ = fn.__module__
-        self.__doc__ = fn.__doc__
-        _record_module_symbol(_registered_workflows, fn)
+        functools.update_wrapper(self, fn)
+        _record_symbol(_registered_workflows, fn)
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         return self.fn(*args, **kwargs)
@@ -341,298 +251,287 @@ class Workflow(Generic[P, R]):
 
 @overload
 def workflow(fn: Callable[P, R]) -> Workflow[P, R]: ...
-
-
 @overload
 def workflow(*, name: str | None = None) -> Callable[[Callable[P, R]], Workflow[P, R]]: ...
-
-
 def workflow(
-    fn: Callable[P, R] | None = None,
-    *,
-    name: str | None = None,
+    fn: Callable[P, R] | None = None, *, name: str | None = None
 ) -> Workflow[P, R] | Callable[[Callable[P, R]], Workflow[P, R]]:
-    """Decorate a conductor function orchestrating `@stage` invocations."""
-
-    def _wrap(target: Callable[P, R]) -> Workflow[P, R]:
-        return Workflow(target, name=name)
-
-    return _wrap(fn) if fn is not None else _wrap
+    return Workflow(fn, name=name) if fn is not None else (lambda t: Workflow(t, name=name))
 
 
-# --- Recursive input/output serialization & typed reconstruction ---
+def _slot_key(prefix: str) -> str:
+    clean = "".join(
+        c if (c.isascii() and (c.isalnum() or c == "_")) else "_" for c in prefix.lower()
+    ).strip("_") or "slot"
+    if len(clean) <= 64 and all(c.isascii() and (c.isalnum() or c == "_") for c in prefix):
+        return clean
+    suffix = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:8]
+    return f"{clean[:55].rstrip('_') or 'slot'}_{suffix}"
 
 
-def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
-    origin = get_origin(tp)
-    if origin in (Union, types.UnionType):
+def _persist_handle(
+    val: File[Any] | Dir[Any], store: Store, *, include_mt: bool = False
+) -> dict[str, Any]:
+    is_file = isinstance(val, File)
+    ref = val.ref or (store.put_file(val.path) if is_file else store.put_dir(val.path))
+    desc: dict[str, Any] = {
+        "address": ref.digest, "kind": "blob" if is_file else "manifest",
+        "size": ref.size_bytes, "filename": val.filename,
+    }
+    if include_mt:
+        desc["media_type"] = ref.media_type
+    return desc
+
+
+def _walk_transform(
+    val: Any, prefix: str, on_leaf: Callable[[str, Any], tuple[bool, Any]]
+) -> Any:
+    handled, repl = on_leaf(prefix, val)
+    if handled:
+        return repl
+    if isinstance(val, list):
+        return [_walk_transform(x, f"{prefix}_{i}", on_leaf) for i, x in enumerate(val)]
+    if isinstance(val, tuple):
+        return tuple(_walk_transform(x, f"{prefix}_{i}", on_leaf) for i, x in enumerate(val))
+    if isinstance(val, dict):
+        return {k: _walk_transform(v, f"{prefix}__{k}", on_leaf) for k, v in val.items()}
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return dataclasses.replace(
+            val,
+            **{
+                f.name: _walk_transform(getattr(val, f.name), f"{prefix}__{f.name}", on_leaf)
+                for f in dataclasses.fields(val)
+            },
+        )
+    return val
+
+
+def extract_stage_inputs(
+    bound_args: Mapping[str, Any], batch_params: Mapping[str, BatchSize], store: Store
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ModelRef]]:
+    """Split bound args into `(cas_inputs, semantic_params, model_refs)` recursively."""
+    cas_in: dict[str, dict[str, Any]] = {}
+    params: dict[str, Any] = {}
+    models: dict[str, ModelRef] = {}
+
+    def _enc(prefix: str, val: Any) -> Any:
+        if isinstance(val, (File, Dir)):
+            slot = _slot_key(prefix)
+            cas_in[slot] = _persist_handle(val, store)
+            return {"__input_slot__": slot}
+        if isinstance(val, ModelRef):
+            models[prefix] = val
+            return {"__model__": val.name}
+        if isinstance(val, (list, tuple)):
+            return [_enc(f"{prefix}_{i}", x) for i, x in enumerate(val)]
+        if isinstance(val, Mapping):
+            return {
+                str(k): _enc(f"{prefix}__{k}", v)
+                for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            }
+        if dataclasses.is_dataclass(val) and not isinstance(val, type):
+            return {
+                f.name: _enc(f"{prefix}__{f.name}", getattr(val, f.name))
+                for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
+            }
+        return canonicalize_param(val)
+
+    for name, val in bound_args.items():
+        if name in batch_params:
+            continue
+        if isinstance(val, (File, Dir, ModelRef)):
+            _enc(name, val)
+        else:
+            params[name] = _enc(name, val)
+    return cas_in, params, models
+
+
+def materialize_stage_inputs(
+    bound_args: Mapping[str, Any], store: MaterializeStore, inputs_dir: Path
+) -> dict[str, Any]:
+    def _leaf(p: str, v: Any) -> tuple[bool, Any]:
+        if isinstance(v, (File, Dir)):
+            return True, v.materialize(store, inputs_dir / _slot_key(p))
+        return False, v
+
+    return {k: _walk_transform(v, k, _leaf) for k, v in bound_args.items()}
+
+
+def transform_models_in_args(
+    bound_args: Mapping[str, Any], resolver: Callable[[ModelRef], ModelRef]
+) -> tuple[dict[str, Any], list[ModelRef]]:
+    resolved: list[ModelRef] = []
+
+    def _leaf(_p: str, v: Any) -> tuple[bool, Any]:
+        if isinstance(v, ModelRef):
+            resolved.append(r := resolver(v))
+            return True, r
+        return False, v
+
+    return {k: _walk_transform(v, k, _leaf) for k, v in bound_args.items()}, resolved
+
+
+def replace_digest_in_value(val: Any, old_digest: str, replacement: Any) -> Any:
+    def _leaf(_p: str, x: Any) -> tuple[bool, Any]:
+        if isinstance(x, (File, Dir)) and x.ref is not None and x.ref.digest == old_digest:
+            return True, replacement
+        return False, x
+
+    return _walk_transform(val, "arg", _leaf)
+
+
+def extract_handles_with_paths(
+    val: Any, path: PathKey = ()
+) -> list[tuple[PathKey, File[Any] | Dir[Any]]]:
+    if isinstance(val, (File, Dir)):
+        return [(path, val)]
+    out: list[tuple[PathKey, File[Any] | Dir[Any]]] = []
+    if isinstance(val, (list, tuple)):
+        for i, x in enumerate(val):
+            out.extend(extract_handles_with_paths(x, (*path, i)))
+    elif dataclasses.is_dataclass(val) and not isinstance(val, type):
+        for f in dataclasses.fields(val):
+            out.extend(extract_handles_with_paths(getattr(val, f.name), (*path, f.name)))
+    return out
+
+
+def get_at_path(val: Any, path: PathKey) -> Any:
+    cur = val
+    for step in path:
+        cur = cur[step] if isinstance(step, int) else getattr(cur, step)
+    return cur
+
+
+def collect_output_handles(value: Any) -> list[tuple[str, File[Any] | Dir[Any]]]:
+    return [(str(p[-1]) if p else h.filename, h) for p, h in extract_handles_with_paths(value)]
+
+
+def _unwrap_opt(tp: Any) -> Any:
+    if get_origin(tp) in (Union, types.UnionType):
         args = [a for a in get_args(tp) if a is not type(None)]
         if len(args) == 1 and len(args) < len(get_args(tp)):
-            return args[0], True
-    return tp, False
+            return args[0]
+    return tp
+
+
+def _decode_seq(tp: Any, items: Sequence[Any], elem_fn: Callable[[Any, Any], Any]) -> Any:
+    origin, t_args = get_origin(tp), get_args(tp)
+    if origin is tuple:
+        if len(t_args) == 2 and t_args[1] is Ellipsis:
+            return tuple(elem_fn(t_args[0], x) for x in items)
+        return tuple(elem_fn(t, x) for t, x in zip(t_args, items, strict=False))
+    return [elem_fn(t_args[0] if t_args else Any, x) for x in items]
+
+
+def _decode_dc(tp: Any, mapping: Mapping[str, Any], field_fn: Callable[[Any, Any], Any]) -> Any:
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        hints = _safe_hints(tp)
+        return tp(
+            **{
+                f.name: field_fn(hints.get(f.name, Any), mapping[f.name])
+                for f in dataclasses.fields(tp) if f.name in mapping
+            }
+        )
+    return {k: field_fn(Any, v) for k, v in mapping.items()}
 
 
 def _coerce_value(tp: Any, raw: Any) -> Any:
-    """Reconstruct a typed Python value (float, Decimal, Enum, dataclass, list) from JSON."""
-    if raw is None:
+    if raw is None or tp is type(None):
         return None
-    inner, _is_opt = _unwrap_optional(tp)
-    origin = get_origin(inner)
-    if origin is Annotated:
+    inner = _unwrap_opt(tp)
+    if get_origin(inner) is Annotated:
         inner = get_args(inner)[0]
-        origin = get_origin(inner)
-
-    if inner is Any or inner is object:
+    origin = get_origin(inner)
+    if inner in (Any, object):
         return raw
-    if inner is bool:
-        return bool(raw)
-    if inner is int:
-        return int(raw)
-    if inner is float:
-        return float(raw)
-    if inner is str:
-        return str(raw)
+    if inner in (bool, int, float, str):
+        return inner(raw)
     if inner is Decimal:
         return Decimal(str(raw))
     if inner is Path:
         return Path(str(raw))
     if isinstance(inner, type) and issubclass(inner, Enum):
         return inner(raw)
-    if origin in (list, Sequence):
-        elem_t = get_args(inner)[0] if get_args(inner) else Any
-        return [_coerce_value(elem_t, item) for item in raw]
-    if origin is tuple:
-        t_args = get_args(inner)
-        if len(t_args) == 2 and t_args[1] is Ellipsis:
-            return tuple(_coerce_value(t_args[0], item) for item in raw)
-        return tuple(_coerce_value(t, item) for t, item in zip(t_args, raw, strict=False))
+    if origin in (list, Sequence, tuple):
+        return _decode_seq(inner, list(raw), _coerce_value)
     if origin in (dict, Mapping):
         k_t, v_t = get_args(inner) if len(get_args(inner)) == 2 else (Any, Any)
         return {_coerce_value(k_t, k): _coerce_value(v_t, v) for k, v in dict(raw).items()}
     if isinstance(inner, type) and dataclasses.is_dataclass(inner):
-        hints = _safe_type_hints(inner)
-        kwargs: dict[str, Any] = {}
-        for f in dataclasses.fields(inner):
-            if f.name in raw:
-                kwargs[f.name] = _coerce_value(hints.get(f.name, Any), raw[f.name])
-        return inner(**kwargs)
+        return _decode_dc(inner, raw, _coerce_value)
     return raw
 
 
-def _slot_key(prefix: str) -> str:
-    clean = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in prefix.lower())
-    return clean[:64] or "slot"
-
-
-def extract_stage_inputs(
-    bound_args: Mapping[str, Any],
-    batch_params: Mapping[str, BatchSize],
-    store: Store,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ModelRef]]:
-    """Split bound stage args into `(cas_inputs, semantic_params, model_refs)`.
-
-    Uploads any local-only `File`/`Dir` handles to `store`, excludes `BatchSize` params
-    from `semantic_params`, and recursively handles `Sequence`, `Optional`, and dataclasses.
-    """
-    cas_inputs: dict[str, dict[str, Any]] = {}
-    semantic_params: dict[str, Any] = {}
-    models: dict[str, ModelRef] = {}
-
-    def _visit(prefix: str, val: Any) -> Any:
-        if isinstance(val, File):
-            ref = val.ref
-            if ref is None:
-                ref = store.put_file(val.path)
-            slot = _slot_key(prefix)
-            cas_inputs[slot] = {
-                "address": ref.digest,
-                "kind": "blob",
-                "size": ref.size_bytes,
-                "filename": val.filename,
-            }
-            return None
-        if isinstance(val, Dir):
-            ref = val.ref
-            if ref is None:
-                ref = store.put_dir(val.path)
-            slot = _slot_key(prefix)
-            cas_inputs[slot] = {
-                "address": ref.digest,
-                "kind": "manifest",
-                "size": ref.size_bytes,
-                "filename": val.filename,
-            }
-            return None
-        if isinstance(val, ModelRef):
-            models[prefix] = val
-            return None
-        if isinstance(val, (list, tuple)):
-            if any(isinstance(x, (File, Dir, ModelRef)) for x in val):
-                for idx, item in enumerate(val):
-                    _visit(f"{prefix}_{idx}", item)
-                return {"__seq_len__": len(val)}
-            return canonicalize_param(val)
-        if dataclasses.is_dataclass(val) and not isinstance(val, type):
-            field_params: dict[str, Any] = {}
-            for f in dataclasses.fields(val):
-                sub = _visit(f"{prefix}__{f.name}", getattr(val, f.name))
-                if sub is not None:
-                    field_params[f.name] = sub
-            return field_params if field_params else None
-        return canonicalize_param(val)
-
-    for name, val in bound_args.items():
-        if name in batch_params:
-            continue
-        param_val = _visit(name, val)
-        if val is None:
-            semantic_params[name] = None
-        elif param_val is not None:
-            semantic_params[name] = param_val
-
-    return cas_inputs, semantic_params, models
-
-
-def materialize_stage_inputs(
-    bound_args: Mapping[str, Any],
-    store: Store,
-    inputs_dir: Path,
-) -> dict[str, Any]:
-    """Recursively materialize all `File`/`Dir` handles inside `bound_args` into `inputs_dir`."""
-
-    def _mat(prefix: str, val: Any) -> Any:
-        if isinstance(val, File):
-            return val.materialize(store, inputs_dir / _slot_key(prefix))
-        if isinstance(val, Dir):
-            return val.materialize(store, inputs_dir / _slot_key(prefix))
-        if isinstance(val, list):
-            return [_mat(f"{prefix}_{i}", item) for i, item in enumerate(val)]
-        if isinstance(val, tuple):
-            return tuple(_mat(f"{prefix}_{i}", item) for i, item in enumerate(val))
-        if dataclasses.is_dataclass(val) and not isinstance(val, type):
-            updates = {
-                f.name: _mat(f"{prefix}__{f.name}", getattr(val, f.name))
-                for f in dataclasses.fields(val)
-            }
-            return dataclasses.replace(val, **updates)
-        return val
-
-    return {k: _mat(k, v) for k, v in bound_args.items()}
-
-
 def serialize_stage_output(
-    result: Any,
-    store: Store,
+    result: Any, store: Store
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Serialize any supported stage return value `R` into `(outputs, meta)`."""
     outputs: dict[str, dict[str, Any]] = {}
-    meta: dict[str, Any] = {}
 
-    def _store_handle(slot: str, handle: File[Any] | Dir[Any]) -> dict[str, Any]:
-        if isinstance(handle, File):
-            ref = handle.ref if handle.ref is not None else store.put_file(handle.path)
-            outputs[slot] = {
-                "address": ref.digest,
-                "size": ref.size_bytes,
-                "kind": "blob",
-                "filename": handle.filename,
-                "media_type": ref.media_type,
-            }
-            return {
-                "filename": handle.filename,
-                "meta": canonicalize_param(handle.meta) if handle.meta is not None else None,
-            }
-        ref = handle.ref if handle.ref is not None else store.put_dir(handle.path)
-        outputs[slot] = {
-            "address": ref.digest,
-            "size": ref.size_bytes,
-            "kind": "manifest",
-            "filename": handle.filename,
-            "media_type": ref.media_type,
-        }
-        return {
-            "filename": handle.filename,
-            "meta": canonicalize_param(handle.meta) if handle.meta is not None else None,
-        }
-
-    def _encode(prefix: str, val: Any) -> Any:
+    def _enc(prefix: str, val: Any) -> Any:
         if val is None:
             return {"__none__": True}
         if isinstance(val, (File, Dir)):
             slot = _slot_key(prefix)
-            return {"__slot__": slot, **_store_handle(slot, val)}
+            outputs[slot] = _persist_handle(val, store, include_mt=True)
+            return {
+                "__slot__": slot, "filename": val.filename,
+                "meta": canonicalize_param(val.meta) if val.meta is not None else None,
+            }
         if isinstance(val, (list, tuple)):
-            return {"__seq__": [_encode(f"{prefix}_{i}", item) for i, item in enumerate(val)]}
+            return {"__seq__": [_enc(f"{prefix}_{i}", x) for i, x in enumerate(val)]}
         if dataclasses.is_dataclass(val) and not isinstance(val, type):
             return {
                 "__dc__": {
-                    f.name: _encode(f"{prefix}__{f.name}", getattr(val, f.name))
+                    f.name: _enc(f"{prefix}__{f.name}", getattr(val, f.name))
                     for f in dataclasses.fields(val)
                 }
             }
         return {"__val__": canonicalize_param(val)}
 
-    encoded = _encode("out", result)
-    meta["result"] = encoded
-
-    meta_bytes = canonical_json(meta).encode("utf-8")
-    if len(meta_bytes) > MAX_META_BYTES:
-        meta_ref = store.put_bytes(meta_bytes, media_type="application/json")
+    meta: dict[str, Any] = {"result": _enc("out", result)}
+    if len(meta_bytes := canonical_json(meta).encode("utf-8")) > MAX_META_BYTES:
+        ref = store.put_bytes(meta_bytes, media_type="application/json")
         outputs["__meta__"] = {
-            "address": meta_ref.digest,
-            "size": meta_ref.size_bytes,
-            "kind": "blob",
-            "filename": "meta.json",
-            "media_type": "application/json",
+            "address": ref.digest, "size": ref.size_bytes, "kind": "blob",
+            "filename": "meta.json", "media_type": "application/json",
         }
-        meta = {"__meta_ref__": meta_ref.digest}
-
+        meta = {"__meta_ref__": ref.digest}
     return outputs, meta
 
 
+class _OutputReader(MaterializeStore, Protocol):
+    def get_bytes(self, digest: str) -> bytes: ...
+
+
 def reconstruct_stage_output(
-    return_type: Any,
-    outputs: Mapping[str, Mapping[str, Any]],
-    meta: Mapping[str, Any],
-    *,
-    store: Store | None = None,
-    materialize_dir: Path | None = None,
+    return_type: Any, outputs: Mapping[str, Mapping[str, Any]], meta: Mapping[str, Any], *,
+    store: _OutputReader | None = None, materialize_dir: Path | None = None,
 ) -> Any:
-    """Reconstruct typed return `R` from `(outputs, meta)` preserving `.filename` & `.meta`."""
-    effective_meta: Mapping[str, Any] = meta
+    eff: Mapping[str, Any] = meta
     if "__meta_ref__" in meta:
         if store is None:
-            raise ValueError("Overflowed __meta_ref__ requires a Store to fetch metadata blob")
-        raw = store.get_bytes(str(meta["__meta_ref__"]))
-        effective_meta = dict(json.loads(raw.decode("utf-8")))
-
-    encoded = effective_meta.get("result")
+            raise ValueError("Overflowed __meta_ref__ requires a store to fetch metadata blob")
+        eff = dict(json.loads(store.get_bytes(str(meta["__meta_ref__"])).decode()))
 
     def _build_handle(tp: Any, slot: str, desc: Mapping[str, Any]) -> File[Any] | Dir[Any]:
-        inner, _ = _unwrap_optional(tp)
+        inner = _unwrap_opt(tp)
         origin = get_origin(inner) or inner
-        meta_type = get_args(inner)[0] if get_args(inner) else Any
+        meta_t = get_args(inner)[0] if get_args(inner) else Any
         entry = outputs[slot]
-        kind_str = str(entry.get("kind", "manifest" if origin is Dir else "blob"))
+        raw_k = str(entry.get("kind", "manifest" if origin is Dir else "blob"))
+        kind: ArtifactKind = "manifest" if raw_k == "manifest" else "blob"
         ref = ArtifactRef(
-            digest=str(entry["address"]),
-            size_bytes=int(entry.get("size", 0)),
-            kind="manifest" if kind_str == "manifest" else "blob",
-            media_type=str(entry.get("media_type", "application/octet-stream")),
+            str(entry["address"]), int(entry.get("size", 0)), kind,
+            str(entry.get("media_type", "application/octet-stream")),
         )
-        raw_meta = desc.get("meta")
-        typed_meta = _coerce_value(meta_type, raw_meta) if raw_meta is not None else None
-        filename = str(desc.get("filename") or entry.get("filename") or (
-            "dir" if ref.kind == "manifest" else "file"
-        ))
-        handle: File[Any] | Dir[Any]
-        if origin is Dir or ref.kind == "manifest":
-            handle = Dir(ref=ref, filename=filename, meta=typed_meta)
-        else:
-            handle = File(ref=ref, filename=filename, meta=typed_meta)
-        if store is not None and materialize_dir is not None:
-            return handle.materialize(store, materialize_dir / slot)
-        return handle
+        raw_m = desc.get("meta")
+        tm = None if (raw_m is None or meta_t is type(None)) else _coerce_value(meta_t, raw_m)
+        fb = "dir" if kind == "manifest" else "file"
+        fname = str(desc.get("filename") or entry.get("filename") or fb)
+        h: File[Any] | Dir[Any] = (
+            Dir(ref, fname, tm) if (origin is Dir or kind == "manifest") else File(ref, fname, tm)
+        )
+        return h.materialize(store, materialize_dir / slot) if (store and materialize_dir) else h
 
     def _decode(tp: Any, node: Any) -> Any:
         if not isinstance(node, Mapping):
@@ -642,66 +541,28 @@ def reconstruct_stage_output(
         if "__slot__" in node:
             return _build_handle(tp, str(node["__slot__"]), node)
         if "__seq__" in node:
-            inner, _ = _unwrap_optional(tp)
-            origin = get_origin(inner)
-            t_args = get_args(inner)
-            items_raw = list(node["__seq__"])
-            if origin is tuple:
-                if len(t_args) == 2 and t_args[1] is Ellipsis:
-                    return tuple(_decode(t_args[0], item) for item in items_raw)
-                return tuple(_decode(t, item) for t, item in zip(t_args, items_raw, strict=False))
-            elem_t = t_args[0] if t_args else Any
-            return [_decode(elem_t, item) for item in items_raw]
+            return _decode_seq(_unwrap_opt(tp), list(node["__seq__"]), _decode)
         if "__dc__" in node:
-            inner, _ = _unwrap_optional(tp)
-            dc_map = node["__dc__"]
-            if isinstance(inner, type) and dataclasses.is_dataclass(inner):
-                hints = _safe_type_hints(inner)
-                kwargs = {
-                    f.name: _decode(hints.get(f.name, Any), dc_map[f.name])
-                    for f in dataclasses.fields(inner)
-                    if f.name in dc_map
-                }
-                return inner(**kwargs)
-            return {k: _decode(Any, v) for k, v in dc_map.items()}
-        if "__val__" in node:
-            return _coerce_value(tp, node["__val__"])
-        return _coerce_value(tp, node)
+            return _decode_dc(_unwrap_opt(tp), node["__dc__"], _decode)
+        return _coerce_value(tp, node["__val__"] if "__val__" in node else node)
 
-    if encoded is not None:
-        return _decode(return_type, encoded)
+    if eff.get("result") is not None:
+        return _decode(return_type, eff["result"])
 
-    # Fallback for raw wire ActionResult from external compute containers without `result` wrapper.
-    inner, _ = _unwrap_optional(return_type)
-    origin = get_origin(inner) or inner
-    if origin in (File, Dir):
+    inner = _unwrap_opt(return_type)
+    if (get_origin(inner) or inner) in (File, Dir):
         slot = "out" if "out" in outputs else next(iter(outputs))
-        return _build_handle(inner, slot, {"filename": outputs[slot].get("filename"), "meta": meta})
+        return _build_handle(inner, slot, {"filename": outputs[slot].get("filename"), "meta": eff})
     if isinstance(inner, type) and dataclasses.is_dataclass(inner):
-        hints = _safe_type_hints(inner)
-        kwargs = {}
+        hints = _safe_hints(inner)
+        kwargs: dict[str, Any] = {}
         for f in dataclasses.fields(inner):
             f_tp = hints.get(f.name, Any)
-            f_inner, _ = _unwrap_optional(f_tp)
-            f_origin = get_origin(f_inner) or f_inner
-            if f_origin in (File, Dir) and f.name in outputs:
-                desc = {"filename": outputs[f.name].get("filename"), "meta": meta.get(f.name)}
-                kwargs[f.name] = _build_handle(f_tp, f.name, desc)
-            elif f.name in meta:
-                kwargs[f.name] = _coerce_value(f_tp, meta[f.name])
+            f_in = _unwrap_opt(f_tp)
+            if (get_origin(f_in) or f_in) in (File, Dir) and f.name in outputs:
+                d = {"filename": outputs[f.name].get("filename"), "meta": eff.get(f.name)}
+                kwargs[f.name] = _build_handle(f_tp, f.name, d)
+            elif f.name in eff:
+                kwargs[f.name] = _coerce_value(f_tp, eff[f.name])
         return inner(**kwargs)
-    return _coerce_value(return_type, meta)
-
-
-def collect_output_handles(value: Any, prefix: str = "") -> list[tuple[str, File[Any] | Dir[Any]]]:
-    """Flatten all `File`/`Dir` handles inside a stage/workflow output for `--out` export."""
-    found: list[tuple[str, File[Any] | Dir[Any]]] = []
-    if isinstance(value, (File, Dir)):
-        found.append((prefix or value.filename, value))
-    elif isinstance(value, (list, tuple)):
-        for i, item in enumerate(value):
-            found.extend(collect_output_handles(item, f"{prefix}_{i}" if prefix else f"item_{i}"))
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        for f in dataclasses.fields(value):
-            found.extend(collect_output_handles(getattr(value, f.name), f.name))
-    return found
+    return _coerce_value(return_type, eff)

@@ -209,22 +209,70 @@ def test_cli_clean_dirty_conflict_manifest_ref_and_debug_quoting(tmp_path: Path)
     assert rc != 0
     assert "--clean" in err and "--dirty" in err
 
-    # 2. Manifest ref:// resolves as Dir(kind="manifest") without buffering full bytes!
+    # 2. Manifest ref:// resolves as Dir(kind="manifest") through real public `work run` / `plan`!
+    pkg = tmp_path / "cli_dir_demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "dir_stage.py").write_text(
+        "import work\n"
+        "from work import Dir, File, stage\n"
+        "@stage(gpu='16g')\n"
+        "def count_dir(views: Dir[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'count.txt'\n"
+        "    out.write_text(str(len(list(views.path.iterdir()))), encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+
     folder = tmp_path / "views_dir"
     folder.mkdir()
     (folder / "a.txt").write_text("hi", encoding="utf-8")
+    (folder / "b.txt").write_text("yo", encoding="utf-8")
     rc, _, _ = _run_cli(
         ["asset", "put", str(folder), "ref://demo/views", "--cas-dir", str(cas_dir)]
     )
     assert rc == 0
-    store = LocalStore(cas_dir)
-    resolved = cli._resolve_input_arg("ref://demo/views", store)
-    from work import Dir
 
-    assert isinstance(resolved, Dir)
-    assert resolved.ref is not None and resolved.ref.kind == "manifest"
+    sys.path.insert(0, str(tmp_path))
+    try:
+        # Local run of a 16g stage MUST succeed locally (no hardcoded fake 12 GB rejection)!
+        out_dir = tmp_path / "dir_out"
+        rc, out, err = _run_cli(
+            [
+                "run",
+                "cli_dir_demo.dir_stage:count_dir",
+                "--input",
+                "views=ref://demo/views",
+                "--out",
+                str(out_dir),
+                "--cas-dir",
+                str(cas_dir),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_dir / "count.txt").read_text(encoding="utf-8") == "2"
+
+        # --no-local without configured remote plane fails clearly.
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "cli_dir_demo.dir_stage:count_dir",
+                "--no-local",
+                "--input",
+                "views=ref://demo/views",
+                "--cas-dir",
+                str(cas_dir),
+            ]
+        )
+        assert rc != 0
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "cli_dir_demo" or name.startswith("cli_dir_demo."):
+                del sys.modules[name]
 
     # 3. debug --in-container shell-quotes untrusted job IDs and image names!
+    store = LocalStore(cas_dir)
     bad_job = "j_1; echo pwned"
     store.record_invocation(bad_job, {"op": "demo__op", "inputs": {}})
     rc, out, _ = _run_cli(

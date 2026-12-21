@@ -84,16 +84,8 @@ class _StubRefServer:
             # Mimic Go marshaling empty slice as JSON null.
             frame.write_message(conn, req_id, "refs_result", {"refs": matched or None})
         elif msg_type == "ref_rm":
-            uri = body["uri"]
-            if uri not in self.refs:
-                frame.write_message(
-                    conn,
-                    req_id,
-                    "error",
-                    {"code": "gone", "message": f"ref not found: {uri}", "retryable": False},
-                )
-                return
-            del self.refs[uri]
+            # Idempotent delete, matching dispatcher/refs.go.
+            self.refs.pop(body["uri"], None)
             frame.write_message(conn, req_id, "ok", {})
         else:
             frame.write_message(
@@ -162,6 +154,8 @@ def test_ref_put_get_ls_rm_roundtrip(ref_server: _StubRefServer):
         assert [r["uri"] for r in filtered] == ["datasets/audio/ep1.mp3"]
 
         client.ref_rm("datasets/audio/ep1.mp3")
+        # Repeating ref_rm on a missing URI is idempotent (returns ok).
+        client.ref_rm("datasets/audio/ep1.mp3")
         assert [r["uri"] for r in client.ref_ls()] == ["models/whisper/v3"]
 
         with pytest.raises(DispatchError) as exc:
@@ -177,6 +171,7 @@ def test_ref_put_get_ls_rm_roundtrip(ref_server: _StubRefServer):
         "ref_get",
         "ref_ls",
         "ref_ls",
+        "ref_rm",
         "ref_rm",
         "ref_ls",
         "ref_get",

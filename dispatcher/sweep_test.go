@@ -94,13 +94,12 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 	}
 
 	// Also add named refs:
-	// 1. Plain untagged blob ref.
-	// 2. Explicit manifest ref (media_type = application/vnd.dispatch.manifest+json) with child blob.
-	// 3. Untagged manifest ref (media_type = "") whose JSON is manifest/v0 with child blob.
-	// 4. Non-JSON binary ref (media_type = audio/wav) that must be pinned WITHOUT calling fetch.
-	refBlob := putBlob([]byte("pinned-ref"))
-	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/live.bin", Digest: refBlob}); werr != nil {
-		t.Fatalf("RefPut blob: %v", werr)
+	// 1. Untagged binary ref (media_type = "") — MUST be pinned WITHOUT calling fetch.
+	// 2. Explicit manifest ref (media_type = application/vnd.dispatch.manifest+json) — MUST traverse children.
+	// 3. Non-JSON binary ref (media_type = audio/wav) — MUST be pinned WITHOUT calling fetch.
+	refUntagged := artifact.ComputeAddress([]byte("large-untagged-binary-ref"))
+	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/live.bin", Digest: refUntagged}); werr != nil {
+		t.Fatalf("RefPut untagged ref: %v", werr)
 	}
 	refChild1 := putBlob([]byte("ref-manifest-child-1"))
 	refM1Bytes, _ := json.Marshal(artifact.Manifest{
@@ -111,23 +110,14 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/tree-typed", Digest: refM1, MediaType: "application/vnd.dispatch.manifest+json"}); werr != nil {
 		t.Fatalf("RefPut typed manifest: %v", werr)
 	}
-	refChild2 := putBlob([]byte("ref-manifest-child-2"))
-	refM2Bytes, _ := json.Marshal(artifact.Manifest{
-		Kind:    artifact.ManifestKind,
-		Entries: []artifact.ManifestEntry{{Path: "part2.bin", Address: refChild2, Size: 20}},
-	})
-	refM2 := putBlob(refM2Bytes)
-	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/tree-untagged", Digest: refM2}); werr != nil {
-		t.Fatalf("RefPut untagged manifest: %v", werr)
-	}
 	refAudio := artifact.ComputeAddress([]byte("huge-audio-not-in-fetch-map"))
 	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/audio.wav", Digest: refAudio, MediaType: "audio/wav"}); werr != nil {
 		t.Fatalf("RefPut audio: %v", werr)
 	}
 
 	fetch := func(a artifact.Address) ([]byte, error) {
-		if a == refAudio {
-			return nil, errors.New("must not fetch non-JSON binary ref")
+		if a == refUntagged || a == refAudio {
+			return nil, errors.New("must not fetch non-manifest ref " + string(a))
 		}
 		b, ok := blobs[a]
 		if !ok {
@@ -143,7 +133,7 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 	want := []artifact.Address{
 		inv1, inBlob, inManifest, inChild1, inChild2,
 		outBlob, outManifest, outChild1, outChild2,
-		refBlob, refM1, refChild1, refM2, refChild2, refAudio,
+		refUntagged, refM1, refChild1, refAudio,
 	}
 	for _, a := range want {
 		if !pinned[a] {
@@ -157,12 +147,16 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 		t.Error("terminal job addresses must not be pinned")
 	}
 
-	// Shallow PinnedAddresses() remains intact.
+	// Shallow PinnedAddresses() pins invocations, PERSISTING outputs, logs, and refs,
+	// skips empty local output addresses, and does not traverse manifest children.
 	shallow, err := d.PinnedAddresses()
 	if err != nil {
 		t.Fatalf("PinnedAddresses: %v", err)
 	}
-	if !shallow[inv1] || !shallow[outBlob] || !shallow[outManifest] || shallow[inChild1] {
+	if shallow[""] {
+		t.Error("shallow PinnedAddresses must not contain empty address for local output")
+	}
+	if !shallow[inv1] || !shallow[outBlob] || !shallow[outManifest] || !shallow[refUntagged] || !shallow[refM1] || !shallow[refAudio] || shallow[inChild1] {
 		t.Fatalf("unexpected shallow pinned set: %+v", shallow)
 	}
 

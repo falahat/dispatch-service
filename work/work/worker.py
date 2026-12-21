@@ -1,34 +1,21 @@
-"""Shared `CompletionWorker` for async services (`easy-podcast` & `antibody-analysis`).
-
-Commit-before-ack invariant:
-1. Fetch & verify `invocation/v0` and every CAS output blob/manifest.
-2. Reconstruct typed return value `R` and `Provenance`.
-3. Invoke the registered user handler `(job_key, result, provenance) -> AckDisposition`.
-4. Call `plane_client.ack(job_id, disposition.value)` ONLY AFTER the handler returns
-   `AckDisposition.PERSISTED` or `AckDisposition.REJECTED`.
-5. On any transient exception (DB error, CAS unreachable, integrity error), do NOT ack;
-   close the current subscription and re-subscribe after a short backoff so `dispatcherd`
-   redelivers the un-acked `PERSISTING` job cleanly.
-"""
+"""Shared `CompletionWorker` for async services (`easy-podcast` & `antibody-analysis`)."""
 
 from __future__ import annotations
 
 import logging
 import tempfile
-import time
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from .stage import Stage, reconstruct_stage_output
-from .store import CasClientProtocol, PlaneClientProtocol, RemoteStore, safe_rmtree
-from .types import AckDisposition, Provenance
+from .store import CasClientProtocol, PlaneClientProtocol, safe_rmtree
+from .types import AckDisposition, ArtifactRef, IntegrityError, Provenance
 
 logger = logging.getLogger(__name__)
-
 R = TypeVar("R")
-
 CompletionHandler = Callable[[str, R, Provenance], AckDisposition]
 
 
@@ -36,6 +23,32 @@ CompletionHandler = Callable[[str, R, Provenance], AckDisposition]
 class _RegisteredHandler(Generic[R]):
     stage: Stage[Any, R]
     handler: CompletionHandler[R]
+
+
+class _CasMaterializer:
+    """Thin CAS reader for `CompletionWorker` (zero SQLite state)."""
+
+    def __init__(self, cas_client: CasClientProtocol) -> None:
+        self._cas = cas_client
+
+    def get_bytes(self, digest: str) -> bytes:
+        return self._cas.get(digest)
+
+    def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path:
+        dest_path = Path(dest)
+        written = self._cas.get_to_file(ref.digest, dest_path)
+        if written != ref.size_bytes:
+            dest_path.unlink(missing_ok=True)
+            raise IntegrityError(
+                f"Blob size mismatch for {ref.digest}: expected {ref.size_bytes}, got {written}"
+            )
+        return dest_path
+
+    def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path:
+        dest_path = Path(dest)
+        safe_rmtree(dest_path)
+        self._cas.get_folder(ref.digest, dest_path)
+        return dest_path
 
 
 class CompletionWorker:
@@ -49,30 +62,20 @@ class CompletionWorker:
         staging_dir: Path | None = None,
         resubscribe_backoff_s: float = 0.5,
     ) -> None:
-        self.plane_client = plane_client
-        self.cas_client = cas_client
+        self.plane_client, self.cas_client = plane_client, cas_client
         self._owns_staging = staging_dir is None
         self._staging_root = (
-            Path(staging_dir)
-            if staging_dir is not None
-            else Path(tempfile.mkdtemp(prefix="work_worker_"))
+            Path(staging_dir) if staging_dir else Path(tempfile.mkdtemp(prefix="work_worker_"))
         )
         self._staging_root.mkdir(parents=True, exist_ok=True)
         self._resubscribe_backoff_s = max(0.0, float(resubscribe_backoff_s))
-        self._stopped = False
-        self._store = RemoteStore(
-            cas_client=cas_client,
-            plane_client=plane_client,
-            identity_hex="00",
-            local_staging_dir=self._staging_root / "_meta",
-        )
+        self._stop_event = threading.Event()
+        self._materializer = _CasMaterializer(cas_client)
         self._handlers: dict[str, _RegisteredHandler[Any]] = {}
 
     def close(self) -> None:
-        """Stop completion subscription and clean up worker staging files."""
-        self._stopped = True
-        stop_fn = getattr(self.plane_client, "stop_completions", None)
-        if callable(stop_fn):
+        self._stop_event.set()
+        if callable(stop_fn := getattr(self.plane_client, "stop_completions", None)):
             stop_fn()
         if self._owns_staging:
             safe_rmtree(self._staging_root)
@@ -84,70 +87,47 @@ class CompletionWorker:
         self.close()
 
     def on_complete(
-        self,
-        stage: Stage[Any, R],
+        self, stage: Stage[Any, R]
     ) -> Callable[[CompletionHandler[R]], CompletionHandler[R]]:
-        """Register a typed completion handler for `stage`."""
-
         def _register(fn: CompletionHandler[R]) -> CompletionHandler[R]:
-            self._handlers[stage.op] = _RegisteredHandler(stage=stage, handler=fn)
+            self._handlers[stage.op] = _RegisteredHandler(stage, fn)
             return fn
 
         return _register
 
     def process_one(self, completion: Mapping[str, Any]) -> AckDisposition:
-        """Fetch outputs, call the handler, and ack ONLY after handler returns a disposition."""
-        job_id = str(completion["job_id"])
-        job_key = str(completion["job_key"])
-        action_result = completion["action_result"]
-        if not isinstance(action_result, Mapping):
+        job_id, job_key = str(completion["job_id"]), str(completion["job_key"])
+        if not isinstance(ar := completion["action_result"], Mapping):
             raise ValueError(f"Completion for {job_id} missing action_result mapping")
-
-        inv_addr = str(action_result["invocation_address"])
-        invocation = self.cas_client.get_json(inv_addr)
-        if not isinstance(invocation, Mapping) or "op" not in invocation:
+        inv_addr = str(ar["invocation_address"])
+        inv = self.cas_client.get_json(inv_addr)
+        if not isinstance(inv, Mapping) or "op" not in inv:
             raise ValueError(f"Malformed invocation/v0 at {inv_addr}")
-        op = str(invocation["op"])
-
-        entry = self._handlers.get(op)
-        if entry is None:
+        if (entry := self._handlers.get(op := str(inv["op"]))) is None:
             raise KeyError(f"No completion handler registered for stage op {op!r}")
 
-        outputs_raw = action_result.get("outputs") or {}
-        meta_raw = action_result.get("meta") or {}
-        runner_raw = action_result.get("runner") or {}
-        metrics_raw = action_result.get("metrics") or {}
-
+        outputs_raw, meta_raw = ar.get("outputs") or {}, ar.get("meta") or {}
+        runner_raw, metrics_raw = ar.get("runner") or {}, ar.get("metrics") or {}
         job_dir = Path(tempfile.mkdtemp(prefix=f"{job_id}_", dir=self._staging_root))
         try:
             typed_result = reconstruct_stage_output(
-                entry.stage.return_type,
-                outputs_raw,
-                meta_raw,
-                store=self._store,
-                materialize_dir=job_dir,
+                entry.stage.return_type, outputs_raw, meta_raw,
+                store=self._materializer, materialize_dir=job_dir,
             )
-            provenance = Provenance(
-                action_key=str(completion.get("action_key", inv_addr)),
-                op=op,
-                env_compat_key=str(meta_raw.get("env_compat_key", "")),
-                stage_code_digest=str(meta_raw.get("stage_code_digest", "")),
+            prov = Provenance(
+                str(completion.get("action_key", inv_addr)), op,
+                str(meta_raw.get("env_compat_key", "")), str(meta_raw.get("stage_code_digest", "")),
                 runner_node=str(runner_raw.get("node", "")),
                 runner_version=str(runner_raw.get("version", "")),
                 gpu_model=str(metrics_raw.get("gpu_model", "")),
                 wall_s=float(metrics_raw.get("wall_s", 0.0)),
-                cached=False,
             )
-
-            # Commit-before-ack: handler persists or rejects BEFORE we ever call ack().
-            disposition: object = entry.handler(job_key, typed_result, provenance)
-            if not isinstance(disposition, AckDisposition):
-                got_name = type(disposition).__name__
-                raise TypeError(
-                    f"Handler for {op!r} must return AckDisposition, got {got_name}"
-                )
-            self.plane_client.ack(job_id, disposition.value)
-            return disposition
+            disp: object = entry.handler(job_key, typed_result, prov)
+            if not isinstance(disp, AckDisposition):
+                got = type(disp).__name__
+                raise TypeError(f"Handler for {op!r} must return AckDisposition, got {got}")
+            self.plane_client.ack(job_id, disp.value)
+            return disp
         finally:
             safe_rmtree(job_dir)
 
@@ -157,12 +137,9 @@ class CompletionWorker:
         max_events: int | None = None,
         on_error: Callable[[str, Exception], None] | None = None,
     ) -> int:
-        """Consume `plane_client.completions()`, re-subscribing on transient errors."""
-        acked = 0
-        seen = 0
-        self._stopped = False
-
-        while not self._stopped:
+        acked = seen = 0
+        self._stop_event.clear()
+        while not self._stop_event.is_set():
             resubscribe = False
             for completion in self.plane_client.completions():
                 seen += 1
@@ -171,27 +148,17 @@ class CompletionWorker:
                     self.process_one(completion)
                     acked += 1
                 except Exception as exc:
-                    # Never ack on transient error; close subscription so dispatcherd redelivers.
-                    logger.warning(
-                        "Completion handler deferred ack for job %s; re-subscribing: %s",
-                        job_id,
-                        exc,
-                    )
+                    logger.warning("Deferred ack for job %s; re-subscribing: %s", job_id, exc)
                     if on_error is not None:
                         on_error(job_id, exc)
-                    stop_fn = getattr(self.plane_client, "stop_completions", None)
-                    if callable(stop_fn):
+                    if callable(stop_fn := getattr(self.plane_client, "stop_completions", None)):
                         stop_fn()
                     resubscribe = True
                     break
                 if max_events is not None and seen >= max_events:
                     return acked
-
-            if not resubscribe:
+            if not resubscribe or (max_events is not None and seen >= max_events):
                 break
-            if max_events is not None and seen >= max_events:
+            if self._stop_event.wait(self._resubscribe_backoff_s):
                 break
-            if self._resubscribe_backoff_s > 0.0:
-                time.sleep(self._resubscribe_backoff_s)
-
         return acked

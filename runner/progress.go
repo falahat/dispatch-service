@@ -13,7 +13,7 @@ func (r *Runner) commandProgress(jobID string) (json.RawMessage, error) {
 	if len(r.cfg.Command) == 0 || jobID == "" {
 		return nil, nil
 	}
-	file, err := os.Open(filepath.Join(r.cfg.WorkRoot, jobID, "invoke-progress.json"))
+	file, err := os.Open(filepath.Join(r.jobWorkdir(jobID), "invoke-progress.json"))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}

@@ -24,6 +24,10 @@ the decisions behind each contract change are in [docs/DISPATCH_PLANE.md](docs/D
 The schemas under `contracts/` are normative. Components reject unsupported contract
 versions rather than negotiating mixed deployments.
 
+The runner gives each attempt its own directory. It keeps work from an uncertain
+compute termination or an unacknowledged result so another attempt can neither
+interrupt its writer nor erase the only saved output before publication.
+
 ## Installed command execution
 
 The existing network runner can invoke either a paired HTTP compute container

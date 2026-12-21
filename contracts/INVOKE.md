@@ -19,7 +19,7 @@ the AWS Lambda Runtime API.
    {
      "job_id": "j_…",
      "invocation": { …verbatim invocation/v0… },
-     "workdir": "/work/j_…",              // both containers see the same volume
+     "workdir": "/work/attempt-…/j_…",    // both containers see the same volume
      "inputs":  { "audio": "inputs/audio" },        // relative to workdir, laid out by the runner; a local input: its absolute path
      "outputs_dir": "outputs",                       // write results under workdir/outputs/
      "deadline_ts": 1789999999000,
@@ -62,7 +62,10 @@ Lay out `workdir/inputs/` (fetched + verified) and create `workdir/outputs/` bef
 file of a named folder and then its manifest; treat a connection the compute drops
 mid-invoke, as when its container exits, as `error_class: unknown`, which the job's
 policy retries; map the response to `complete`/`fail` on the control
-plane; delete the workdir after `complete`/`fail`/`release`;
+plane; keep separate directories for concurrent or retried attempts, deleting a
+directory when no compute invocation occurred, compute returned a failure, or all
+outputs have reached CAS and the dispatcher acknowledged completion (preserving it
+when termination or publication is uncertain);
 run the **fixture invocation** (`GET /healthz`, then one `POST /invoke` with the image's
 declared fixture) at boot before its first lease — on failure, never join the fleet.
 Take no lease while `/healthz` is not ready, asking again each second (D17). Release the

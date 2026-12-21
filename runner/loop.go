@@ -276,20 +276,38 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		jobCtx, cancel = context.WithDeadline(ctx, deadline)
 	}
 	defer cancel()
-	// A workdir left by a crash goes before the job is current, so a heartbeat never
-	// ships an earlier attempt's invoke.log as this one's.
-	workdir := filepath.Join(r.cfg.WorkRoot, g.Job.JobID)
-	_ = os.RemoveAll(workdir)
-	r.setCurrent(&liveJob{leaseID: g.Lease.LeaseID, jobID: g.Job.JobID, cancel: cancel,
-		logBase: g.Job.LogOffset, logOffset: g.Job.LogOffset})
-	defer r.clearCurrent()
-
+	if err := os.MkdirAll(r.cfg.WorkRoot, 0o755); err != nil {
+		r.release(ctx, dc, g, wire.ReleaseShipping, "mkdir work root: "+err.Error())
+		return
+	}
+	attempt, err := os.MkdirTemp(r.cfg.WorkRoot, "attempt-")
+	if err != nil {
+		r.release(ctx, dc, g, wire.ReleaseShipping, "mkdir attempt: "+err.Error())
+		return
+	}
+	retainAttempt := false
+	defer func() {
+		if !retainAttempt {
+			if err := os.RemoveAll(attempt); err != nil {
+				r.log.Warn("remove run workspace failed", "job", g.Job.JobID, "err", err)
+			}
+		}
+	}()
+	if err := os.Chmod(attempt, 0o755); err != nil {
+		r.release(ctx, dc, g, wire.ReleaseShipping, "share attempt: "+err.Error())
+		return
+	}
+	// Each attempt gets its own directory so a retry neither clobbers a live
+	// compute writer nor exposes an earlier attempt's invoke.log to heartbeats.
+	workdir := filepath.Join(attempt, g.Job.JobID)
 	outputsPath := filepath.Join(workdir, outputsDir)
 	if err := os.MkdirAll(outputsPath, 0o755); err != nil {
 		r.release(ctx, dc, g, wire.ReleaseShipping, "mkdir workdir: "+err.Error())
 		return
 	}
-	defer os.RemoveAll(workdir)
+	r.setCurrent(&liveJob{leaseID: g.Lease.LeaseID, jobID: g.Job.JobID, workdir: workdir, cancel: cancel,
+		logBase: g.Job.LogOffset, logOffset: g.Job.LogOffset})
+	defer r.clearCurrent()
 	madeOutputs, err := os.Lstat(outputsPath)
 	if err != nil {
 		r.release(ctx, dc, g, wire.ReleaseShipping, "stat outputs: "+err.Error())
@@ -360,6 +378,10 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 	if !deadline.IsZero() {
 		deadlineTS = deadline.UnixMilli()
 	}
+	// A cancelled or disconnected invoke can keep writing in the compute container.
+	// Leave its attempt in place until an operator can confirm it has stopped, or
+	// until compute returns cleanly and its results are published.
+	retainAttempt = true
 	res, failure, ierr := r.invokeWaitingForFreeCompute(jobCtx, g, InvokeRequest{
 		JobID:      g.Job.JobID,
 		Invocation: invBytes,
@@ -382,6 +404,7 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 			// The compute went down after this job was leased, before the invoke reached
 			// it. That says nothing about the job, so it goes straight back to the queue,
 			// and the loop takes no new job until the compute answers ready.
+			retainAttempt = false
 			r.release(ctx, dc, g, wire.ReleaseInterrupted, "compute unreachable: "+ierr.Error())
 			return
 		}
@@ -396,6 +419,7 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		return
 	}
 	if failure != nil {
+		retainAttempt = false
 		if ctx.Err() != nil {
 			// A command stopped with the runner says nothing about its job.
 			r.release(ctx, dc, g, wire.ReleaseInterrupted, "the runner is stopping")
@@ -447,7 +471,7 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		r.fail(ctx, dc, g, wire.ClassFatal, "action result: "+err.Error())
 		return
 	}
-	r.complete(ctx, dc, g, ar)
+	retainAttempt = !r.complete(ctx, dc, g, ar)
 }
 
 // ComputeBusyRetryInterval is how long the runner waits before retrying an invoke
@@ -485,19 +509,21 @@ func (r *Runner) invokeWaitingForFreeCompute(
 
 // --- terminal verb senders ---
 
-func (r *Runner) complete(ctx context.Context, dc *dispatcherConn, g *wire.Grant, ar artifact.ActionResult) {
+func (r *Runner) complete(ctx context.Context, dc *dispatcherConn, g *wire.Grant, ar artifact.ActionResult) bool {
 	env, err := r.send(ctx, dc, wire.TypeComplete, wire.Complete{
 		LeaseID: g.Lease.LeaseID, JobID: g.Job.JobID, Attempt: g.Job.Attempt, ActionResult: ar,
 	})
 	if err != nil {
 		r.log.Warn("complete send failed", "job", g.Job.JobID, "err", err)
-		return
+		return false
 	}
 	if e := asError(env); e != nil {
 		// not_leaseholder means the lease expired and the job was re-queued or
-		// taken; the result is discarded. Nothing to do.
+		// taken. Keep the local bytes even if they are no longer attached to this job.
 		r.log.Info("complete rejected", "job", g.Job.JobID, "code", e.Code, "msg", e.Message)
+		return false
 	}
+	return env.Type == wire.TypeOK
 }
 
 func (r *Runner) fail(ctx context.Context, dc *dispatcherConn, g *wire.Grant, class wire.ErrorClass, msg string) {

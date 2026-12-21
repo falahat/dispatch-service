@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -58,11 +59,21 @@ type Runner struct {
 type liveJob struct {
 	leaseID   string
 	jobID     string
+	workdir   string
 	cancel    context.CancelFunc
 	abandoned bool
 	logBase   int64          // the job's log end at the grant, where this attempt's invoke.log starts (D16)
 	logOffset int64          // the job's log end the dispatcher has acknowledged
 	logSent   *wire.LogChunk // shipped and not yet acknowledged; resent exactly until it is
+}
+
+func (r *Runner) jobWorkdir(jobID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.current != nil && r.current.jobID == jobID && r.current.workdir != "" {
+		return r.current.workdir
+	}
+	return filepath.Join(r.cfg.WorkRoot, jobID)
 }
 
 // markAbandoned cancels the in-flight job if it matches jobID and records that

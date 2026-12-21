@@ -33,7 +33,11 @@ func (r *Runner) logChunk(ctx context.Context) (*wire.LogChunk, error) {
 	if current.logSent != nil {
 		return current.logSent, nil
 	}
-	file, err := os.Open(filepath.Join(r.cfg.WorkRoot, current.jobID, "invoke.log"))
+	workdir := current.workdir
+	if workdir == "" {
+		workdir = filepath.Join(r.cfg.WorkRoot, current.jobID)
+	}
+	file, err := os.Open(filepath.Join(workdir, "invoke.log"))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -81,7 +85,11 @@ func (r *Runner) flushLog(ctx context.Context, dc *dispatcherConn) error {
 		r.mu.Lock()
 		job := *r.current
 		r.mu.Unlock()
-		info, err := os.Stat(filepath.Join(r.cfg.WorkRoot, job.jobID, "invoke.log"))
+		workdir := job.workdir
+		if workdir == "" {
+			workdir = filepath.Join(r.cfg.WorkRoot, job.jobID)
+		}
+		info, err := os.Stat(filepath.Join(workdir, "invoke.log"))
 		if err != nil || job.logOffset-job.logBase >= info.Size() {
 			return err
 		}

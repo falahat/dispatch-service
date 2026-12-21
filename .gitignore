@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
+*.egg-info/
 target/
 node_modules/
 *.pyc

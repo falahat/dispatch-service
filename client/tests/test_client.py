@@ -8,6 +8,7 @@ produced by connecting to the runner surface as a raw framed client
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -22,8 +23,7 @@ import pytest
 # Make the package importable when run from the client/ dir without an install.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dispatch_client import DispatchClient, DispatchError  # noqa: E402
-from dispatch_client import frame  # noqa: E402
+from dispatch_client import DispatchClient, DispatchError, frame
 
 GO = os.environ.get("GO", "go")
 REPO = Path(__file__).resolve().parents[2]  # dispatch-service/
@@ -150,7 +150,7 @@ class RawRunner:
         env = self._call(
             "hello",
             {
-                "contract": "0.10",
+                "contract": frame.CONTRACT_VERSION,
                 "runner": {
                     "id": runner_id,
                     "version": "test/0.1",
@@ -188,10 +188,8 @@ class RawRunner:
         return job["job_id"]
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self.sock.close()
-        except OSError:
-            pass
 
 
 # --- tests ---
@@ -499,12 +497,14 @@ def test_client_rejects_reply_from_another_request(dispatcher, monkeypatch):
         frame,
         "read_message",
         lambda sock: {
-            "v": "0.10",
+            "v": frame.CONTRACT_VERSION,
             "type": "fleet_result",
             "id": "different",
             "body": {"runners": []},
         },
     )
-    with DispatchClient(dispatcher.app_addr, retry_requests=False) as client:
-        with pytest.raises(frame.FrameError, match="reply ID"):
-            client.fleet()
+    with (
+        DispatchClient(dispatcher.app_addr, retry_requests=False) as client,
+        pytest.raises(frame.FrameError, match="reply ID"),
+    ):
+        client.fleet()

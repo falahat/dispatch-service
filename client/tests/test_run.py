@@ -13,11 +13,11 @@ from typing import Any
 
 import pytest
 from nacl.signing import SigningKey
+from test_cas import StubPep
 
 from dispatch_client.cas import CasClient, Credential
 from dispatch_client.cli import _parser
 from dispatch_client.run import Place, follow, run_step
-from test_cas import StubPep
 
 
 def _store(server: StubPep, data: bytes) -> str:

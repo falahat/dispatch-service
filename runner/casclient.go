@@ -32,9 +32,113 @@ type Signer interface {
 // CAS is an HTTP client for the byte plane, as exposed by the PEP (CAS.md).
 // Trust lives in the address, never the store: every read is verified.
 type CAS struct {
-	baseURL string
-	hc      *http.Client
-	signer  Signer
+	baseURL  string
+	hc       *http.Client
+	signer   Signer
+	cacheDir string
+}
+
+// SetCacheDir configures a persistent runner-local CAS cache directory. Blobs
+// are stored at <dir>/sha256/<hex[:2]>/<hex> with mode 0444, verified on every
+// read, and materialized into workdirs via hardlink with copy fallback.
+func (c *CAS) SetCacheDir(dir string) {
+	c.cacheDir = dir
+}
+
+// linkFile is os.Link; overridden in tests to exercise EXDEV copy fallback.
+var linkFile = os.Link
+
+func (c *CAS) cachePath(a artifact.Address) string {
+	h := a.Hex()
+	return filepath.Join(c.cacheDir, "sha256", h[:2], h)
+}
+
+func removeReadOnly(path string) {
+	_ = os.Chmod(path, 0o644)
+	_ = os.Remove(path)
+}
+
+// linkOrCopyFile materializes src at dst using a hard link when possible,
+// falling back to an atomic copy on EXDEV or any link error.
+func linkOrCopyFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := linkFile(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".copy-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}
+
+// verifyCachedFile reads cachePath, verifies its SHA-256 against a, and
+// returns (size, true, nil) on a valid hit. A corrupted cache entry is deleted
+// and reported as a miss (0, false, nil). If a valid entry exceeds limit, a
+// casIntegrity error is returned.
+func verifyCachedFile(cachePath string, a artifact.Address, limit int64) (int64, bool, error) {
+	f, err := os.Open(cachePath)
+	if err != nil {
+		return 0, false, nil
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		removeReadOnly(cachePath)
+		return 0, false, nil
+	}
+	h := sha256.New()
+	var input io.Reader = f
+	if limit > 0 {
+		input = io.LimitReader(f, limit+1)
+	}
+	n, readErr := io.Copy(h, input)
+	f.Close()
+	if readErr != nil {
+		removeReadOnly(cachePath)
+		return 0, false, nil
+	}
+	if limit > 0 && n > limit {
+		return 0, false, &casError{casIntegrity, fmt.Errorf("blob exceeds download limit")}
+	}
+	got := artifact.Address("sha256:" + hex.EncodeToString(h.Sum(nil)))
+	if got != a {
+		removeReadOnly(cachePath)
+		return 0, false, nil
+	}
+	return n, true, nil
+}
+
+// publishToCache atomically moves a verified temp file into cachePath at 0444.
+// If another worker populated cachePath concurrently, verifies the existing
+// entry and discards the temp file.
+func publishToCache(tmpPath, cachePath string, a artifact.Address) error {
+	_ = os.Chmod(tmpPath, 0o444)
+	if err := os.Rename(tmpPath, cachePath); err == nil {
+		return nil
+	} else {
+		if _, ok, verr := verifyCachedFile(cachePath, a, 0); verr == nil && ok {
+			removeReadOnly(tmpPath)
+			return nil
+		}
+		return err
+	}
 }
 
 // casAnswerTimeout bounds how long the CAS may take to start answering a request,
@@ -130,6 +234,20 @@ func (c *CAS) GetToFile(ctx context.Context, a artifact.Address, destPath string
 
 // GetToFileBounded publishes only a complete, verified blob. Zero permits any size.
 func (c *CAS) GetToFileBounded(ctx context.Context, a artifact.Address, destPath string, limit int64) (int64, error) {
+	if err := a.Validate(); err != nil {
+		return 0, &casError{casOther, err}
+	}
+	if c.cacheDir != "" {
+		cp := c.cachePath(a)
+		if n, hit, err := verifyCachedFile(cp, a, limit); err != nil {
+			return 0, err
+		} else if hit {
+			if err := linkOrCopyFile(cp, destPath); err != nil {
+				return 0, &casError{casOther, err}
+			}
+			return n, nil
+		}
+	}
 	req, err := c.newReq(ctx, http.MethodGet, a, nil)
 	if err != nil {
 		return 0, &casError{casOther, err}
@@ -145,14 +263,22 @@ func (c *CAS) GetToFileBounded(ctx context.Context, a artifact.Address, destPath
 	if resp.StatusCode != http.StatusOK {
 		return 0, &casError{casKindForStatus(resp.StatusCode), fmt.Errorf("GET %s: status %d", a, resp.StatusCode)}
 	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+
+	tmpDir := filepath.Dir(destPath)
+	cachePath := ""
+	if c.cacheDir != "" {
+		cachePath = c.cachePath(a)
+		tmpDir = filepath.Dir(cachePath)
+	}
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return 0, &casError{casOther, err}
 	}
-	f, err := os.CreateTemp(filepath.Dir(destPath), ".blob-*")
+	f, err := os.CreateTemp(tmpDir, ".blob-*")
 	if err != nil {
 		return 0, &casError{casOther, err}
 	}
-	defer os.Remove(f.Name())
+	tmpName := f.Name()
+	defer removeReadOnly(tmpName)
 	var input io.Reader = resp.Body
 	if limit > 0 {
 		input = io.LimitReader(input, limit+1)
@@ -173,7 +299,21 @@ func (c *CAS) GetToFileBounded(ctx context.Context, a artifact.Address, destPath
 	if got != a {
 		return 0, &casError{casIntegrity, fmt.Errorf("integrity: got %s want %s", got, a)}
 	}
-	if err := os.Rename(f.Name(), destPath); err != nil {
+	if cachePath != "" {
+		if err := publishToCache(tmpName, cachePath, a); err == nil {
+			if err := linkOrCopyFile(cachePath, destPath); err != nil {
+				return 0, &casError{casOther, err}
+			}
+			return n, nil
+		}
+		// Cache publish failed; fall back to materializing tmpName directly.
+		_ = os.Chmod(tmpName, 0o644)
+		if err := linkOrCopyFile(tmpName, destPath); err != nil {
+			return 0, &casError{casOther, err}
+		}
+		return n, nil
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
 		return 0, &casError{casOther, err}
 	}
 	return n, nil
@@ -181,6 +321,18 @@ func (c *CAS) GetToFileBounded(ctx context.Context, a artifact.Address, destPath
 
 // GetBytes fetches a small blob (e.g. an invocation or manifest) and verifies it.
 func (c *CAS) GetBytes(ctx context.Context, a artifact.Address) ([]byte, error) {
+	if err := a.Validate(); err != nil {
+		return nil, &casError{casOther, err}
+	}
+	if c.cacheDir != "" {
+		cp := c.cachePath(a)
+		if b, err := os.ReadFile(cp); err == nil {
+			if a.Matches(b) {
+				return b, nil
+			}
+			removeReadOnly(cp)
+		}
+	}
 	req, err := c.newReq(ctx, http.MethodGet, a, nil)
 	if err != nil {
 		return nil, &casError{casOther, err}
@@ -202,6 +354,23 @@ func (c *CAS) GetBytes(ctx context.Context, a artifact.Address) ([]byte, error) 
 	}
 	if !a.Matches(b) {
 		return nil, &casError{casIntegrity, fmt.Errorf("integrity: bytes do not match %s", a)}
+	}
+	if c.cacheDir != "" {
+		cp := c.cachePath(a)
+		if err := os.MkdirAll(filepath.Dir(cp), 0o755); err == nil {
+			if f, err := os.CreateTemp(filepath.Dir(cp), ".blob-*"); err == nil {
+				tmpName := f.Name()
+				_, werr := f.Write(b)
+				cerr := f.Close()
+				if werr == nil && cerr == nil {
+					if err := publishToCache(tmpName, cp, a); err != nil {
+						removeReadOnly(tmpName)
+					}
+				} else {
+					removeReadOnly(tmpName)
+				}
+			}
+		}
 	}
 	return b, nil
 }
@@ -309,7 +478,17 @@ func (c *CAS) LayoutInputs(ctx context.Context, workdir string, inv *artifact.In
 	for name, in := range inv.Inputs {
 		switch in.Kind {
 		case artifact.KindBlob:
-			fetches = append(fetches, fetch{in.Address, filepath.Join(inputsRoot, name)})
+			dest := filepath.Join(inputsRoot, name)
+			if in.Filename != "" {
+				if err := artifact.ValidateFilename(in.Filename); err != nil {
+					return &casError{casIntegrity, err}
+				}
+				dest = filepath.Join(inputsRoot, name, in.Filename)
+				if !within(inputsRoot, dest) {
+					return &casError{casIntegrity, fmt.Errorf("input filename escapes inputs dir: %q", in.Filename)}
+				}
+			}
+			fetches = append(fetches, fetch{in.Address, dest})
 		case artifact.KindManifest:
 			mb, err := c.GetBytes(ctx, in.Address)
 			if err != nil {

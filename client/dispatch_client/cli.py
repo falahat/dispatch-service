@@ -62,7 +62,7 @@ def _parser() -> argparse.ArgumentParser:
                 dest=FIELDS.get(flag, flag),
                 type=int if flag in ("page", "window") else str,
                 default=argparse.SUPPRESS,
-                required=flag == "author" or name == "enqueue" and flag in ("key", "lane", "inv"),
+                required=flag == "author" or (name == "enqueue" and flag in ("key", "lane", "inv")),
             )
     run = commands.add_parser(
         "run",
@@ -77,7 +77,10 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME=NODE:ROOT/PATH",
-        help="an input read where it lies on NODE, under its runner's root ROOT; pins the job there",
+        help=(
+            "an input read where it lies on NODE, under its runner's root ROOT;"
+            " pins the job there"
+        ),
     )
     run.add_argument(
         "--node", help="run on this node's runners (default: the --local inputs' node)"

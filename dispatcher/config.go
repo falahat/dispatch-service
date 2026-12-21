@@ -40,6 +40,11 @@ type Config struct {
 	// starts on the runners where it could run, until it fits.
 	GPUStarveAfterS int `toml:"gpu_starve_after_s"`
 
+	// LocalPreferWaitS is how long non-preferred runners defer claiming a job with
+	// policy.prefer_nodes when an online, non-held, non-draining runner on a
+	// preferred node is heard from. 0 disables deferral.
+	LocalPreferWaitS int `toml:"local_prefer_wait_s"`
+
 	Lanes  map[string]LaneConfig `toml:"lanes"`
 	Budget BudgetConfig          `toml:"budget"`
 
@@ -142,6 +147,9 @@ func (c Config) Validate() error {
 	}
 	if c.GPUStarveAfterS < 1 {
 		return fmt.Errorf("config: gpu_starve_after_s must be >= 1")
+	}
+	if c.LocalPreferWaitS < 0 {
+		return fmt.Errorf("config: local_prefer_wait_s must be >= 0")
 	}
 	if c.AppSocket == "" && c.AppListen == "" {
 		return fmt.Errorf("config: one of app_socket / app_listen is required")

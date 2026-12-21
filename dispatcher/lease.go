@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -51,6 +52,9 @@ func (d *Dispatcher) Lease(ctx context.Context, runnerID string, req wire.Lease)
 	if err := validateGPUReadings(req.GPUs); err != nil {
 		return nil, nil, &wire.Error{Code: wire.CodeInvalid, Message: err.Error()}
 	}
+	if req.RAMFreeMB != nil && (*req.RAMFreeMB < 0 || *req.RAMFreeMB > 4194304) {
+		return nil, nil, &wire.Error{Code: wire.CodeInvalid, Message: "lease: ram_free_mb out of range"}
+	}
 	wait := d.clampWait(req.WaitS)
 	if len(req.GPUs) > 0 {
 		wait = min(wait, maxGPUWaitS*time.Second)
@@ -62,7 +66,7 @@ func (d *Dispatcher) Lease(ctx context.Context, runnerID string, req wire.Lease)
 		if ctx.Err() != nil {
 			return nil, &wire.Empty{}, nil
 		}
-		res, werr := d.tryClaim(runnerID, req.Lanes, req.GPUs)
+		res, werr := d.tryClaim(runnerID, req.Lanes, req.GPUs, req.RAMFreeMB)
 		if werr != nil {
 			return nil, nil, werr
 		}
@@ -110,7 +114,7 @@ func (d *Dispatcher) Lease(ctx context.Context, runnerID string, req wire.Lease)
 // lease stamp happen in one transaction — an orphan (RUNNING with no live lease,
 // or a lease with no RUNNING job) is unrepresentable. gpus are the GPUs the
 // runner offers now; without them only jobs that declare no GPU are claimed.
-func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPUReading) (claimResult, *wire.Error) {
+func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPUReading, ramFreeMB *int) (claimResult, *wire.Error) {
 	var result claimResult
 	err := d.store.writeTx(func(tx *sql.Tx) error {
 		now := d.now()
@@ -209,7 +213,8 @@ func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPURe
 						mine = append(mine, o)
 					}
 				}
-				if _, fits := pickGPU(mine, need, reserve); fits && slices.Contains(open, starved.Lane) {
+				ramOK := ramFreeMB == nil || starved.Policy.MinRAMMB <= *ramFreeMB
+				if _, fits := pickGPU(mine, need, reserve); fits && ramOK && slices.Contains(open, starved.Lane) {
 					job, ok, offered = starved, true, mine
 				} else {
 					offered = slices.DeleteFunc(offered, func(o offeredGPU) bool { return usable[o.reading.UUID] })
@@ -225,7 +230,7 @@ func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPURe
 		start := int(d.claimSeq.Add(1) % uint64(numLanes))
 		filter := filterFor(offered, reserve)
 		for i := 0; i < numLanes && !ok; i++ {
-			job, ok, err = selectClaimableInLane(tx, open[(start+i)%numLanes], node, now, filter)
+			job, ok, err = d.selectClaimableInLane(tx, open[(start+i)%numLanes], node, ramFreeMB, now, filter)
 			if err != nil {
 				return err
 			}
@@ -346,25 +351,109 @@ func (d *Dispatcher) Unclaim(g wire.Grant) error {
 }
 
 // selectClaimableInLane returns the oldest runnable QUEUED job in ONE lane that a
-// runner on node may run and its GPUs admit: next_attempt_at in the past, ordered
-// by priority then age. The caller rotates over the open lanes for cross-lane
-// fairness (see tryClaim), so this stays a single-lane query.
-func selectClaimableInLane(tx *sql.Tx, lane, node string, now int64, f gpuFilter) (Job, bool, error) {
+// runner on node may run and its GPUs and RAM admit: next_attempt_at in the past,
+// ordered by priority then age. When LocalPreferWaitS > 0, jobs naming prefer_nodes
+// are briefly deferred for non-preferred runners while an online, non-held,
+// non-draining runner on a preferred node is heard from. The caller rotates over
+// the open lanes for cross-lane fairness (see tryClaim), so this stays a single-lane query.
+func (d *Dispatcher) selectClaimableInLane(tx *sql.Tx, lane, node string, ramFreeMB *int, now int64, f gpuFilter) (Job, bool, error) {
 	gpuCond, gpuArgs := f.sql()
 	nodeCond, nodeArgs := onNode(node)
-	query := `SELECT ` + jobColumns + ` FROM jobs
-		WHERE state='QUEUED' AND lane=? AND next_attempt_at<=? AND ` + gpuCond + ` AND ` + nodeCond + `
-		ORDER BY priority ASC, created_ts ASC LIMIT 1`
-	args := append(append([]any{lane, now}, gpuArgs...), nodeArgs...)
-	row := tx.QueryRow(query, args...)
-	job, err := scanJob(row)
-	if err == sql.ErrNoRows {
-		return Job{}, false, nil
+	args := []any{lane, now}
+	args = append(args, gpuArgs...)
+	args = append(args, nodeArgs...)
+	ramCond := ""
+	if ramFreeMB != nil {
+		ramCond = " AND min_ram_mb <= ?"
+		args = append(args, *ramFreeMB)
 	}
+
+	if d.cfg.LocalPreferWaitS <= 0 {
+		query := `SELECT ` + jobColumns + ` FROM jobs
+			WHERE state='QUEUED' AND lane=? AND next_attempt_at<=? AND ` + gpuCond + ` AND ` + nodeCond + ramCond + `
+			ORDER BY priority ASC, created_ts ASC LIMIT 1`
+		row := tx.QueryRow(query, args...)
+		job, err := scanJob(row)
+		if err == sql.ErrNoRows {
+			return Job{}, false, nil
+		}
+		if err != nil {
+			return Job{}, false, err
+		}
+		return job, true, nil
+	}
+
+	activeNodes, err := d.activePreferredNodes(tx, lane, now)
 	if err != nil {
 		return Job{}, false, err
 	}
-	return job, true, nil
+	waitMS := int64(d.cfg.LocalPreferWaitS) * 1000
+	query := `SELECT ` + jobColumns + ` FROM jobs
+		WHERE state='QUEUED' AND lane=? AND next_attempt_at<=? AND ` + gpuCond + ` AND ` + nodeCond + ramCond + `
+		ORDER BY priority ASC, created_ts ASC`
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return Job{}, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return Job{}, false, err
+		}
+		if shouldDeferForPreferred(job, node, now, waitMS, activeNodes) {
+			continue
+		}
+		return job, true, nil
+	}
+	return Job{}, false, rows.Err()
+}
+
+func shouldDeferForPreferred(job Job, node string, now, waitMS int64, activeNodes map[string]bool) bool {
+	if len(job.Policy.PreferNodes) == 0 || slices.Contains(job.Policy.PreferNodes, node) {
+		return false
+	}
+	if job.CreatedTS+waitMS <= now {
+		return false
+	}
+	for _, preferred := range job.Policy.PreferNodes {
+		if activeNodes[preferred] {
+			return true
+		}
+	}
+	return false
+}
+
+// activePreferredNodes returns the set of nodes with at least one online, non-held,
+// non-draining, non-quarantined runner serving lane.
+func (d *Dispatcher) activePreferredNodes(tx *sql.Tx, lane string, now int64) (map[string]bool, error) {
+	since := d.heardSince(now)
+	rows, err := tx.Query(
+		`SELECT r.node, r.lanes FROM runners r
+		 WHERE r.last_seen_ts >= ?
+		   AND r.draining = 0
+		   AND r.quarantined = 0
+		   AND NOT EXISTS (SELECT 1 FROM node_holds h WHERE h.node = r.node)`,
+		since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	active := map[string]bool{}
+	for rows.Next() {
+		var rnode, lanesJSON sql.NullString
+		if err := rows.Scan(&rnode, &lanesJSON); err != nil {
+			return nil, err
+		}
+		if rnode.String == "" || lanesJSON.String == "" {
+			continue
+		}
+		var lanes []string
+		if json.Unmarshal([]byte(lanesJSON.String), &lanes) == nil && slices.Contains(lanes, lane) {
+			active[rnode.String] = true
+		}
+	}
+	return active, rows.Err()
 }
 
 // laneCount counts jobs in a lane in a given state.

@@ -46,6 +46,11 @@
         }
       ]
     },
+    "filename": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "$comment": "single path segment (no /, \\, or ..) preserved when laying out a blob input"
+    },
     "input": {
       "oneOf": [
         {
@@ -54,7 +59,8 @@
           "required": ["address", "kind"],
           "properties": {
             "address": { "$ref": "#/$defs/address" },
-            "kind": { "enum": ["blob", "manifest"] }
+            "kind": { "enum": ["blob", "manifest"] },
+            "filename": { "$ref": "#/$defs/filename" }
           }
         },
         {
@@ -116,6 +122,12 @@
           "maxProperties": 64,
           "propertyNames": { "$ref": "#/$defs/name" },
           "additionalProperties": { "$ref": "#/$defs/input" }
+        },
+        "models": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/relative_path" },
+          "$comment": "declared model mount paths under the runner's models root; runner mounts only these"
         }
       }
     },
@@ -159,6 +171,13 @@
           "maxProperties": 64,
           "propertyNames": { "pattern": "^[a-z0-9_]{1,64}$" },
           "additionalProperties": { "type": "integer" }
+        },
+        "meta": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": { "pattern": "^[a-zA-Z0-9_.-]{1,128}$" },
+          "additionalProperties": { "$ref": "#/$defs/canonical_value" },
+          "$comment": "bounded sizing metadata (<= 4096 serialized UTF-8 bytes); readable by resource estimators only"
         },
         "runner": {
           "type": "object",

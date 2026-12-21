@@ -105,6 +105,8 @@ func runCmd(args []string, log *slog.Logger) {
 	fs.StringVar(&cfg.CASBaseURL, "cas", env("CAS_URL", "http://127.0.0.1:8080"), "CAS base URL")
 	fs.StringVar(&cfg.ComputeAddr, "compute", env("INVOKE_ADDR", "127.0.0.1:8081"), "paired compute INVOKE_ADDR")
 	fs.StringVar(&cfg.WorkRoot, "work", env("WORK_ROOT", "/work"), "shared workdir root")
+	fs.StringVar(&cfg.CASCacheDir, "cas-cache-dir", env("CAS_CACHE_DIR", ""), "persistent runner-local CAS cache directory")
+	fs.StringVar(&cfg.ModelsRoot, "models-root", env("MODELS_ROOT", ""), "root directory containing pre-staged model files")
 	lanes := fs.String("lanes", env("LANES", ""), "comma-separated lanes")
 	fs.IntVar(&cfg.Capacity, "capacity", 1, "concurrent capacity")
 	fs.IntVar(&cfg.LeaseWaitS, "wait", 30, "lease long-poll seconds")

@@ -225,3 +225,82 @@ func TestLocalArtifactValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestInputFilenameAndModelsAndMetaValidate(t *testing.T) {
+	const a = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	inv := artifact.Invocation{
+		Kind:      artifact.InvocationKind,
+		Op:        "transcribe",
+		OpVersion: 1,
+		Params:    json.RawMessage(`{}`),
+		Inputs: map[string]artifact.Input{
+			"audio": {Address: a, Kind: artifact.KindBlob, Filename: "clip_01.wav"},
+		},
+		Models: []string{"whisper/large-v3", "vad.onnx"},
+	}
+	if err := inv.Validate(); err != nil {
+		t.Fatalf("valid invocation with filename and models rejected: %v", err)
+	}
+
+	for _, badName := range []string{".hidden", "..", "../a", "a/b", `a\b`, "has space", "a\x00b", strings.Repeat("a", 129)} {
+		bad := inv
+		bad.Inputs = map[string]artifact.Input{"audio": {Address: a, Kind: artifact.KindBlob, Filename: badName}}
+		if err := bad.Validate(); err == nil {
+			t.Errorf("bad filename %q accepted", badName)
+		}
+	}
+
+	// Filename must be rejected on KindLocal.
+	localWithFile := inv
+	localWithFile.Inputs = map[string]artifact.Input{
+		"run": {Kind: artifact.KindLocal, Filename: "bad.txt", Place: artifact.Place{Node: "n1", Root: "runs", Path: "a/b"}},
+	}
+	if err := localWithFile.Validate(); err == nil {
+		t.Error("filename on local input accepted")
+	}
+
+	// Models > 32 or with traversal rejected.
+	tooMany := inv
+	tooMany.Models = make([]string, 33)
+	for i := range tooMany.Models {
+		tooMany.Models[i] = "m"
+	}
+	if err := tooMany.Validate(); err == nil {
+		t.Error("33 models accepted")
+	}
+	for _, badModel := range []string{"", "../escape", "/abs/model", `win\model`, "a/\x01b"} {
+		bad := inv
+		bad.Models = []string{badModel}
+		if err := bad.Validate(); err == nil {
+			t.Errorf("bad model path %q accepted", badModel)
+		}
+	}
+
+	// ActionResult.Meta validation.
+	res := artifact.ActionResult{
+		Kind:              artifact.ActionResultKind,
+		InvocationAddress: a,
+		Outputs:           map[string]artifact.Output{"out": {Address: a, Size: 10}},
+		Metrics:           map[string]int64{"wall_s": 1},
+		Meta:              json.RawMessage(`{"duration_s":120,"sample_rate":"16000.0","nested":{"ok":true}}`),
+		Runner:            artifact.RunnerInfo{Node: "n1", Version: "v1"},
+	}
+	if err := res.Validate(); err != nil {
+		t.Fatalf("valid action_result meta rejected: %v", err)
+	}
+
+	for why, meta := range map[string]json.RawMessage{
+		"float value":   json.RawMessage(`{"x":1.5}`),
+		"non-object":    json.RawMessage(`[1,2,3]`),
+		"null":          json.RawMessage(`null`),
+		"over 4096 B":   json.RawMessage(`{"pad":"` + strings.Repeat("x", 4096) + `"}`),
+		"bad key char":  json.RawMessage(`{"bad key":1}`),
+		"trailing data": json.RawMessage(`{"a":1}{}`),
+	} {
+		bad := res
+		bad.Meta = meta
+		if err := bad.Validate(); err == nil {
+			t.Errorf("action_result meta with %s accepted", why)
+		}
+	}
+}

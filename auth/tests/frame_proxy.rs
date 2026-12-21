@@ -235,6 +235,12 @@ fn reply_kind(frame: &[u8]) -> (String, String) {
 
 fn assert_denied(frame: &Option<Vec<u8>>, want_code: &str) {
     let bytes = frame.as_ref().expect("a denial is still a framed reply");
+    let v: serde_json::Value = serde_json::from_slice(bytes).expect("reply is json");
+    assert_eq!(
+        v.get("v").and_then(|x| x.as_str()),
+        Some("0.11"),
+        "error frame must carry contract version 0.11"
+    );
     let (typ, code) = reply_kind(bytes);
     assert_eq!(typ, "error", "expected an error frame, got {typ}");
     assert_eq!(code, want_code, "wrong denial code");

@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"math/rand"
+	"slices"
 
 	"github.com/falahat/dispatch-service/internal/wire"
 )
@@ -28,6 +29,8 @@ type ResolvedPolicy struct {
 	ExpectedWallS       int // 0 = unset
 	Priority            int
 	ReleaseCap          int
+	PreferNodes         []string
+	MinRAMMB            int // 0 = unset
 }
 
 // ResolvePolicy fills defaults over an optional wire policy.
@@ -58,6 +61,12 @@ func ResolvePolicy(p *wire.Policy) ResolvedPolicy {
 	}
 	if p.ReleaseCap != nil {
 		r.ReleaseCap = *p.ReleaseCap
+	}
+	if len(p.PreferNodes) > 0 {
+		r.PreferNodes = slices.Clone(p.PreferNodes)
+	}
+	if p.MinRAMMB != nil {
+		r.MinRAMMB = *p.MinRAMMB
 	}
 	return r
 }

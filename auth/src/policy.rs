@@ -18,6 +18,8 @@ static LANE_GRANTED: Parsed<Check> =
     LazyLock::new(|| parsed(Check::try_from("check if lane({l})")));
 static RIGHT_GRANTED: Parsed<Policy> =
     LazyLock::new(|| parsed(Policy::try_from("allow if right({o})")));
+static DENY_LEASE: Parsed<Policy> =
+    LazyLock::new(|| parsed(Policy::try_from("deny if right(\"lease\")")));
 static LEASE_GETS: Parsed<Check> = LazyLock::new(|| {
     parsed(Check::try_from(
         "check if operation(\"cas_get\"), address($a), allowed_get($a)",
@@ -35,7 +37,7 @@ fn parsed<T>(rule: std::result::Result<T, BiscuitError>) -> std::result::Result<
 /// Parses every rule and binds each of its parameters as a request would, naming the first
 /// rule that fails.
 pub fn check() -> std::result::Result<(), String> {
-    let rules: [(&str, Option<&String>, Result<()>); 6] = [
+    let rules: [(&str, Option<&String>, Result<()>); 7] = [
         (
             "pubkey binding",
             PUBKEY_BOUND.as_ref().err(),
@@ -50,6 +52,11 @@ pub fn check() -> std::result::Result<(), String> {
             "right grant",
             RIGHT_GRANTED.as_ref().err(),
             right_granted("right").map(drop),
+        ),
+        (
+            "deny lease on ac",
+            DENY_LEASE.as_ref().err(),
+            deny_lease().map(drop),
         ),
         (
             "lease reads",
@@ -91,6 +98,11 @@ pub(crate) fn right_granted(right: &str) -> Result<Policy> {
     let mut policy = cloned(&RIGHT_GRANTED)?;
     policy.set("o", right).map_err(internal)?;
     bound(policy)
+}
+
+/// Denies any runner credential (one whose authority block grants `right("lease")`).
+pub(crate) fn deny_lease() -> Result<Policy> {
+    bound(cloned(&DENY_LEASE)?)
 }
 
 /// A lease token's `cas_get` must name an address its lease allows.

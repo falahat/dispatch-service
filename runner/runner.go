@@ -34,7 +34,9 @@ type Config struct {
 	MPSPipe         string   // the machine's MPS pipe directory, for jobs in mps mode
 	NvidiaSMI       string   // the GPU reading program, called with nvidia-smi's arguments; "" is nvidia-smi
 
-	Roots map[string]string // installed local roots: name -> absolute folder (D10)
+	Roots       map[string]string // installed local roots: name -> absolute folder (D10)
+	CASCacheDir string            // optional runner-local persistent CAS cache directory
+	ModelsRoot  string            // optional root directory holding pre-staged models
 }
 
 // Runner is the worker client aggregate.
@@ -157,9 +159,13 @@ func New(cfg Config, signer Signer, wrapper FrameWrapper, log *slog.Logger) *Run
 	if len(cfg.Command) != 0 {
 		invoke = &commandExecutor{args: cfg.Command, id: cfg.RunnerID, node: cfg.Node, gpus: cfg.GPUs != "", mpsPipe: cfg.MPSPipe}
 	}
+	cas := NewCAS(cfg.CASBaseURL, nil, signer)
+	if cfg.CASCacheDir != "" {
+		cas.SetCacheDir(cfg.CASCacheDir)
+	}
 	return &Runner{
 		cfg:     cfg,
-		cas:     NewCAS(cfg.CASBaseURL, nil, signer),
+		cas:     cas,
 		invoke:  invoke,
 		log:     log,
 		wrapper: wrapper,

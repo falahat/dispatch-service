@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"github.com/falahat/dispatch-service/internal/wire"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/falahat/dispatch-service/internal/artifact"
+	"github.com/falahat/dispatch-service/internal/wire"
 )
 
 // retentionBatch bounds how many terminal jobs one sweep prunes, so a large
@@ -210,4 +212,153 @@ func (d *Dispatcher) PinnedAddresses() (map[artifact.Address]bool, error) {
 		pinned[address] = true
 	}
 	return pinned, logs.Err()
+}
+
+// PinnedAddressesTransitive returns the transitive set of CAS addresses pinned
+// by the dispatcher's live state: every non-terminal job's invocation/v0 plus
+// its inputs (and manifest/v0 children), every PERSISTING action result's
+// outputs (and manifest/v0 children), job log chunks, and named refs. Fails
+// closed if fetch or decoding fails so GC never deletes live inputs.
+func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]byte, error)) (map[artifact.Address]bool, error) {
+	if fetch == nil {
+		return nil, errors.New("sweep: fetch callback required")
+	}
+	type liveRow struct {
+		inv    artifact.Address
+		state  string
+		result string
+	}
+	var live []liveRow
+	rows, err := d.store.db.Query(
+		`SELECT invocation_address, state, result_json FROM jobs
+		 WHERE state NOT IN ('SUCCEEDED','FAILED','REJECTED','CANCELLED')`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var inv, state string
+		var result sql.NullString
+		if err := rows.Scan(&inv, &state, &result); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		live = append(live, liveRow{inv: artifact.Address(inv), state: state, result: result.String})
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	pinned := map[artifact.Address]bool{}
+	logs, err := d.store.db.Query(`SELECT DISTINCT address FROM job_logs`)
+	if err != nil {
+		return nil, err
+	}
+	for logs.Next() {
+		var address artifact.Address
+		if err := logs.Scan(&address); err != nil {
+			logs.Close()
+			return nil, err
+		}
+		pinned[address] = true
+	}
+	err = logs.Err()
+	logs.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	refRows, err := d.store.db.Query(`SELECT DISTINCT digest FROM refs`)
+	if err != nil {
+		return nil, err
+	}
+	for refRows.Next() {
+		var digest artifact.Address
+		if err := refRows.Scan(&digest); err != nil {
+			refRows.Close()
+			return nil, err
+		}
+		if digest != "" {
+			pinned[digest] = true
+		}
+	}
+	err = refRows.Err()
+	refRows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	visitedInv := map[artifact.Address]bool{}
+	visitedManifest := map[artifact.Address]bool{}
+	pinManifest := func(addr artifact.Address) error {
+		if addr == "" || visitedManifest[addr] {
+			return nil
+		}
+		visitedManifest[addr] = true
+		raw, err := fetch(addr)
+		if err != nil {
+			return fmt.Errorf("sweep: fetch manifest %s: %w", addr, err)
+		}
+		var m artifact.Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return fmt.Errorf("sweep: decode manifest %s: %w", addr, err)
+		}
+		for _, e := range m.Entries {
+			if e.Address != "" {
+				pinned[e.Address] = true
+			}
+		}
+		return nil
+	}
+
+	for _, row := range live {
+		if row.inv != "" {
+			pinned[row.inv] = true
+			if !visitedInv[row.inv] {
+				visitedInv[row.inv] = true
+				raw, err := fetch(row.inv)
+				if err != nil {
+					return nil, fmt.Errorf("sweep: fetch invocation %s: %w", row.inv, err)
+				}
+				var inv artifact.Invocation
+				if err := json.Unmarshal(raw, &inv); err != nil {
+					return nil, fmt.Errorf("sweep: decode invocation %s: %w", row.inv, err)
+				}
+				for _, in := range inv.Inputs {
+					switch in.Kind {
+					case artifact.KindBlob:
+						if in.Address != "" {
+							pinned[in.Address] = true
+						}
+					case artifact.KindManifest:
+						if in.Address != "" {
+							pinned[in.Address] = true
+							if err := pinManifest(in.Address); err != nil {
+								return nil, err
+							}
+						}
+					}
+				}
+			}
+		}
+		if row.state == "PERSISTING" && row.result != "" {
+			var ar artifact.ActionResult
+			if err := json.Unmarshal([]byte(row.result), &ar); err != nil {
+				return nil, fmt.Errorf("sweep: decode persisting action_result: %w", err)
+			}
+			for _, o := range ar.Outputs {
+				if o.Kind == artifact.KindLocal || o.Address == "" {
+					continue
+				}
+				pinned[o.Address] = true
+				if o.Kind == artifact.KindManifest {
+					if err := pinManifest(o.Address); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	return pinned, nil
 }

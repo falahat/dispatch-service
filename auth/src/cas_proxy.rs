@@ -3,6 +3,7 @@
 //! backend store (bazel-remote) without buffering whole blobs. The backend sees
 //! only pre-authenticated loopback traffic and holds no auth crypto.
 
+use crate::canonical::CasPath;
 use crate::cred::{authority_rights, verify, AuthedRequest};
 use crate::error::AuthError;
 use crate::lease_book::LeaseBook;
@@ -14,25 +15,34 @@ use crate::shutdown::{self, Stop};
 use crate::Op;
 use biscuit_auth::PublicKey;
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
 type BoxedBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
-/// How the backend store names blobs. The PEP's own surface is always
-/// `/blobs/sha256/<hex>`; the backend path may differ.
+/// Hard ceiling on Action Cache PUT bodies (1 MiB). ActionResult JSON entries are small
+/// metadata records; effective cap is `min(cfg.max_blob_bytes, MAX_AC_BYTES)`.
+const MAX_AC_BYTES: u64 = 1_048_576;
+
+/// How the backend store names blobs and Action Cache entries. The PEP's own surface is
+/// `/blobs/sha256/<hex>`, `/ac/clean/<hex>`, and `/ac/dirty/<id>/<hex>`; the backend path
+/// may differ.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackendStyle {
-    /// Forward `/blobs/sha256/<hex>` verbatim (MinIO-style / the test stub).
+    /// Forward `/blobs/sha256/<hex>`, `/ac/clean/<hex>`, and `/ac/dirty/<id>/<hex>`
+    /// verbatim (MinIO-style / the test stub).
     Passthrough,
-    /// Rewrite to `/cas/<hex>` (bazel-remote's HTTP CAS surface).
+    /// Rewrite blobs to `/cas/<hex>` and domain-separated AC keys to
+    /// `/ac/<sha256("clean:" + hex)>` or `/ac/<sha256("dirty:" + id + ":" + hex)>`
+    /// (bazel-remote's HTTP surface).
     Bazel,
 }
 
@@ -47,6 +57,26 @@ impl BackendStyle {
         match self {
             BackendStyle::Passthrough => format!("/blobs/sha256/{hexaddr}"),
             BackendStyle::Bazel => format!("/cas/{hexaddr}"),
+        }
+    }
+    pub(crate) fn route_path(&self, route: &CasPath) -> String {
+        match route {
+            CasPath::Blob { hex } => self.path(hex),
+            CasPath::AcClean { hex } => match self {
+                BackendStyle::Passthrough => format!("/ac/clean/{hex}"),
+                BackendStyle::Bazel => {
+                    let digest = hex::encode(Sha256::digest(format!("clean:{hex}").as_bytes()));
+                    format!("/ac/{digest}")
+                }
+            },
+            CasPath::AcDirty { id, hex } => match self {
+                BackendStyle::Passthrough => format!("/ac/dirty/{id}/{hex}"),
+                BackendStyle::Bazel => {
+                    let digest =
+                        hex::encode(Sha256::digest(format!("dirty:{id}:{hex}").as_bytes()));
+                    format!("/ac/{digest}")
+                }
+            },
         }
     }
 }
@@ -133,9 +163,9 @@ impl CasProxy {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
 
-        // Only the blob surface exists; no LIST/DELETE.
-        let hexaddr = match parse_blob_path(&path) {
-            Some(h) => h,
+        // Only the blob and Action Cache surfaces exist; no LIST/DELETE.
+        let route = match CasPath::parse(&path) {
+            Some(r) => r,
             None => return text(StatusCode::NOT_FOUND, "not_found"),
         };
         match method {
@@ -144,12 +174,12 @@ impl CasProxy {
         }
 
         // Build the authenticated request from headers.
-        let areq = match extract_auth(&req, &method, &path, &hexaddr) {
+        let areq = match extract_auth(&req, &method, &path, route.hex()) {
             Ok(a) => a,
             Err(e) => return deny(&method, &path, e),
         };
         let now = (self.now)();
-        // CAS is single-use: every blob request consumes its nonce.
+        // CAS/AC is single-use: every request consumes its nonce.
         let identity = match verify(
             &self.root_pub,
             &self.nonces,
@@ -162,28 +192,54 @@ impl CasProxy {
             Err(e) => return deny(&method, &path, e),
         };
 
-        // Per-lease narrowing of runner credentials.
-        if let Some(book) = &self.leases {
-            let runner = authority_rights(&areq.biscuit_b64, &self.root_pub)
-                .is_none_or(|rights| rights.iter().any(|right| right == "lease"));
-            let allowed = !runner
-                || if method == Method::GET {
-                    book.may_read(&identity.id, &hexaddr, now)
-                } else {
-                    book.holds_lease(&identity.id, now)
-                };
-            if !allowed {
-                log::warn!(
-                    "cas: {} {} denied: not in a live lease of {}",
-                    method,
-                    printable(&path),
-                    identity.id
-                );
-                return text(StatusCode::FORBIDDEN, "not_in_lease");
+        match &route {
+            CasPath::AcClean { .. } | CasPath::AcDirty { .. } => {
+                // Defense-in-depth fail-closed guard (also enforced in Datalog): runners
+                // (`right("lease")`) NEVER access `/ac/*`, even when `self.leases` is None,
+                // and credentials whose authority rights cannot be read are denied too.
+                let runner = authority_rights(&areq.biscuit_b64, &self.root_pub)
+                    .is_none_or(|rights| rights.iter().any(|right| right == "lease"));
+                if runner {
+                    log::warn!(
+                        "cas: {} {} denied: runner credential forbidden on /ac/ ({})",
+                        method,
+                        printable(&path),
+                        identity.id
+                    );
+                    return text(StatusCode::FORBIDDEN, "forbidden");
+                }
+            }
+            CasPath::Blob { hex } => {
+                // Per-lease narrowing of runner credentials.
+                if let Some(book) = &self.leases {
+                    let runner = authority_rights(&areq.biscuit_b64, &self.root_pub)
+                        .is_none_or(|rights| rights.iter().any(|right| right == "lease"));
+                    let allowed = !runner
+                        || if method == Method::GET {
+                            book.may_read(&identity.id, hex, now)
+                        } else {
+                            book.holds_lease(&identity.id, now)
+                        };
+                    if !allowed {
+                        log::warn!(
+                            "cas: {} {} denied: not in a live lease of {}",
+                            method,
+                            printable(&path),
+                            identity.id
+                        );
+                        return text(StatusCode::FORBIDDEN, "not_in_lease");
+                    }
+                }
             }
         }
 
         // Per-PUT size cap (Content-Length is required by the CAS contract).
+        // Action Cache entries are additionally capped at MAX_AC_BYTES (1 MiB).
+        let max_bytes = if route.is_ac() {
+            self.cfg.max_blob_bytes.min(MAX_AC_BYTES)
+        } else {
+            self.cfg.max_blob_bytes
+        };
         if method == Method::PUT {
             match req
                 .headers()
@@ -191,7 +247,7 @@ impl CasProxy {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
             {
-                Some(n) if n > self.cfg.max_blob_bytes => {
+                Some(n) if n > max_bytes => {
                     log::warn!("cas: 413 oversize put {} bytes by {}", n, identity.id);
                     return text(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
                 }
@@ -209,12 +265,24 @@ impl CasProxy {
         }
 
         // Forward to the backend, streaming the body through (no buffering).
-        // The backend blob path may differ from the PEP's own surface.
+        // The backend path may differ from the PEP's own surface.
         let backend_uri = format!(
             "{}{}",
             self.cfg.backend.trim_end_matches('/'),
-            self.cfg.style.path(&hexaddr)
+            self.cfg.style.route_path(&route)
         );
+
+        // Clean Action Cache entries are write-once: probe the backend with HEAD first
+        // and refuse overwrites with 409 already_exists (fail closed on any other error).
+        if method == Method::PUT && matches!(route, CasPath::AcClean { .. }) {
+            if let Some(rejection) = self
+                .check_clean_ac_absent(&backend_uri, &path, &identity.id)
+                .await
+            {
+                return rejection;
+            }
+        }
+
         let (parts, body) = req.into_parts();
         let boxed: BoxedBody = body
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
@@ -244,19 +312,52 @@ impl CasProxy {
             }
         }
     }
-}
 
-/// Parse /blobs/sha256/<64 hex> -> the hex, or None.
-fn parse_blob_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/blobs/sha256/")?;
-    if rest.len() == 64
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        Some(rest.to_string())
-    } else {
-        None
+    /// Probe the backend with HEAD before forwarding `PUT /ac/clean/<hex>`.
+    /// Returns `None` iff the backend answered `404` (absent, safe to write);
+    /// `200` returns `409 already_exists`; any other status or transport error
+    /// fails closed with `502 backend_unreachable`.
+    async fn check_clean_ac_absent(
+        &self,
+        backend_uri: &str,
+        path: &str,
+        identity_id: &str,
+    ) -> Option<Response<BoxedBody>> {
+        let empty: BoxedBody = Empty::new().map_err(|e: Infallible| match e {}).boxed();
+        let head = match Request::builder()
+            .method(Method::HEAD)
+            .uri(backend_uri)
+            .body(empty)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("cas: building backend HEAD request: {e}");
+                return Some(text(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
+            }
+        };
+        match self.client.request(head).await {
+            Ok(resp) if resp.status() == StatusCode::NOT_FOUND => None,
+            Ok(resp) if resp.status() == StatusCode::OK => {
+                log::warn!(
+                    "cas: 409 already_exists on {} by {}",
+                    printable(path),
+                    identity_id
+                );
+                Some(text(StatusCode::CONFLICT, "already_exists"))
+            }
+            Ok(resp) => {
+                log::warn!(
+                    "cas: backend HEAD {} returned unexpected status {}",
+                    printable(path),
+                    resp.status()
+                );
+                Some(text(StatusCode::BAD_GATEWAY, "backend_unreachable"))
+            }
+            Err(e) => {
+                log::warn!("cas: backend HEAD error: {e}");
+                Some(text(StatusCode::BAD_GATEWAY, "backend_unreachable"))
+            }
+        }
     }
 }
 

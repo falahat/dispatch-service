@@ -11,6 +11,7 @@ from dispatch_client import DispatchClient, frame
 
 
 class RequestReplay(unittest.TestCase):
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "requires AF_UNIX")
     def test_lost_submission_reply_is_not_replayed(self) -> None:
         for retry, expected in ((False, 1), (True, 2)):
             with (
@@ -23,14 +24,18 @@ class RequestReplay(unittest.TestCase):
                 stop, stopped = socket.socketpair()
                 requests = []
 
-                def server() -> None:
+                def server(
+                    listen_sock: socket.socket = listener,
+                    stop_sock: socket.socket = stopped,
+                    seen: list[frame.Envelope] = requests,
+                ) -> None:
                     while True:
-                        readable, _, _ = select.select([listener, stopped], [], [])
-                        if listener in readable:
-                            with listener.accept()[0] as connection:
-                                requests.append(frame.read_message(connection))
+                        readable, _, _ = select.select([listen_sock, stop_sock], [], [])
+                        if listen_sock in readable:
+                            with listen_sock.accept()[0] as connection:
+                                seen.append(frame.read_message(connection))
                                 # The authoritative side got the request; its reply is lost.
-                        if stopped in readable:
+                        if stop_sock in readable:
                             return
 
                 thread = threading.Thread(target=server)

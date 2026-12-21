@@ -817,3 +817,112 @@ fn signer_loads_the_deployed_secretstore_format_readonly() {
     assert_eq!(s2.public_key_b64(), s.public_key_b64());
     assert!(s2.pairings().contains_key(&pkh));
 }
+
+// ---------- Action Cache PDP invariants (verify() directly) ----------
+
+fn ac_req(
+    sk: &SigningKey,
+    pubkey_hex: &str,
+    cred: &str,
+    method: &str,
+    path: &str,
+    hexaddr: &str,
+    ts: i64,
+) -> AuthedRequest {
+    let op = Op::Cas {
+        method: method.into(),
+        path: path.into(),
+    };
+    let nonce = nonce_b64();
+    let canonical = op.canonical(&nonce, ts);
+    let sig = sign_pop(sk, &canonical);
+    AuthedRequest {
+        op,
+        biscuit_b64: cred.to_string(),
+        pubkey_hex: pubkey_hex.to_string(),
+        nonce_b64: nonce,
+        ts_ms: ts,
+        pop_sig_b64: sig,
+        required_lanes: vec![],
+        address_hex: Some(hexaddr.to_string()),
+    }
+}
+
+#[test]
+fn verify_denies_runner_credential_on_ac_even_with_ac_rights() {
+    let root = KeyPair::new();
+    let (sk, pk_hex) = holder();
+    let cred = mint(
+        &root,
+        &MintParams {
+            pubkey_hex: pk_hex.clone(),
+            rights: vec![
+                "lease".into(),
+                "ac_get".into(),
+                "ac_put_clean".into(),
+                "ac_put_dirty".into(),
+            ],
+            lanes: vec![],
+        },
+    )
+    .unwrap();
+    let (_d, ns) = store("n.redb");
+    let clean = format!("/ac/clean/{ADDR_A}");
+    let dirty = format!("/ac/dirty/{pk_hex}/{ADDR_A}");
+    for path in [&clean, &dirty] {
+        for method in ["GET", "HEAD", "PUT"] {
+            let req = ac_req(&sk, &pk_hex, &cred, method, path, ADDR_A, NOW);
+            match verify(&root.public(), &ns, &no_rev(), NOW, &req, true) {
+                Err(AuthError::Denied(_)) => {}
+                other => panic!("expected Denied for runner on {method} {path}, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_enforces_ac_dirty_identity_and_clean_override() {
+    let root = KeyPair::new();
+    let (sk_a, pk_a) = holder();
+    let (_sk_b, pk_b) = holder();
+    let dirty_cred = mint(
+        &root,
+        &MintParams {
+            pubkey_hex: pk_a.clone(),
+            rights: vec!["ac_put_dirty".into()],
+            lanes: vec![],
+        },
+    )
+    .unwrap();
+    let clean_cred = mint(
+        &root,
+        &MintParams {
+            pubkey_hex: pk_a.clone(),
+            rights: vec!["ac_put_clean".into()],
+            lanes: vec![],
+        },
+    )
+    .unwrap();
+    let (_d, ns) = store("n.redb");
+
+    let own_dirty = format!("/ac/dirty/{pk_a}/{ADDR_A}");
+    let other_dirty = format!("/ac/dirty/{pk_b}/{ADDR_A}");
+
+    // ac_put_dirty succeeds on own dirty namespace, fails on other identity's dirty namespace.
+    let req_own = ac_req(&sk_a, &pk_a, &dirty_cred, "PUT", &own_dirty, ADDR_A, NOW);
+    verify(&root.public(), &ns, &no_rev(), NOW, &req_own, true).expect("own dirty ok");
+
+    let req_other = ac_req(&sk_a, &pk_a, &dirty_cred, "PUT", &other_dirty, ADDR_A, NOW);
+    match verify(&root.public(), &ns, &no_rev(), NOW, &req_other, true) {
+        Err(AuthError::Denied(reason)) if reason == r#"right "ac_put_clean" not granted"# => {}
+        other => panic!("expected Denied on cross-identity dirty PUT, got {other:?}"),
+    }
+
+    // ac_put_clean succeeds on both own and other dirty namespaces.
+    let req_clean_own = ac_req(&sk_a, &pk_a, &clean_cred, "PUT", &own_dirty, ADDR_A, NOW);
+    verify(&root.public(), &ns, &no_rev(), NOW, &req_clean_own, true)
+        .expect("ac_put_clean own dirty ok");
+    let req_clean_other = ac_req(&sk_a, &pk_a, &clean_cred, "PUT", &other_dirty, ADDR_A, NOW);
+    verify(&root.public(), &ns, &no_rev(), NOW, &req_clean_other, true)
+        .expect("ac_put_clean other dirty ok");
+}

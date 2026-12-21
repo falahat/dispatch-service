@@ -30,16 +30,20 @@ import os
 import re
 import secrets
 import shutil
+import ssl
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, NoReturn, cast
 from urllib.parse import urlsplit
 
 _ADDRESS_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_IDENTITY_RE = re.compile(r"^[0-9a-f]{1,128}$")
 _CHUNK = 1 << 20  # 1 MiB streaming chunk
 _CHECK_FIRST = 1 << 20  # files this large are looked up before they are sent
 _PARALLEL = 8  # folder files in flight at once
@@ -62,6 +66,10 @@ class CasAuthError(CasError):
 
 class CasNotFound(CasError):
     """The blob does not exist (404)."""
+
+
+class CasConflictError(CasError):
+    """The target entry already exists or is in conflict (409)."""
 
 
 class CasIntegrityError(CasError):
@@ -97,7 +105,7 @@ class Credential:
     seed_b64: str
 
     @classmethod
-    def load(cls, path: str | Path) -> "Credential":
+    def load(cls, path: str | Path) -> Credential:
         """Load a credential file: ``{"biscuit", "pubkey_hex", "seed_b64"}``."""
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         try:
@@ -154,22 +162,33 @@ def _ed25519(seed: bytes) -> Callable[[bytes], bytes]:
 class CasClient:
     """A client for the PEP's CAS surface.
 
-    ``base_url`` is the PEP's CAS address, e.g. ``http://pep:8443``. Each
-    request opens a fresh connection (blob transfers are long; connection reuse
-    buys little and complicates retry semantics), so one client may serve
-    several threads.
+    ``base_url`` is the PEP's CAS address, e.g. ``http://pep:8443`` or
+    ``https://cas.example.com``. Each request opens a fresh connection (blob
+    transfers are long; connection reuse buys little and complicates retry
+    semantics), so one client may serve several threads.
 
     ``transferred`` counts bytes: ``uploaded`` (sent), ``already_stored``
     (files the store already held, not sent) and ``downloaded`` (received).
     """
 
-    def __init__(self, base_url: str, credential: Credential, timeout: float = 300.0):
+    def __init__(
+        self,
+        base_url: str,
+        credential: Credential,
+        timeout: float = 300.0,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
         parts = urlsplit(base_url)
-        if parts.scheme != "http" or not parts.netloc:
-            raise ValueError(f"cas base_url must be http://host:port, got {base_url!r}")
-        self._host = parts.hostname or ""
-        self._port = parts.port or 80
+        if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname:
+            raise ValueError(
+                f"cas base_url must be http:// or https:// host[:port], got {base_url!r}"
+            )
+        self._scheme = parts.scheme
+        self._host = parts.hostname
+        self._port = parts.port or (443 if parts.scheme == "https" else 80)
         self._timeout = timeout
+        self._ssl_context = ssl_context
         self._signer = _PopSigner(credential)
         self._counted = threading.Lock()
         self.transferred = {"uploaded": 0, "already_stored": 0, "downloaded": 0}
@@ -181,6 +200,13 @@ class CasClient:
     # --- connections ---
 
     def _conn(self) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=self._timeout,
+                context=self._ssl_context,
+            )
         return http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
 
     @staticmethod
@@ -188,16 +214,34 @@ class CasClient:
         return f"/blobs/sha256/{validate_address(address)}"
 
     @staticmethod
-    def _raise_for(status: int, body: str) -> None:
+    def _ac_path(key_hex: str, *, namespace: str = "clean", identity: str | None = None) -> str:
+        if not isinstance(key_hex, str) or not _HEX64_RE.match(key_hex):
+            raise ValueError(f"malformed action cache key: {key_hex!r}")
+        if namespace == "clean":
+            if identity is not None:
+                raise ValueError("identity is only valid for namespace='dirty'")
+            return f"/ac/clean/{key_hex}"
+        if namespace == "dirty":
+            if not isinstance(identity, str) or not _IDENTITY_RE.match(identity):
+                raise ValueError(
+                    f"dirty namespace requires lowercase hex identity (1..128), got {identity!r}"
+                )
+            return f"/ac/dirty/{identity}/{key_hex}"
+        raise ValueError(f"invalid action cache namespace: {namespace!r}")
+
+    @staticmethod
+    def _raise_for(status: int, body: str) -> NoReturn:
         if status in (401, 403):
             raise CasAuthError(status, body)
         if status == 404:
             raise CasNotFound(status, body)
+        if status == 409:
+            raise CasConflictError(status, body)
         raise CasError(status, body)
 
     # --- reads ---
 
-    def head(self, address: str) -> Optional[int]:
+    def head(self, address: str) -> int | None:
         """Blob existence check. Returns its size, or ``None`` when absent."""
         path = self._blob_path(address)
         conn = self._conn()
@@ -296,20 +340,20 @@ class CasClient:
         finally:
             conn.close()
 
-    def put_file(self, src: str | Path, sha256_hex: Optional[str] = None) -> str:
+    def put_file(self, src: str | Path, sha256_hex: str | None = None) -> str:
         """Stream a file into the CAS; returns its address.
 
         ``sha256_hex`` (when the caller already knows the content hash, as the
         app does for episode audio) skips the pre-hash pass; the PEP/store still
-        verifies on write, so a wrong claim is rejected, never stored. Without a
-        claim, a file of 1 MiB or more that the store already holds is not sent.
+        verifies on write, so a wrong claim is rejected, never stored. Any file
+        of 1 MiB or more checks ``HEAD`` first and skips upload when the store
+        already holds it with the same byte size.
         """
         return self._put_sized(Path(src), sha256_hex)[0]
 
-    def _put_sized(self, src: Path, sha256_hex: Optional[str]) -> tuple[str, int]:
+    def _put_sized(self, src: Path, sha256_hex: str | None) -> tuple[str, int]:
         """``put_file`` that also returns the byte count the store verified."""
         size = src.stat().st_size
-        hashed_here = sha256_hex is None
         if sha256_hex is None:
             h = hashlib.sha256()
             with src.open("rb") as fh:
@@ -318,7 +362,7 @@ class CasClient:
             sha256_hex = h.hexdigest()
         address = f"sha256:{sha256_hex}"
         path = self._blob_path(address)  # validates shape
-        if hashed_here and size >= _CHECK_FIRST and self.head(address) == size:
+        if size >= _CHECK_FIRST and self.head(address) == size:
             self._count("already_stored", size)
             return address, size
         headers = self._signer.headers("PUT", path)
@@ -347,6 +391,91 @@ class CasClient:
         """Fetch + verify a blob and parse it as JSON."""
         return json.loads(self.get(address).decode("utf-8"))
 
+    # --- action cache (/ac/clean/<hex>, /ac/dirty/<id>/<hex>) ---
+
+    def ac_head(
+        self,
+        key_hex: str,
+        *,
+        namespace: str = "clean",
+        identity: str | None = None,
+    ) -> bool:
+        """Action Cache existence probe. Returns ``True`` on 200, ``False`` on 404."""
+        path = self._ac_path(key_hex, namespace=namespace, identity=identity)
+        conn = self._conn()
+        try:
+            conn.request("HEAD", path, headers=self._signer.headers("HEAD", path))
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status == 404:
+                return False
+            if resp.status != 200:
+                self._raise_for(resp.status, resp.reason or "")
+            return True
+        finally:
+            conn.close()
+
+    def ac_get(
+        self,
+        key_hex: str,
+        *,
+        namespace: str = "clean",
+        identity: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch an Action Cache JSON entry, or ``None`` when absent (404)."""
+        path = self._ac_path(key_hex, namespace=namespace, identity=identity)
+        conn = self._conn()
+        try:
+            conn.request("GET", path, headers=self._signer.headers("GET", path))
+            resp = conn.getresponse()
+            if resp.status == 404:
+                resp.read()
+                return None
+            if resp.status != 200:
+                body = resp.read(4096).decode("utf-8", "replace")
+                self._raise_for(resp.status, body)
+            raw = resp.read()
+            self._count("downloaded", len(raw))
+        finally:
+            conn.close()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CasError(0, f"invalid action cache JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise CasError(0, "action cache entry is not a JSON object")
+        return cast(dict[str, Any], parsed)
+
+    def ac_put(
+        self,
+        key_hex: str,
+        payload: dict[str, Any],
+        *,
+        namespace: str = "clean",
+        identity: str | None = None,
+    ) -> None:
+        """Store an Action Cache JSON entry.
+
+        Clean entries are write-once at the PEP (409 raises :class:`CasConflictError`).
+        """
+        path = self._ac_path(key_hex, namespace=namespace, identity=identity)
+        if not isinstance(payload, dict):
+            raise TypeError("action cache payload must be a JSON object")
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        headers = self._signer.headers("PUT", path)
+        headers["Content-Length"] = str(len(data))
+        headers["Content-Type"] = "application/json"
+        conn = self._conn()
+        try:
+            conn.request("PUT", path, body=data, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read(4096).decode("utf-8", "replace")
+            if resp.status not in (200, 201):
+                self._raise_for(resp.status, body)
+            self._count("uploaded", len(data))
+        finally:
+            conn.close()
+
     # --- folders (manifest/v0) ---
 
     def put_folder(self, src: str | Path) -> str:
@@ -363,7 +492,7 @@ class CasClient:
             stored = list(pool.map(lambda item: self._put_sized(item[1], None), files))
         entries = [
             {"path": rel, "address": address, "size": size}
-            for (rel, _), (address, size) in zip(files, stored)
+            for (rel, _), (address, size) in zip(files, stored, strict=True)
         ]
         return self.put_json({"kind": "manifest/v0", "entries": entries})
 

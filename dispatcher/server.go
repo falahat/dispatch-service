@@ -419,6 +419,14 @@ func (s *Server) serveAppFrame(conn net.Conn, env wire.Envelope) error {
 		return apply(conn, env, s.d.Reject)
 	case wire.TypeCancel:
 		return apply(conn, env, s.d.Cancel)
+	case wire.TypeRefPut:
+		return serve(conn, env, wire.TypeRefResult, s.d.RefPut)
+	case wire.TypeRefGet:
+		return serve(conn, env, wire.TypeRefResult, s.d.RefGet)
+	case wire.TypeRefLs:
+		return serve(conn, env, wire.TypeRefsResult, s.d.RefLs)
+	case wire.TypeRefRm:
+		return apply(conn, env, s.d.RefRm)
 	case wire.TypeJobs:
 		req, err := wire.DecodeBody[jobsRequest](env)
 		if err != nil {

@@ -652,8 +652,9 @@ func TestMeteredLaneBooksWallTime(t *testing.T) {
 	d, clk := newTestDispatcher(t)
 	hello(t, d, "R1", "cloud")
 	inv := invAddr("metered")
-	if _, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{JobKey: "e", Lane: "cloud", InvocationAddress: invAddr("e"), CostEstimateUSD: "1.00"}}}); werr == nil || werr.Code != wire.CodeInvalid {
-		t.Fatalf("estimate on a metered lane should be invalid, got %v", werr)
+	// Without raising the $0 budget cap, a cost_estimate_usd on a metered lane fails the budget gate.
+	if _, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{JobKey: "e", Lane: "cloud", InvocationAddress: invAddr("e"), CostEstimateUSD: "1.00"}}}); werr == nil || werr.Code != wire.CodeBudget {
+		t.Fatalf("estimate on a metered lane with $0 cap should hit budget gate, got %v", werr)
 	}
 	pol := &wire.Policy{MaxAttempts: intptr(2)}
 	id := enqueueOne(t, d, "m", "cloud", inv, pol)
@@ -687,6 +688,77 @@ func TestMeteredLaneBooksWallTime(t *testing.T) {
 	}
 	if b, _ = d.Budget(); b.SpentUSD != "2.84" {
 		t.Fatalf("ack changed spend: %s", b.SpentUSD)
+	}
+}
+
+func TestMeteredLaneUpfrontReservationAndSettlement(t *testing.T) {
+	d, clk := newTestDispatcher(t)
+	if err := d.store.SetBudgetCap("10.00"); err != nil {
+		t.Fatalf("set cap: %v", err)
+	}
+	hello(t, d, "R1", "cloud")
+	inv := invAddr("metered-est")
+
+	// Estimate > 0 on a metered lane reserves budget up front and parks in AWAITING_APPROVAL.
+	res, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{
+		JobKey: "me-1", Lane: "cloud", InvocationAddress: inv, CostEstimateUSD: "5.00",
+	}}})
+	if werr != nil {
+		t.Fatalf("enqueue metered with estimate: %v", werr)
+	}
+	id := res.Results[0].JobID
+	job, _ := d.GetJob(id)
+	if job.State != "AWAITING_APPROVAL" {
+		t.Fatalf("state = %s, want AWAITING_APPROVAL", job.State)
+	}
+	b, _ := d.Budget()
+	if b.ReservedUSD != "5.00" || b.SpentUSD != "0.00" {
+		t.Fatalf("budget after enqueue = %+v, want reserved=5.00 spent=0.00", b)
+	}
+
+	// Approve moves to QUEUED while keeping the upfront reservation held.
+	if werr := d.Approve(wire.Approval{JobID: id, Author: "aryan", Reason: "ok"}); werr != nil {
+		t.Fatalf("approve: %v", werr)
+	}
+	g, _ := leaseOne(t, d, "R1", "cloud")
+	if g == nil || g.Job.JobID != id {
+		t.Fatalf("expected grant for %s, got %+v", id, g)
+	}
+	// Run 60 minutes on $1.42/hr lane -> $1.42 actual metered spend.
+	clk.Advance(60 * 60 * 1000)
+	if werr := d.Complete("R1", wire.Complete{LeaseID: g.Lease.LeaseID, JobID: id, Attempt: 1, ActionResult: sampleResult(inv)}); werr != nil {
+		t.Fatalf("complete: %v", werr)
+	}
+	b, _ = d.Budget()
+	if b.SpentUSD != "1.42" || b.ReservedUSD != "5.00" {
+		t.Fatalf("budget after complete = %+v, want spent=1.42 reserved=5.00", b)
+	}
+
+	// Ack(persisted) releases the $5.00 upfront reservation without double-charging spent.
+	if werr := d.Ack(wire.Ack{JobID: id, Disposition: wire.DispositionPersisted}); werr != nil {
+		t.Fatalf("ack: %v", werr)
+	}
+	b, _ = d.Budget()
+	if b.ReservedUSD != "0.00" || b.SpentUSD != "1.42" {
+		t.Fatalf("budget after ack = %+v, want reserved=0.00 spent=1.42 (no double charge)", b)
+	}
+	if len(b.Ledger) != 1 || b.Ledger[0].CostUSD != "1.42" {
+		t.Fatalf("ledger after ack = %+v, want single entry with actual metered cost 1.42", b.Ledger)
+	}
+
+	// A rejected metered job with an estimate releases its reservation cleanly.
+	res2, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{
+		JobKey: "me-2", Lane: "cloud", InvocationAddress: invAddr("metered-rej"), CostEstimateUSD: "3.00",
+	}}})
+	if werr != nil {
+		t.Fatalf("enqueue second: %v", werr)
+	}
+	if werr := d.Reject(wire.Approval{JobID: res2.Results[0].JobID, Author: "aryan", Reason: "no"}); werr != nil {
+		t.Fatalf("reject: %v", werr)
+	}
+	b, _ = d.Budget()
+	if b.ReservedUSD != "0.00" || b.SpentUSD != "1.42" {
+		t.Fatalf("budget after reject = %+v, want reserved=0.00 spent=1.42", b)
 	}
 }
 

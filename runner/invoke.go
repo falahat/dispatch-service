@@ -50,11 +50,12 @@ func NewInvokeClient(addr string) *InvokeClient {
 // GPU telemetry (the runner container has none, so the compute is the fleet's only
 // VRAM/GPU truth); both are absent on a CPU compute.
 type Health struct {
-	Ready      bool   `json:"ready"`
-	Op         string `json:"op"`
-	OpVersion  int    `json:"op_version"`
-	GPU        string `json:"gpu,omitempty"`
-	VRAMFreeMB *int   `json:"vram_free_mb,omitempty"`
+	Ready             bool   `json:"ready"`
+	Op                string `json:"op"`
+	OpVersion         int    `json:"op_version"`
+	GPU               string `json:"gpu,omitempty"`
+	VRAMFreeMB        *int   `json:"vram_free_mb,omitempty"`
+	VRAMReclaimableMB *int   `json:"vram_reclaimable_mb,omitempty"`
 }
 
 // Healthz probes readiness.
@@ -83,6 +84,9 @@ type InvokeRequest struct {
 	Inputs     map[string]string `json:"inputs"`
 	OutputsDir string            `json:"outputs_dir"`
 	DeadlineTS int64             `json:"deadline_ts"`
+	Hints      *wire.GrantHints  `json:"hints,omitempty"`
+	Models     map[string]string `json:"models,omitempty"`
+	Dirty      bool              `json:"dirty,omitempty"`
 	// Roots are the runner's installed roots, name -> folder, where a compute
 	// writes a local output in place and names it as {root, path}.
 	Roots map[string]string `json:"roots,omitempty"`
@@ -94,6 +98,7 @@ type InvokeRequest struct {
 type InvokeResult struct {
 	Outputs map[string]NamedOutput `json:"outputs"`
 	Metrics map[string]int64       `json:"metrics"`
+	Meta    json.RawMessage        `json:"meta,omitempty"`
 }
 
 // InvokeFailure classifies a compute failure (maps to fail{error_class}).
@@ -134,11 +139,15 @@ func (c *InvokeClient) Invoke(ctx context.Context, req InvokeRequest) (*InvokeRe
 		var out struct {
 			Outputs map[string]NamedOutput     `json:"outputs"`
 			Metrics map[string]json.RawMessage `json:"metrics"`
+			Meta    json.RawMessage            `json:"meta,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &out); err != nil {
 			return nil, nil, fmt.Errorf("invoke: bad 200 body: %w", err)
 		}
 		res := &InvokeResult{Outputs: out.Outputs, Metrics: map[string]int64{}}
+		if trimmed := bytes.TrimSpace(out.Meta); len(trimmed) > 0 && string(trimmed) != "null" {
+			res.Meta = trimmed
+		}
 		for k, v := range out.Metrics {
 			if n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64); err == nil {
 				res.Metrics[k] = n

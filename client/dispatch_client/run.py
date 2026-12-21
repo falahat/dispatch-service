@@ -1,8 +1,8 @@
-"""One call runs a command on a worker: upload its inputs, queue it, stream its log, fetch its outputs.
+"""Run a command on a worker: upload inputs, queue it, stream its log, fetch its outputs.
 
-``run_step`` is the Python form and ``dispatchctl run`` the command-line one. The invocation they build
-carries the command in ``params.argv`` and the output names in ``params.outputs``; the worker's
-installed command (contracts/COMMAND.md) runs that argv. ``follow`` picks up a job already queued.
+``run_step`` is the Python form and ``dispatchctl run`` the command-line one. The invocation carries
+the command in ``params.argv`` and the output names in ``params.outputs``; the worker's installed
+command (contracts/COMMAND.md) runs that argv. ``follow`` picks up a job already queued.
 A local input (a ``Place``) is read where it lies on its node and pins the job there; a kept output
 (``keep``, ``params.keep``) is written where it is to stay, under a root of the job's node, and like
 any local output it is reported, not fetched (contracts/ARTIFACTS.md).
@@ -14,9 +14,10 @@ import json
 import re
 import sys
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any
 
 from .cas import CasClient
 from .client import DispatchClient
@@ -77,7 +78,7 @@ class RunResult:
     outputs: dict[str, Path]
     local: dict[str, Place]
     metrics: dict[str, Any]
-    seconds: dict[str, Optional[float]]
+    seconds: dict[str, float | None]
     bytes: dict[str, int]
     job: dict[str, Any]
 
@@ -137,16 +138,16 @@ def submit(
     *,
     lane: str,
     argv: Sequence[str],
-    inputs: Optional[Mapping[str, str | Path]] = None,
+    inputs: Mapping[str, str | Path] | None = None,
     outputs: Sequence[str] = (),
-    params: Optional[Mapping[str, Any]] = None,
-    job_key: Optional[str] = None,
-    gpu: Optional[Mapping[str, Any]] = None,
-    local: Optional[Mapping[str, Place]] = None,
-    node: Optional[str] = None,
-    keep: Optional[Mapping[str, str]] = None,
-    policy: Optional[Mapping[str, Any]] = None,
-    cost_estimate_usd: Optional[str] = None,
+    params: Mapping[str, Any] | None = None,
+    job_key: str | None = None,
+    gpu: Mapping[str, Any] | None = None,
+    local: Mapping[str, Place] | None = None,
+    node: str | None = None,
+    keep: Mapping[str, str] | None = None,
+    policy: Mapping[str, Any] | None = None,
+    cost_estimate_usd: str | None = None,
     op: str = "run",
     op_version: int = 1,
 ) -> str:
@@ -255,7 +256,7 @@ def _stderr(data: bytes) -> None:
     sys.stderr.buffer.flush()
 
 
-def _timeline_seconds(job: Mapping[str, Any]) -> tuple[Optional[float], Optional[float]]:
+def _timeline_seconds(job: Mapping[str, Any]) -> tuple[float | None, float | None]:
     """Submit to first start, and last start to its result, from the job's timeline."""
     line = job.get("timeline") or []
     queued = [entry["ts"] for entry in line if entry["outcome"] == "enqueue"]
@@ -272,9 +273,9 @@ def follow(
     client: DispatchClient,
     cas: CasClient,
     job_id: str,
-    dest: Optional[str | Path] = None,
+    dest: str | Path | None = None,
     *,
-    log: Optional[Callable[[bytes], None]] = None,
+    log: Callable[[bytes], None] | None = None,
     ack: bool = True,
 ) -> RunResult:
     """Stream a job's log to ``log`` (stderr by default) until it ends, save its outputs under
@@ -336,22 +337,22 @@ def run_step(
     *,
     lane: str,
     argv: Sequence[str],
-    inputs: Optional[Mapping[str, str | Path]] = None,
+    inputs: Mapping[str, str | Path] | None = None,
     outputs: Sequence[str] = (),
-    dest: Optional[str | Path] = None,
-    params: Optional[Mapping[str, Any]] = None,
-    job_key: Optional[str] = None,
-    gpu: Optional[Mapping[str, Any]] = None,
-    local: Optional[Mapping[str, Place]] = None,
-    node: Optional[str] = None,
-    keep: Optional[Mapping[str, str]] = None,
-    policy: Optional[Mapping[str, Any]] = None,
-    cost_estimate_usd: Optional[str] = None,
+    dest: str | Path | None = None,
+    params: Mapping[str, Any] | None = None,
+    job_key: str | None = None,
+    gpu: Mapping[str, Any] | None = None,
+    local: Mapping[str, Place] | None = None,
+    node: str | None = None,
+    keep: Mapping[str, str] | None = None,
+    policy: Mapping[str, Any] | None = None,
+    cost_estimate_usd: str | None = None,
     op: str = "run",
     op_version: int = 1,
-    log: Optional[Callable[[bytes], None]] = None,
+    log: Callable[[bytes], None] | None = None,
     ack: bool = True,
-    on_queued: Optional[Callable[[str], None]] = None,
+    on_queued: Callable[[str], None] | None = None,
 ) -> RunResult:
     """``submit`` then ``follow``: one call from local files to local outputs.
 

@@ -1,0 +1,170 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"github.com/falahat/dispatch-service/internal/artifact"
+)
+
+func TestHardLinkedDetectsMultipleLinks(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("hardLinked not implemented on " + runtime.GOOS)
+	}
+	dir := t.TempDir()
+	f1Path := filepath.Join(dir, "one.bin")
+	if err := os.WriteFile(f1Path, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check := func(p string) bool {
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hardLinked(f, info)
+	}
+	if check(f1Path) {
+		t.Fatal("single-link file reported as hardLinked")
+	}
+	f2Path := filepath.Join(dir, "two.bin")
+	if err := os.Link(f1Path, f2Path); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	if !check(f1Path) {
+		t.Fatal("hard-linked file was not detected by hardLinked")
+	}
+	if !check(f2Path) {
+		t.Fatal("second hard-link path was not detected by hardLinked")
+	}
+}
+
+func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
+	payload := []byte("cached-blob-contents-v011")
+	addr := artifact.ComputeAddress(payload)
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/blobs/sha256/") {
+			w.WriteHeader(404)
+			return
+		}
+		if strings.TrimPrefix(r.URL.Path, "/blobs/sha256/") != addr.Hex() {
+			w.WriteHeader(404)
+			return
+		}
+		gets.Add(1)
+		sum := sha256.Sum256(payload)
+		_ = hex.EncodeToString(sum[:])
+		w.Write(payload)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	workDir := t.TempDir()
+	// Ensure cleanup works on Windows even for 0444 cached/linked files.
+	t.Cleanup(func() {
+		clearReadOnlyTree(cacheDir)
+		clearReadOnlyTree(workDir)
+	})
+
+	cas := NewCAS(srv.URL, nil, nil)
+	cas.SetCacheDir(cacheDir)
+
+	// 1. First fetch populates cache (1 remote GET) and hardlinks into dest1.
+	dest1 := filepath.Join(workDir, "d1", "blob")
+	n, err := cas.GetToFile(context.Background(), addr, dest1)
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("first GetToFile: n=%d err=%v", n, err)
+	}
+	if gets.Load() != 1 {
+		t.Fatalf("remote gets = %d, want 1", gets.Load())
+	}
+	cachePath := filepath.Join(cacheDir, "sha256", addr.Hex()[:2], addr.Hex())
+	cInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("cache file missing at %s: %v", cachePath, err)
+	}
+	if cInfo.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("cache file mode %o should be read-only (0444)", cInfo.Mode().Perm())
+	}
+	d1Info, err := os.Stat(dest1)
+	if err != nil || !os.SameFile(cInfo, d1Info) {
+		t.Fatalf("expected dest1 to hardlink cache file (err=%v)", err)
+	}
+
+	// 2. Second fetch hits local cache (remote GET stays 1) and hardlinks dest2.
+	dest2 := filepath.Join(workDir, "d2", "blob")
+	if _, err := cas.GetToFile(context.Background(), addr, dest2); err != nil {
+		t.Fatalf("second GetToFile: %v", err)
+	}
+	if gets.Load() != 1 {
+		t.Fatalf("second fetch should hit cache; remote gets = %d", gets.Load())
+	}
+	d2Info, err := os.Stat(dest2)
+	if err != nil || !os.SameFile(cInfo, d2Info) {
+		t.Fatalf("expected dest2 to hardlink cache file (err=%v)", err)
+	}
+
+	// 3. Copy fallback on EXDEV / link error.
+	origLink := linkFile
+	linkFile = func(string, string) error { return syscall.EXDEV }
+	defer func() { linkFile = origLink }()
+	dest3 := filepath.Join(workDir, "d3", "blob")
+	if _, err := cas.GetToFile(context.Background(), addr, dest3); err != nil {
+		t.Fatalf("EXDEV fallback GetToFile: %v", err)
+	}
+	linkFile = origLink
+	if gets.Load() != 1 {
+		t.Fatalf("EXDEV fallback should still hit cache; remote gets = %d", gets.Load())
+	}
+	got3, err := os.ReadFile(dest3)
+	if err != nil || string(got3) != string(payload) {
+		t.Fatalf("EXDEV fallback bytes = %q (%v)", got3, err)
+	}
+	d3Info, _ := os.Stat(dest3)
+	if os.SameFile(cInfo, d3Info) {
+		t.Fatal("EXDEV fallback should have copied rather than hardlinked")
+	}
+
+	// 4. Verify-on-read heals corrupted cache entry from remote CAS.
+	if err := os.Chmod(cachePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, []byte("corrupted-bytes"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	dest4 := filepath.Join(workDir, "d4", "blob")
+	if _, err := cas.GetToFile(context.Background(), addr, dest4); err != nil {
+		t.Fatalf("healed GetToFile: %v", err)
+	}
+	if gets.Load() != 2 {
+		t.Fatalf("corrupted cache must trigger re-fetch; remote gets = %d, want 2", gets.Load())
+	}
+	got4, err := os.ReadFile(dest4)
+	if err != nil || string(got4) != string(payload) {
+		t.Fatalf("healed bytes = %q (%v)", got4, err)
+	}
+}
+
+func clearReadOnlyTree(root string) {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			_ = os.Chmod(p, 0o644)
+		}
+		return nil
+	})
+}

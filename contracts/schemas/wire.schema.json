@@ -24,7 +24,7 @@
       "additionalProperties": false,
       "required": ["v", "type", "id", "body"],
       "properties": {
-        "v": { "const": "0.10" },
+        "v": { "const": "0.11" },
         "type": { "type": "string", "pattern": "^[a-z_]{1,32}$" },
         "id": { "type": "string", "minLength": 1, "maxLength": 64 },
         "body": { "type": "object" }
@@ -58,6 +58,18 @@
         "node": {
           "$ref": "artifacts.schema.json#/$defs/node",
           "$comment": "run only on runners whose hello names this node: where the job's local artifacts are"
+        },
+        "prefer_nodes": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "artifacts.schema.json#/$defs/node" },
+          "$comment": "ordered preferred nodes (e.g. free local/LAN); non-preferred nodes briefly yield when a preferred node is online"
+        },
+        "min_ram_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4194304,
+          "$comment": "minimum free host RAM (MiB) required when runners report ram_free_mb"
         }
       }
     },
@@ -67,7 +79,7 @@
       "additionalProperties": false,
       "required": ["contract", "runner"],
       "properties": {
-        "contract": { "const": "0.10" },
+        "contract": { "const": "0.11" },
         "runner": {
           "type": "object",
           "additionalProperties": false,
@@ -117,6 +129,12 @@
               "processes": { "type": "integer", "minimum": 0, "$comment": "compute processes, not counting the MPS server" }
             }
           }
+        },
+        "ram_free_mb": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4194304,
+          "$comment": "free host RAM (MiB) read when asking for work"
         }
       }
     },
@@ -451,6 +469,53 @@
         "reason": {"type": "string", "maxLength": 1024}
       },
       "$comment": "App-only hold/unhold by the node runners name at hello; hold waits for the node's running work to settle."
+    },
+    "ref_uri": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$",
+      "$comment": "human-friendly asset ref URI (no leading /, no .. segment)"
+    },
+    "ref_put": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uri", "digest"],
+      "properties": {
+        "uri": { "$ref": "#/$defs/ref_uri" },
+        "digest": { "$ref": "#/$defs/address" },
+        "media_type": { "type": "string", "maxLength": 128 }
+      }
+    },
+    "ref_get": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uri"],
+      "properties": { "uri": { "$ref": "#/$defs/ref_uri" } }
+    },
+    "ref_rm": { "$ref": "#/$defs/ref_get" },
+    "ref_ls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "prefix": { "type": "string", "maxLength": 256 } }
+    },
+    "ref_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uri", "digest", "updated_ts"],
+      "properties": {
+        "uri": { "$ref": "#/$defs/ref_uri" },
+        "digest": { "$ref": "#/$defs/address" },
+        "media_type": { "type": "string", "maxLength": 128 },
+        "updated_ts": { "$ref": "#/$defs/ts" }
+      }
+    },
+    "ref_result": { "$ref": "#/$defs/ref_entry" },
+    "refs_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["refs"],
+      "properties": {
+        "refs": { "type": "array", "items": { "$ref": "#/$defs/ref_entry" } }
+      }
     },
     "ok": { "type": "object", "additionalProperties": false },
     "error": {

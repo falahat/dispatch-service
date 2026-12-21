@@ -119,7 +119,7 @@ func (r *Runner) putOutputFile(ctx context.Context, root *os.Root, name string, 
 	if !info.Mode().IsRegular() || !os.SameFile(info, listed) {
 		return "", 0, violation("%q changed while it was published", name)
 	}
-	if hardLinked(info) {
+	if hardLinked(file, info) {
 		return "", 0, violation("%q has more than one hard link", name)
 	}
 	address, err := r.cas.PutOpenFile(ctx, file, info.Size())

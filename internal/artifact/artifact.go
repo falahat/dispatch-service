@@ -66,8 +66,9 @@ const (
 // Input is one named input of an invocation: a blob or a manifest by address,
 // or a local artifact by its place.
 type Input struct {
-	Address Address `json:"address,omitempty"`
-	Kind    Kind    `json:"kind"`
+	Address  Address `json:"address,omitempty"`
+	Kind     Kind    `json:"kind"`
+	Filename string  `json:"filename,omitempty"`
 	Place
 }
 
@@ -135,18 +136,32 @@ type Invocation struct {
 	OpVersion int              `json:"op_version"`
 	Params    json.RawMessage  `json:"params"`
 	Inputs    map[string]Input `json:"inputs"`
+	Models    []string         `json:"models,omitempty"`
 }
 
 const (
 	InvocationKind   = "invocation/v0"
 	ManifestKind     = "manifest/v0"
 	ActionResultKind = "action_result/v0"
+	MaxModels        = 32
+	MaxMetaBytes     = 4096
 )
 
 var (
-	opRe   = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	nameRe = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	opRe       = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	nameRe     = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	filenameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	metaKeyRe  = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
 )
+
+// ValidateFilename checks that name is a single path segment (no /, \, or ..)
+// matching contracts/schemas/artifacts.schema.json#/$defs/filename.
+func ValidateFilename(name string) error {
+	if !filenameRe.MatchString(name) {
+		return fmt.Errorf("artifact: invalid filename %q", name)
+	}
+	return nil
+}
 
 // Validate checks the invocation's structure and every address within it.
 func (inv *Invocation) Validate() error {
@@ -162,6 +177,9 @@ func (inv *Invocation) Validate() error {
 	if len(inv.Inputs) > 64 {
 		return fmt.Errorf("artifact: too many inputs: %d", len(inv.Inputs))
 	}
+	if len(inv.Models) > MaxModels {
+		return fmt.Errorf("artifact: too many models: %d", len(inv.Models))
+	}
 	if len(inv.Params) > 0 {
 		if err := ValidateCanonicalParams(inv.Params); err != nil {
 			return err
@@ -173,6 +191,19 @@ func (inv *Invocation) Validate() error {
 		}
 		if err := validateKind(in.Kind, in.Address, in.Place); err != nil {
 			return fmt.Errorf("artifact: input %q: %w", name, err)
+		}
+		if in.Filename != "" {
+			if in.Kind == KindLocal {
+				return fmt.Errorf("artifact: input %q: a local input has no filename", name)
+			}
+			if err := ValidateFilename(in.Filename); err != nil {
+				return fmt.Errorf("artifact: input %q: %w", name, err)
+			}
+		}
+	}
+	for i, m := range inv.Models {
+		if err := ValidateRelPath(m); err != nil {
+			return fmt.Errorf("artifact: model %d: %w", i, err)
 		}
 	}
 	return nil
@@ -232,6 +263,7 @@ type ActionResult struct {
 	InvocationAddress Address           `json:"invocation_address"`
 	Outputs           map[string]Output `json:"outputs"`
 	Metrics           map[string]int64  `json:"metrics"`
+	Meta              json.RawMessage   `json:"meta,omitempty"`
 	Runner            RunnerInfo        `json:"runner"`
 }
 
@@ -269,6 +301,26 @@ func (r *ActionResult) Validate() error {
 	for name := range r.Metrics {
 		if !metricNameRe.MatchString(name) {
 			return fmt.Errorf("artifact: invalid metric name %q", name)
+		}
+	}
+	if len(r.Meta) > 0 {
+		if len(r.Meta) > MaxMetaBytes {
+			return fmt.Errorf("artifact: action_result meta exceeds %d bytes (%d)", MaxMetaBytes, len(r.Meta))
+		}
+		if err := ValidateCanonicalParams(r.Meta); err != nil {
+			return fmt.Errorf("artifact: action_result meta: %w", err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(r.Meta, &obj); err != nil {
+			return fmt.Errorf("artifact: action_result meta: %w", err)
+		}
+		if len(obj) > 64 {
+			return fmt.Errorf("artifact: action_result meta has too many keys: %d", len(obj))
+		}
+		for k := range obj {
+			if !metaKeyRe.MatchString(k) {
+				return fmt.Errorf("artifact: action_result invalid meta key %q", k)
+			}
 		}
 	}
 	if r.Runner.Node == "" || r.Runner.Version == "" {

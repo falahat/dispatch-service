@@ -53,8 +53,16 @@ func (d *Dispatcher) Ack(req wire.Ack) *wire.Error {
 			if _, err := tx.Exec(`UPDATE jobs SET state='SUCCEEDED', updated_ts=? WHERE job_id=? AND state='PERSISTING'`, now, req.JobID); err != nil {
 				return err
 			}
-			if err := commitSpend(tx, job.CostCents); err != nil {
-				return err
+			if d.laneRate(job.Lane) > 0 {
+				// Metered attempts already booked actual wall-time spend via meterAttempt;
+				// release the upfront estimate reservation rather than double-charging.
+				if err := releaseReservation(tx, job.CostCents); err != nil {
+					return err
+				}
+			} else {
+				if err := commitSpend(tx, job.CostCents); err != nil {
+					return err
+				}
 			}
 			if err := insertAttempt(tx, req.JobID, job.ResultAttempt, "", "", "ack", "", "persisted", 0, now); err != nil {
 				return err

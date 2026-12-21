@@ -666,11 +666,11 @@ fn lease_book(store: &str) -> LeaseBook {
 /// as the frame proxy does when it relays a grant.
 async fn grant_lease(book: &LeaseBook, runner: &str, invocation: &str) {
     let lease = serde_json::json!({
-        "v": "0.10", "type": "lease", "id": "r1",
+        "v": "0.11", "type": "lease", "id": "r1",
         "body": { "lanes": ["embed"], "wait_s": 30 }
     });
     let granted = serde_json::json!({
-        "v": "0.10", "type": "grant", "id": "r1",
+        "v": "0.11", "type": "grant", "id": "r1",
         "body": {
             "lease": { "lease_id": "l1", "ttl_s": 300 },
             "job": { "job_id": "j1", "invocation_address": format!("sha256:{invocation}") }
@@ -750,4 +750,930 @@ async fn an_application_credential_is_not_narrowed() {
 
     let r = signed_put(&pep, &sk, &pk, &cred, ADDR2).await;
     assert_eq!(r.status, 200, "an application's PUT: {}", r.body);
+}
+
+// ---------- Action Cache (/ac/clean/* and /ac/dirty/<id>/*) ----------
+
+#[derive(Clone)]
+struct RecordedReq {
+    method: String,
+    uri: String,
+    headers: HashMap<String, String>,
+}
+
+/// A stateful loopback CAS/AC store for Action Cache tests: stores PUT bodies in memory,
+/// answers HEAD/GET with 200 or 404 accurately (needed to test clean write-once 409), and
+/// records every request that reached the backend.
+struct StatefulStore {
+    addr: String,
+    objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    seen: Arc<std::sync::Mutex<Vec<RecordedReq>>>,
+    head_override: Arc<std::sync::Mutex<Option<hyper::StatusCode>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StatefulStore {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl StatefulStore {
+    async fn start() -> Self {
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let seen: Arc<std::sync::Mutex<Vec<RecordedReq>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let head_override: Arc<std::sync::Mutex<Option<hyper::StatusCode>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let objects_c = objects.clone();
+        let seen_c = seen.clone();
+        let head_override_c = head_override.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = match ln.accept().await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let io = TokioIo::new(stream);
+                let objects = objects_c.clone();
+                let seen = seen_c.clone();
+                let head_override = head_override_c.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let objects = objects.clone();
+                        let seen = seen.clone();
+                        let head_override = head_override.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let uri = req.uri().path().to_string();
+                            let mut headers = HashMap::new();
+                            for (n, v) in req.headers().iter() {
+                                headers.insert(
+                                    n.as_str().to_string(),
+                                    v.to_str().unwrap_or("").to_string(),
+                                );
+                            }
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            seen.lock().unwrap().push(RecordedReq {
+                                method: method.to_string(),
+                                uri: uri.clone(),
+                                headers,
+                            });
+                            let resp = match method {
+                                hyper::Method::HEAD => {
+                                    if let Some(code) = *head_override.lock().unwrap() {
+                                        Response::builder()
+                                            .status(code)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap()
+                                    } else if let Some(data) = objects.lock().unwrap().get(&uri) {
+                                        Response::builder()
+                                            .status(hyper::StatusCode::OK)
+                                            .header("content-length", data.len().to_string())
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap()
+                                    } else {
+                                        Response::builder()
+                                            .status(hyper::StatusCode::NOT_FOUND)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap()
+                                    }
+                                }
+                                hyper::Method::GET => {
+                                    if let Some(data) = objects.lock().unwrap().get(&uri) {
+                                        Response::builder()
+                                            .status(hyper::StatusCode::OK)
+                                            .body(Full::new(Bytes::from(data.clone())))
+                                            .unwrap()
+                                    } else {
+                                        Response::builder()
+                                            .status(hyper::StatusCode::NOT_FOUND)
+                                            .body(Full::new(Bytes::from("not_found")))
+                                            .unwrap()
+                                    }
+                                }
+                                hyper::Method::PUT => {
+                                    objects.lock().unwrap().insert(uri, body.to_vec());
+                                    Response::builder()
+                                        .status(hyper::StatusCode::CREATED)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                }
+                                _ => Response::builder()
+                                    .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr: format!("http://{addr}"),
+            objects,
+            seen,
+            head_override,
+            task,
+        }
+    }
+
+    fn seen(&self) -> Vec<RecordedReq> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn set_head_override(&self, code: Option<hyper::StatusCode>) {
+        *self.head_override.lock().unwrap() = code;
+    }
+
+    fn stored(&self, uri: &str) -> Option<Vec<u8>> {
+        self.objects.lock().unwrap().get(uri).cloned()
+    }
+}
+
+async fn start_pep_styled(
+    backend: &str,
+    max_blob_bytes: u64,
+    style: BackendStyle,
+    leases: Option<LeaseBook>,
+) -> Pep {
+    let dir = tempfile::tempdir().unwrap();
+    let ns = NonceStore::open(dir.path().join("n.redb"), dispatch_auth::DEFAULT_WINDOW_MS).unwrap();
+    let revocation_path = dir.path().join("revocations.json");
+    let revocations = RevocationStore::open(&revocation_path).unwrap();
+    let root = KeyPair::new();
+    let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| NOW);
+    let proxy = CasProxy::new(
+        root.public(),
+        ns,
+        revocations,
+        CasConfig {
+            backend: backend.to_string(),
+            max_blob_bytes,
+            style,
+        },
+        Quota::new(1000, 1 << 40),
+        now,
+    );
+    let proxy = match leases {
+        Some(book) => proxy.with_leases(book),
+        None => proxy,
+    };
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let task = tokio::spawn(proxy.serve(ln));
+    Pep {
+        addr: format!("http://{addr}"),
+        root,
+        revocation_path,
+        task,
+        _dir: dir,
+    }
+}
+
+fn ac_clean_path(addr: &str) -> String {
+    format!("/ac/clean/{addr}")
+}
+
+fn ac_dirty_path(id: &str, addr: &str) -> String {
+    format!("/ac/dirty/{id}/{addr}")
+}
+
+async fn signed_req(
+    pep: &Pep,
+    sk: &SigningKey,
+    pk: &str,
+    cred: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Resp {
+    let nonce = nonce_b64();
+    let pop = sign_cas(sk, method, path, &nonce, NOW);
+    let hdrs = auth_headers(cred, pk, &nonce, NOW, &pop);
+    let cl = (method == "PUT").then(|| body.len().to_string());
+    send(&pep.addr, method, path, &hdrs, body, cl.as_deref()).await
+}
+
+fn sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+// ---------- AC happy paths ----------
+
+#[tokio::test]
+async fn ac_clean_put_head_get_happy_path_and_strips_auth() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let writer = pep.mint(&pk, &["ac_put_clean"]);
+    let reader = pep.mint(&pk, &["ac_get"]);
+    let path = ac_clean_path(ADDR);
+    let payload = br#"{"kind":"action_result/v0","outputs":{}}"#;
+
+    let r_put = signed_req(&pep, &sk, &pk, &writer, "PUT", &path, payload).await;
+    assert_eq!(r_put.status, 201, "clean AC PUT: {}", r_put.body);
+
+    let r_head = signed_req(&pep, &sk, &pk, &reader, "HEAD", &path, b"").await;
+    assert_eq!(r_head.status, 200, "clean AC HEAD: {}", r_head.body);
+
+    let r_get = signed_req(&pep, &sk, &pk, &reader, "GET", &path, b"").await;
+    assert_eq!(r_get.status, 200, "clean AC GET: {}", r_get.body);
+    assert_eq!(r_get.body.as_bytes(), payload);
+
+    // Backend saw HEAD (write-once probe), PUT, HEAD, GET — and ZERO x-dispatch-* headers.
+    let seen = store.seen();
+    let methods: Vec<&str> = seen.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, vec!["HEAD", "PUT", "HEAD", "GET"]);
+    for req in &seen {
+        assert_eq!(req.uri, path);
+        for k in req.headers.keys() {
+            assert!(
+                !k.starts_with("x-dispatch-"),
+                "auth header leaked to backend: {k}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac_dirty_own_namespace_put_overwrite_head_get_happy_path() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk_a, pk_a) = holder();
+    let (sk_b, pk_b) = holder();
+    let cred_a = pep.mint(&pk_a, &["ac_get", "ac_put_dirty"]);
+    let cred_b_read = pep.mint(&pk_b, &["ac_get"]);
+    let path = ac_dirty_path(&pk_a, ADDR);
+
+    // Dirty entries are overwritable (no write-once 409).
+    let r1 = signed_req(&pep, &sk_a, &pk_a, &cred_a, "PUT", &path, b"v1").await;
+    assert_eq!(r1.status, 201, "first dirty PUT: {}", r1.body);
+    let r2 = signed_req(&pep, &sk_a, &pk_a, &cred_a, "PUT", &path, b"v2").await;
+    assert_eq!(r2.status, 201, "overwrite dirty PUT: {}", r2.body);
+
+    let r_head = signed_req(&pep, &sk_a, &pk_a, &cred_a, "HEAD", &path, b"").await;
+    assert_eq!(r_head.status, 200);
+    let r_get = signed_req(&pep, &sk_b, &pk_b, &cred_b_read, "GET", &path, b"").await;
+    assert_eq!(r_get.status, 200);
+    assert_eq!(r_get.body, "v2");
+}
+
+#[tokio::test]
+async fn ac_put_clean_right_may_write_own_and_other_dirty_namespaces() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk_a, pk_a) = holder();
+    let (_sk_b, pk_b) = holder();
+    // Holds ONLY ac_put_clean (not ac_put_dirty).
+    let cred_clean = pep.mint(&pk_a, &["ac_put_clean"]);
+
+    let own = ac_dirty_path(&pk_a, ADDR);
+    let other = ac_dirty_path(&pk_b, ADDR);
+    let r1 = signed_req(&pep, &sk_a, &pk_a, &cred_clean, "PUT", &own, b"own").await;
+    assert_eq!(r1.status, 201, "ac_put_clean on own dirty: {}", r1.body);
+    let r2 = signed_req(&pep, &sk_a, &pk_a, &cred_clean, "PUT", &other, b"other").await;
+    assert_eq!(r2.status, 201, "ac_put_clean on other dirty: {}", r2.body);
+
+    // Dirty boundaries: 1-char and 128-char lowercase hex identity segments are accepted.
+    let min_id = ac_dirty_path("a", ADDR);
+    let max_id = ac_dirty_path(&"f".repeat(128), ADDR);
+    let r3 = signed_req(&pep, &sk_a, &pk_a, &cred_clean, "PUT", &min_id, b"1").await;
+    assert_eq!(r3.status, 201, "1-hex dirty id: {}", r3.body);
+    let r4 = signed_req(&pep, &sk_a, &pk_a, &cred_clean, "PUT", &max_id, b"128").await;
+    assert_eq!(r4.status, 201, "128-hex dirty id: {}", r4.body);
+}
+
+// ---------- adversarial: runners NEVER access /ac/* (invariant 1) ----------
+
+#[tokio::test]
+async fn runner_credential_is_unconditionally_denied_403_on_all_ac_requests_even_without_leases() {
+    let store = StatefulStore::start().await;
+    // Note: self.leases is None — runner denial on /ac/* MUST NOT depend on LeaseBook.
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    // Over-privileged runner credential carrying BOTH `lease` AND every `ac_*` right.
+    let runner_with_ac = pep.mint(
+        &pk,
+        &[
+            "lease",
+            "cas_get",
+            "cas_put",
+            "ac_get",
+            "ac_put_clean",
+            "ac_put_dirty",
+        ],
+    );
+    let runner_plain = pep.mint(&pk, &["lease", "cas_get", "cas_put"]);
+
+    for (label, cred) in [
+        ("runner+ac_*", &runner_with_ac),
+        ("runner-plain", &runner_plain),
+    ] {
+        for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+            for method in ["GET", "HEAD", "PUT"] {
+                let body: &[u8] = if method == "PUT" { b"{}" } else { b"" };
+                let r = signed_req(&pep, &sk, &pk, cred, method, &path, body).await;
+                assert_eq!(
+                    r.status, 403,
+                    "{label} {method} {path} must be 403, got {} ({})",
+                    r.status, r.body
+                );
+            }
+        }
+    }
+    assert!(
+        store.seen().is_empty(),
+        "runner /ac/* traffic must never reach backend, saw {} reqs",
+        store.seen().len()
+    );
+}
+
+#[tokio::test]
+async fn runner_with_live_lease_still_denied_403_on_all_ac_requests() {
+    let store = StatefulStore::start().await;
+    let book = lease_book(&store.addr);
+    let pep = start_pep_styled(
+        &store.addr,
+        1 << 30,
+        BackendStyle::Passthrough,
+        Some(book.clone()),
+    )
+    .await;
+    let (sk, pk) = holder();
+    let runner = pep.mint(
+        &pk,
+        &[
+            "lease",
+            "cas_get",
+            "cas_put",
+            "ac_get",
+            "ac_put_clean",
+            "ac_put_dirty",
+        ],
+    );
+    grant_lease(&book, &pk, ADDR).await;
+
+    // Sanity: the live lease lets the runner PUT/GET its leased blob.
+    let r_blob = signed_req(&pep, &sk, &pk, &runner, "PUT", &blob_path(ADDR), b"blob").await;
+    assert_eq!(r_blob.status, 201, "leased blob PUT should pass");
+    let before = store.seen().len();
+
+    // Even with a live lease covering ADDR, every /ac/* request is denied 403.
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        for method in ["GET", "HEAD", "PUT"] {
+            let body: &[u8] = if method == "PUT" { b"{}" } else { b"" };
+            let r = signed_req(&pep, &sk, &pk, &runner, method, &path, body).await;
+            assert_eq!(
+                r.status, 403,
+                "leased runner {method} {path} must be 403: {}",
+                r.body
+            );
+        }
+    }
+    assert_eq!(
+        store.seen().len(),
+        before,
+        "leased runner /ac/* requests must never reach backend"
+    );
+}
+
+// ---------- adversarial: clean AC write-once (invariant 2) ----------
+
+#[tokio::test]
+async fn ac_clean_put_is_write_once_returns_409_and_never_overwrites() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_get", "ac_put_clean"]);
+    let path = ac_clean_path(ADDR);
+
+    let r1 = signed_req(&pep, &sk, &pk, &cred, "PUT", &path, b"clean-v1").await;
+    assert_eq!(r1.status, 201, "first clean PUT: {}", r1.body);
+
+    let r2 = signed_req(&pep, &sk, &pk, &cred, "PUT", &path, b"poison-v2").await;
+    assert_eq!(r2.status, 409, "second clean PUT must be 409: {}", r2.body);
+    assert_eq!(r2.body, "already_exists");
+
+    // Backend received HEAD(404) + PUT(v1) + HEAD(200) — NEVER a second PUT!
+    let puts: Vec<_> = store
+        .seen()
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .collect();
+    assert_eq!(puts.len(), 1, "second PUT must not be forwarded to backend");
+    assert_eq!(store.stored(&path).as_deref(), Some(b"clean-v1".as_slice()));
+}
+
+#[tokio::test]
+async fn ac_clean_put_fails_closed_502_on_unexpected_backend_head_status() {
+    let store = StatefulStore::start().await;
+    store.set_head_override(Some(hyper::StatusCode::INTERNAL_SERVER_ERROR));
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_put_clean"]);
+    let path = ac_clean_path(ADDR);
+
+    let r = signed_req(&pep, &sk, &pk, &cred, "PUT", &path, b"clean-v1").await;
+    assert_eq!(r.status, 502, "unexpected HEAD 500 must fail closed 502");
+    assert_eq!(r.body, "backend_unreachable");
+    assert!(
+        store.seen().iter().all(|req| req.method != "PUT"),
+        "PUT must not be forwarded when HEAD fails"
+    );
+}
+
+#[tokio::test]
+async fn ac_clean_put_fails_closed_502_when_backend_unreachable() {
+    // Bind and immediately drop a listener so the port refuses connections.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+
+    let pep = start_pep_styled(&dead_addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_put_clean"]);
+    let path = ac_clean_path(ADDR);
+
+    let r = signed_req(&pep, &sk, &pk, &cred, "PUT", &path, b"clean-v1").await;
+    assert_eq!(r.status, 502, "unreachable backend must fail closed 502");
+    assert_eq!(r.body, "backend_unreachable");
+}
+
+// ---------- adversarial: dirty cross-identity & capability isolation (invariant 3) ----------
+
+#[tokio::test]
+async fn ac_dirty_cross_identity_put_denied_403() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk_a, pk_a) = holder();
+    let (_sk_b, pk_b) = holder();
+    let cred_a = pep.mint(&pk_a, &["ac_get", "ac_put_dirty"]);
+
+    // Caller A tries to write into caller B's dirty namespace without ac_put_clean.
+    let path = ac_dirty_path(&pk_b, ADDR);
+    let r = signed_req(&pep, &sk_a, &pk_a, &cred_a, "PUT", &path, b"poison").await;
+    assert_eq!(
+        r.status, 403,
+        "cross-identity dirty PUT must be 403: {}",
+        r.body
+    );
+    assert!(
+        store.seen().is_empty(),
+        "denied dirty PUT must never reach backend"
+    );
+}
+
+#[tokio::test]
+async fn ac_put_dirty_cannot_write_clean_403() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_get", "ac_put_dirty"]);
+
+    let r = signed_req(&pep, &sk, &pk, &cred, "PUT", &ac_clean_path(ADDR), b"x").await;
+    assert_eq!(
+        r.status, 403,
+        "ac_put_dirty must not PUT /ac/clean: {}",
+        r.body
+    );
+    assert!(
+        store.seen().is_empty(),
+        "denied clean PUT must never probe backend"
+    );
+}
+
+#[tokio::test]
+async fn ac_capability_isolation_and_escalate_by_attenuation_denied_403() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let (_sk_other, pk_other) = holder();
+
+    let cas_only = pep.mint(&pk, &["cas_get", "cas_put"]);
+    let ac_all = pep.mint(&pk, &["ac_get", "ac_put_clean", "ac_put_dirty"]);
+    let ac_read_only = pep.mint(&pk, &["ac_get"]);
+    let ac_write_only = pep.mint(&pk, &["ac_put_clean", "ac_put_dirty"]);
+
+    // CAS rights cannot touch /ac/*.
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        for method in ["GET", "HEAD", "PUT"] {
+            let body: &[u8] = if method == "PUT" { b"x" } else { b"" };
+            let r = signed_req(&pep, &sk, &pk, &cas_only, method, &path, body).await;
+            assert_eq!(r.status, 403, "cas_* must not {method} {path}: {}", r.body);
+        }
+    }
+
+    // AC rights cannot touch /blobs/sha256/*.
+    for method in ["GET", "HEAD", "PUT"] {
+        let body: &[u8] = if method == "PUT" { b"x" } else { b"" };
+        let r = signed_req(&pep, &sk, &pk, &ac_all, method, &blob_path(ADDR), body).await;
+        assert_eq!(r.status, 403, "ac_* must not {method} blob: {}", r.body);
+    }
+
+    // ac_get cannot PUT /ac/*; ac_put_* cannot GET/HEAD /ac/*.
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        let r = signed_req(&pep, &sk, &pk, &ac_read_only, "PUT", &path, b"x").await;
+        assert_eq!(r.status, 403, "ac_get must not PUT {path}");
+        for method in ["GET", "HEAD"] {
+            let r = signed_req(&pep, &sk, &pk, &ac_write_only, method, &path, b"").await;
+            assert_eq!(r.status, 403, "ac_put_* must not {method} {path}");
+        }
+    }
+
+    // Escalate-by-attenuation: append an untrusted block attempting to grant right("ac_put_clean").
+    let dirty_base = pep.mint(&pk, &["ac_get", "ac_put_dirty"]);
+    let parsed = biscuit_auth::Biscuit::from_base64(&dirty_base, pep.root.public()).unwrap();
+    let mut forged_block = biscuit_auth::builder::BlockBuilder::new();
+    forged_block
+        .add_fact(biscuit_auth::builder::fact(
+            "right",
+            &[biscuit_auth::builder::string("ac_put_clean")],
+        ))
+        .unwrap();
+    let escalated = parsed.append(forged_block).unwrap().to_base64().unwrap();
+
+    let r_clean = signed_req(
+        &pep,
+        &sk,
+        &pk,
+        &escalated,
+        "PUT",
+        &ac_clean_path(ADDR),
+        b"x",
+    )
+    .await;
+    assert_eq!(
+        r_clean.status, 403,
+        "attenuation must not grant ac_put_clean on /ac/clean: {}",
+        r_clean.body
+    );
+    let r_other = signed_req(
+        &pep,
+        &sk,
+        &pk,
+        &escalated,
+        "PUT",
+        &ac_dirty_path(&pk_other, ADDR),
+        b"x",
+    )
+    .await;
+    assert_eq!(
+        r_other.status, 403,
+        "attenuation must not grant ac_put_clean on other dirty id: {}",
+        r_other.body
+    );
+    assert!(
+        store.seen().is_empty(),
+        "none of the denied requests may reach the backend"
+    );
+}
+
+// ---------- adversarial: /ac/* PUT size cap & Content-Length (invariant 4) ----------
+
+/// Send a PUT declaring `content_length` without waiting for a huge body write to finish
+/// before reading an early `413` response (on Windows, a server returning `413` and closing
+/// the socket before draining a >1 MiB body causes `hyper`'s client write to abort with
+/// WSAECONNABORTED before it polls the response).
+async fn send_declared_put(
+    base: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    content_length: u64,
+) -> Resp {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authority = base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(authority).await.unwrap();
+    let mut req = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: {content_length}\r\nConnection: close\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut chunk = [0u8; 512];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    let text = String::from_utf8_lossy(&buf);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Resp { status, body }
+}
+
+#[tokio::test]
+async fn ac_put_enforces_1mib_cap_even_when_max_blob_bytes_is_larger() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_put_clean", "ac_put_dirty"]);
+
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        let nonce = nonce_b64();
+        let pop = sign_cas(&sk, "PUT", &path, &nonce, NOW);
+        let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+        let r = send_declared_put(&pep.addr, &path, &hdrs, 1_048_577).await;
+        assert_eq!(r.status, 413, "{path} > 1 MiB must be 413: {}", r.body);
+        assert_eq!(r.body, "too_large");
+    }
+    assert!(
+        store.seen().is_empty(),
+        "oversize /ac/ PUT must be rejected before probing backend"
+    );
+
+    // Exact 1 MiB boundary succeeds and streams through intact.
+    let exact = vec![b'b'; 1_048_576];
+    let clean_path = ac_clean_path(ADDR);
+    let r_ok = signed_req(&pep, &sk, &pk, &cred, "PUT", &clean_path, &exact).await;
+    assert_eq!(r_ok.status, 201, "exact 1 MiB AC PUT must succeed");
+    assert_eq!(store.stored(&clean_path).map(|v| v.len()), Some(1_048_576));
+}
+
+#[tokio::test]
+async fn ac_put_respects_smaller_max_blob_bytes_cap() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 16, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_put_clean", "ac_put_dirty"]);
+
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        let r = signed_req(&pep, &sk, &pk, &cred, "PUT", &path, &[b'x'; 17]).await;
+        assert_eq!(
+            r.status, 413,
+            "{path} > max_blob_bytes(16) must be 413: {}",
+            r.body
+        );
+    }
+    assert!(store.seen().is_empty());
+}
+
+#[tokio::test]
+async fn ac_put_without_content_length_is_400() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_put_clean", "ac_put_dirty"]);
+
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        let nonce = nonce_b64();
+        let pop = sign_cas(&sk, "PUT", &path, &nonce, NOW);
+        let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+        let r = send_chunked(&pep.addr, "PUT", &path, &hdrs, b"x").await;
+        assert_eq!(
+            r.status, 400,
+            "chunked PUT {path} without Content-Length must be 400: {}",
+            r.body
+        );
+    }
+    assert!(store.seen().is_empty());
+}
+
+// ---------- adversarial: Bazel backend domain separation (invariant 5) ----------
+
+#[tokio::test]
+async fn bazel_backend_domain_separates_clean_dirty_and_identities() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Bazel, None).await;
+    let (sk1, pk1) = holder();
+    let (sk2, pk2) = holder();
+    let cred1 = pep.mint(
+        &pk1,
+        &[
+            "cas_get",
+            "cas_put",
+            "ac_get",
+            "ac_put_clean",
+            "ac_put_dirty",
+        ],
+    );
+    let cred2 = pep.mint(&pk2, &["ac_get", "ac_put_dirty"]);
+
+    let want_clean = format!("/ac/{}", sha256_hex(&format!("clean:{ADDR}")));
+    let want_dirty1 = format!("/ac/{}", sha256_hex(&format!("dirty:{pk1}:{ADDR}")));
+    let want_dirty2 = format!("/ac/{}", sha256_hex(&format!("dirty:{pk2}:{ADDR}")));
+    let want_blob = format!("/cas/{ADDR}");
+    assert_ne!(want_clean, want_dirty1);
+    assert_ne!(want_clean, want_dirty2);
+    assert_ne!(want_dirty1, want_dirty2);
+
+    // Same 64-hex key written to clean, dirty(pk1), dirty(pk2), and blob — zero collision.
+    let r = signed_req(
+        &pep,
+        &sk1,
+        &pk1,
+        &cred1,
+        "PUT",
+        &ac_clean_path(ADDR),
+        b"clean",
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    let r = signed_req(
+        &pep,
+        &sk1,
+        &pk1,
+        &cred1,
+        "PUT",
+        &ac_dirty_path(&pk1, ADDR),
+        b"dirty1",
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    let r = signed_req(
+        &pep,
+        &sk2,
+        &pk2,
+        &cred2,
+        "PUT",
+        &ac_dirty_path(&pk2, ADDR),
+        b"dirty2",
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    let r = signed_req(&pep, &sk1, &pk1, &cred1, "PUT", &blob_path(ADDR), b"blob").await;
+    assert_eq!(r.status, 201);
+
+    assert_eq!(
+        store.stored(&want_clean).as_deref(),
+        Some(b"clean".as_slice())
+    );
+    assert_eq!(
+        store.stored(&want_dirty1).as_deref(),
+        Some(b"dirty1".as_slice())
+    );
+    assert_eq!(
+        store.stored(&want_dirty2).as_deref(),
+        Some(b"dirty2".as_slice())
+    );
+    assert_eq!(
+        store.stored(&want_blob).as_deref(),
+        Some(b"blob".as_slice())
+    );
+
+    // Clean write-once under Bazel style probes the hashed clean path and rejects with 409.
+    let r_dup = signed_req(
+        &pep,
+        &sk1,
+        &pk1,
+        &cred1,
+        "PUT",
+        &ac_clean_path(ADDR),
+        b"overwrite",
+    )
+    .await;
+    assert_eq!(r_dup.status, 409);
+    assert_eq!(r_dup.body, "already_exists");
+
+    // Reads return each namespace's own distinct payload.
+    assert_eq!(
+        signed_req(&pep, &sk1, &pk1, &cred1, "GET", &ac_clean_path(ADDR), b"")
+            .await
+            .body,
+        "clean"
+    );
+    assert_eq!(
+        signed_req(
+            &pep,
+            &sk1,
+            &pk1,
+            &cred1,
+            "GET",
+            &ac_dirty_path(&pk1, ADDR),
+            b""
+        )
+        .await
+        .body,
+        "dirty1"
+    );
+    assert_eq!(
+        signed_req(
+            &pep,
+            &sk2,
+            &pk2,
+            &cred2,
+            "GET",
+            &ac_dirty_path(&pk2, ADDR),
+            b""
+        )
+        .await
+        .body,
+        "dirty2"
+    );
+}
+
+// ---------- adversarial: malformed paths (404), disallowed methods (405), PoP binding ----------
+
+#[tokio::test]
+async fn ac_malformed_paths_are_404() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_get", "ac_put_clean", "ac_put_dirty"]);
+
+    let upper_addr = ADDR.to_uppercase();
+    let short_addr = &ADDR[..63];
+    let long_addr = format!("{ADDR}a");
+    let too_long_id = "a".repeat(129);
+    let upper_id = pk.to_uppercase();
+
+    let bad_paths = [
+        "/ac".to_string(),
+        "/ac/".to_string(),
+        "/ac/clean".to_string(),
+        "/ac/clean/".to_string(),
+        format!("/ac/clean/{upper_addr}"),
+        format!("/ac/clean/{short_addr}"),
+        format!("/ac/clean/{long_addr}"),
+        format!("/ac/clean/{ADDR}/extra"),
+        "/ac/dirty".to_string(),
+        "/ac/dirty/".to_string(),
+        format!("/ac/dirty/{ADDR}"),
+        format!("/ac/dirty//{ADDR}"),
+        format!("/ac/dirty/{too_long_id}/{ADDR}"),
+        format!("/ac/dirty/{upper_id}/{ADDR}"),
+        format!("/ac/dirty/{pk}/{upper_addr}"),
+        format!("/ac/dirty/{pk}/{short_addr}"),
+        format!("/ac/dirty/../clean/{ADDR}"),
+        format!("/ac/dirty/%2e%2e/{ADDR}"),
+        format!("/ac/dirty/{pk}/../{ADDR}"),
+        format!("/ac/dirty/{pk}/{ADDR}/extra"),
+        format!("/ac/other/{ADDR}"),
+    ];
+    for bad in &bad_paths {
+        let r = signed_req(&pep, &sk, &pk, &cred, "GET", bad, b"").await;
+        assert_eq!(r.status, 404, "{bad} must 404: {}", r.body);
+    }
+    assert!(store.seen().is_empty());
+}
+
+#[tokio::test]
+async fn ac_disallowed_methods_are_405() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_get", "ac_put_clean", "ac_put_dirty"]);
+
+    for path in [ac_clean_path(ADDR), ac_dirty_path(&pk, ADDR)] {
+        for method in ["DELETE", "POST", "PATCH"] {
+            let r = signed_req(&pep, &sk, &pk, &cred, method, &path, b"").await;
+            assert_eq!(r.status, 405, "{method} {path} must 405: {}", r.body);
+        }
+    }
+    assert!(store.seen().is_empty());
+}
+
+#[tokio::test]
+async fn ac_tampered_path_or_method_breaks_pop_401() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["ac_get", "ac_put_clean", "ac_put_dirty"]);
+
+    // Sign for dirty PUT, replay against clean PUT -> PoP fails 401.
+    let nonce = nonce_b64();
+    let pop = sign_cas(&sk, "PUT", &ac_dirty_path(&pk, ADDR), &nonce, NOW);
+    let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+    let r = send(
+        &pep.addr,
+        "PUT",
+        &ac_clean_path(ADDR),
+        &hdrs,
+        b"x",
+        Some("1"),
+    )
+    .await;
+    assert_eq!(r.status, 401, "dirty->clean path swap must 401: {}", r.body);
+
+    // Sign for GET, send HEAD -> PoP fails 401.
+    let nonce = nonce_b64();
+    let pop = sign_cas(&sk, "GET", &ac_clean_path(ADDR), &nonce, NOW);
+    let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+    let r = send(&pep.addr, "HEAD", &ac_clean_path(ADDR), &hdrs, b"", None).await;
+    assert_eq!(r.status, 401, "GET->HEAD method swap must 401: {}", r.body);
+    assert!(store.seen().is_empty());
 }

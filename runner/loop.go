@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -347,6 +348,11 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		r.releaseForCAS(ctx, dc, g, err)
 		return
 	}
+	models, err := r.mountModels(workdir, inv.Models)
+	if err != nil {
+		r.fail(ctx, dc, g, wire.ClassBadInput, err.Error())
+		return
+	}
 
 	// 3. Invoke the compute container. The compute is single-flight; if it is busy
 	// with another invoke (typically an abandoned run still finishing server-side),
@@ -368,8 +374,12 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		defer unlock()
 	}
 	inputs := map[string]string{}
-	for name := range inv.Inputs {
-		inputs[name] = filepath.ToSlash(filepath.Join("inputs", name))
+	for name, in := range inv.Inputs {
+		if in.Kind == artifact.KindBlob && in.Filename != "" {
+			inputs[name] = filepath.ToSlash(filepath.Join("inputs", name, in.Filename))
+		} else {
+			inputs[name] = filepath.ToSlash(filepath.Join("inputs", name))
+		}
 	}
 	for name, path := range local {
 		inputs[name] = path
@@ -389,6 +399,9 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		Inputs:     inputs,
 		OutputsDir: outputsDir,
 		DeadlineTS: deadlineTS, // zero explicitly means no execution deadline
+		Hints:      g.Job.Hints,
+		Models:     models,
+		Dirty:      isDirtyInvocation(&inv),
 		Roots:      r.cfg.Roots,
 		GPU:        g.Job.GPU,
 	})
@@ -461,6 +474,9 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 		Outputs:           outputs,
 		Metrics:           res.Metrics,
 		Runner:            artifact.RunnerInfo{Node: r.cfg.Node, Version: r.cfg.Version},
+	}
+	if trimmed := bytes.TrimSpace(res.Meta); len(trimmed) > 0 && string(trimmed) != "null" {
+		ar.Meta = trimmed
 	}
 	if ar.Metrics == nil {
 		ar.Metrics = map[string]int64{}
@@ -645,4 +661,26 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// isDirtyInvocation reports whether an invocation carries an interactive dirty
+// code overlay ("work_code" input or params._work_dirty == true), telling the
+// compute server to run in an isolated subprocess rather than a warm host.
+func isDirtyInvocation(inv *artifact.Invocation) bool {
+	if _, ok := inv.Inputs["work_code"]; ok {
+		return true
+	}
+	if len(inv.Params) == 0 {
+		return false
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal(inv.Params, &params); err != nil {
+		return false
+	}
+	raw, ok := params["_work_dirty"]
+	if !ok {
+		return false
+	}
+	var dirty bool
+	return json.Unmarshal(raw, &dirty) == nil && dirty
 }

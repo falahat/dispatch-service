@@ -43,6 +43,12 @@ const (
 	TypeBudget        = "budget"
 	TypeSweep         = "sweep"
 	TypeStats         = "stats"
+	TypeRefPut        = "ref_put"
+	TypeRefGet        = "ref_get"
+	TypeRefLs         = "ref_ls"
+	TypeRefRm         = "ref_rm"
+	TypeRefResult     = "ref_result"
+	TypeRefsResult    = "refs_result"
 	TypeOK            = "ok"
 	TypeError         = "error"
 )
@@ -129,6 +135,8 @@ type Policy struct {
 	ReleaseCap          *int                  `json:"release_cap,omitempty"`
 	GPU                 *GPUNeed              `json:"gpu,omitempty"`
 	Node                *string               `json:"node,omitempty"` // runs only on this node's runners
+	PreferNodes         []string              `json:"prefer_nodes,omitempty"`
+	MinRAMMB            *int                  `json:"min_ram_mb,omitempty"`
 }
 
 // GPUNeed is a job's GPU declaration. A job without one never receives a GPU.
@@ -189,9 +197,10 @@ type HelloOK struct {
 // Lease is the long-poll request. GPUs are the runner's GPUs that may take a
 // GPU job now; without them only jobs that declare no GPU are granted.
 type Lease struct {
-	Lanes []string     `json:"lanes"`
-	WaitS int          `json:"wait_s"`
-	GPUs  []GPUReading `json:"gpus,omitempty"`
+	Lanes     []string     `json:"lanes"`
+	WaitS     int          `json:"wait_s"`
+	GPUs      []GPUReading `json:"gpus,omitempty"`
+	RAMFreeMB *int         `json:"ram_free_mb,omitempty"`
 }
 
 // GrantJob is the job description carried in a grant.
@@ -349,6 +358,37 @@ type Approval struct {
 type Cancel struct {
 	JobID  string `json:"job_id"`
 	Reason string `json:"reason"`
+}
+
+// --- app-surface asset refs ---
+
+type RefPut struct {
+	URI       string           `json:"uri"`
+	Digest    artifact.Address `json:"digest"`
+	MediaType string           `json:"media_type,omitempty"`
+}
+
+type RefGet struct {
+	URI string `json:"uri"`
+}
+
+type RefRm struct {
+	URI string `json:"uri"`
+}
+
+type RefLs struct {
+	Prefix string `json:"prefix,omitempty"`
+}
+
+type RefEntry struct {
+	URI       string           `json:"uri"`
+	Digest    artifact.Address `json:"digest"`
+	MediaType string           `json:"media_type,omitempty"`
+	UpdatedTS int64            `json:"updated_ts"`
+}
+
+type RefsResult struct {
+	Refs []RefEntry `json:"refs"`
 }
 
 // --- shared replies ---

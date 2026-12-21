@@ -1,0 +1,201 @@
+"""Tests for the unified `work` CLI subcommands."""
+
+from __future__ import annotations
+
+import io
+import sys
+from pathlib import Path
+
+from work import LocalStore, cli
+
+
+def _write_cli_demo_pkg(root: Path) -> None:
+    pkg = root / "cli_demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "step1.py").write_text(
+        "import work\n"
+        "from work import File, stage\n"
+        "@stage(gpu='6g')\n"
+        "def prepare(raw: File[None], *, tag: str = 'v1') -> File[None]:\n"
+        "    out = work.output_dir() / 'prepared.txt'\n"
+        "    out.write_text(raw.path.read_text(encoding='utf-8') + ':' + tag, encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    (pkg / "step2.py").write_text(
+        "import work\n"
+        "from work import File, stage\n"
+        "@stage\n"
+        "def finalize(prep: File[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'final.txt'\n"
+        "    out.write_text(prep.path.read_text(encoding='utf-8').upper(), encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    (pkg / "pipe.py").write_text(
+        "from work import File, workflow\n"
+        "from cli_demo.step1 import prepare\n"
+        "from cli_demo.step2 import finalize\n"
+        "@workflow\n"
+        "def run_pipe(raw: File[None], *, tag: str = 'v1') -> File[None]:\n"
+        "    mid = prepare.run(raw, tag=tag)\n"
+        "    return finalize.run(mid)\n",
+        encoding="utf-8",
+    )
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = cli.main(argv, stdout=out, stderr=err)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_cli_plan_run_lineage_cache_explain_asset_env_lock_debug_smoke(tmp_path: Path) -> None:
+    _write_cli_demo_pkg(tmp_path)
+    cas_dir = tmp_path / "cas"
+    src_file = tmp_path / "input.txt"
+    src_file.write_text("hello", encoding="utf-8")
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        # 1. work asset put / ls / get / rm
+        rc, out, _ = _run_cli(
+            ["asset", "put", str(src_file), "ref://demo/input.txt", "--cas-dir", str(cas_dir)]
+        )
+        assert rc == 0
+        assert "Registered ref://demo/input.txt" in out
+
+        rc, out, _ = _run_cli(["asset", "ls", "demo/", "--cas-dir", str(cas_dir)])
+        assert rc == 0
+        assert "ref://demo/input.txt" in out
+
+        fetched = tmp_path / "fetched.txt"
+        rc, out, _ = _run_cli(
+            ["asset", "get", "ref://demo/input.txt", str(fetched), "--cas-dir", str(cas_dir)]
+        )
+        assert rc == 0
+        assert fetched.read_text(encoding="utf-8") == "hello"
+        assert fetched.stat().st_nlink == 1
+
+        # 2. work plan — stateless preview, MUST NOT create plan.json!
+        rc, out, _ = _run_cli(
+            [
+                "plan",
+                "cli_demo.step1:prepare",
+                "--input",
+                "raw=ref://demo/input.txt",
+                "--cas-dir",
+                str(cas_dir),
+            ]
+        )
+        assert rc == 0
+        assert "MISS" in out
+        assert not (tmp_path / "plan.json").exists()
+        assert not (Path.cwd() / "plan.json").exists()
+
+        # 3. work run --out
+        out_dir = tmp_path / "out_v1"
+        rc, out, _ = _run_cli(
+            [
+                "run",
+                "cli_demo.pipe:run_pipe",
+                "--input",
+                "raw=ref://demo/input.txt",
+                "--param",
+                "tag=v1",
+                "--out",
+                str(out_dir),
+                "--cas-dir",
+                str(cas_dir),
+            ]
+        )
+        assert rc == 0
+        final_file = out_dir / "final.txt"
+        assert final_file.read_text(encoding="utf-8") == "HELLO:V1"
+        assert final_file.stat().st_nlink == 1
+
+        # 4. work lineage <local_exported_file> recursively traces step2 -> step1!
+        rc, out, _ = _run_cli(["lineage", str(final_file), "--cas-dir", str(cas_dir)])
+        assert rc == 0
+        assert "cli_demo__step2__finalize" in out
+        assert "cli_demo__step1__prepare" in out
+
+        # 5. Edit step1.py -> work cache explain pinpoints step1.py!
+        (tmp_path / "cli_demo" / "step1.py").write_text(
+            "import work\n"
+            "from work import File, stage\n"
+            "@stage(gpu='6g')\n"
+            "def prepare(raw: File[None], *, tag: str = 'v1') -> File[None]:\n"
+            "    out = work.output_dir() / 'prepared.txt'\n"
+            "    text = raw.path.read_text(encoding='utf-8')\n"
+            "    out.write_text(text + '::' + tag, encoding='utf-8')\n"
+            "    return File.from_path(out)\n",
+            encoding="utf-8",
+        )
+        rc, out, _ = _run_cli(
+            ["cache", "explain", "cli_demo.step1:prepare", "--cas-dir", str(cas_dir)]
+        )
+        assert rc == 0
+        assert "step1.py" in out
+
+        # 6. work env lock writes env.lock.json without mutating platform.toml!
+        plat = tmp_path / "platform.toml"
+        plat_text = (
+            '[project]\nname = "demo"\ndefault_env = "pose"\n'
+            '[envs.pose]\nimage = "pose/deps"\nbase_abi = "cu130"\ncache_epoch = 1\n'
+        )
+        plat.write_text(plat_text, encoding="utf-8")
+        lock_file = tmp_path / "env.lock.json"
+        rc, out, _ = _run_cli(
+            [
+                "env",
+                "lock",
+                "pose",
+                "--digest",
+                "sha256:" + "a" * 64,
+                "--revision",
+                "abc123",
+                "--platform",
+                str(plat),
+                "--lock",
+                str(lock_file),
+            ]
+        )
+        assert rc == 0
+        assert lock_file.is_file()
+        assert plat.read_text(encoding="utf-8") == plat_text
+
+        # 7. work debug --job <id> --in-container --pdb
+        store = LocalStore(cas_dir)
+        store.record_invocation("job_test123", {"op": "cli_demo__step1__prepare", "inputs": {}})
+        rc, out, _ = _run_cli(
+            ["debug", "--job", "job_test123", "--in-container", "--pdb", "--cas-dir", str(cas_dir)]
+        )
+        assert rc == 0
+        assert "docker run" in out and "--pdb" in out
+
+        # 8. work smoke
+        rc, out, _ = _run_cli(
+            [
+                "smoke",
+                "cli_demo.step2:finalize",
+                "--input",
+                f"prep={src_file}",
+                "--cas-dir",
+                str(cas_dir),
+            ]
+        )
+        assert rc == 0
+        assert "SMOKE PASS" in out
+
+        # 9. work asset rm
+        rc, out, _ = _run_cli(["asset", "rm", "ref://demo/input.txt", "--cas-dir", str(cas_dir)])
+        assert rc == 0
+        assert "Removed" in out
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "cli_demo" or name.startswith("cli_demo."):
+                del sys.modules[name]

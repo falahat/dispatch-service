@@ -17,10 +17,12 @@ Two connection roles:
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import socket
 import threading
-from typing import Any, Iterator, Optional, cast
+from collections.abc import Iterator
+from typing import Any, Self, cast
 
 from . import frame
 
@@ -61,7 +63,7 @@ def _parse_address(address: str) -> tuple[int, Any]:
         raise ValueError(f"invalid port in address {address!r}") from e
 
 
-def _connect(address: str, timeout: Optional[float] = None) -> socket.socket:
+def _connect(address: str, timeout: float | None = None) -> socket.socket:
     """Open a connected socket. ``timeout`` (set BEFORE connect) bounds the connect and
     every subsequent read/write; ``None`` keeps the socket fully blocking."""
     family, target = _parse_address(address)
@@ -95,19 +97,19 @@ class DispatchClient:
         self,
         address: str,
         *,
-        timeout: Optional[float] = None,
+        timeout: float | None = None,
         retry_requests: bool = True,
     ):
         self._address = address
         self._timeout = timeout
         self._retry_requests = retry_requests
         self._req_lock = threading.Lock()
-        self._req_sock: Optional[socket.socket] = None
+        self._req_sock: socket.socket | None = None
         self._ids = itertools.count(1)
 
         # completions() subscription state.
         self._sub_stop = threading.Event()
-        self._sub_sock: Optional[socket.socket] = None
+        self._sub_sock: socket.socket | None = None
         self._sub_lock = threading.Lock()
 
     # --- request/reply plumbing ---
@@ -196,7 +198,7 @@ class DispatchClient:
                 "body"
             ]
 
-    def ack(self, job_id: str, disposition: str, reason: Optional[str] = None) -> None:
+    def ack(self, job_id: str, disposition: str, reason: str | None = None) -> None:
         """Drain a job from the PERSISTING inbox. ``disposition`` is
         ``"persisted"`` or ``"rejected"``. Idempotent."""
         body: dict[str, Any] = {"job_id": job_id, "disposition": disposition}
@@ -218,8 +220,8 @@ class DispatchClient:
 
     def jobs(
         self,
-        filter: Optional[dict[str, Any]] = None,
-        page: Optional[int] = None,
+        filter: dict[str, Any] | None = None,
+        page: int | None = None,
     ) -> dict[str, Any]:
         """Read the job view. ``filter`` may carry ``state``/``lane``/
         ``job_key_prefix``; ``page`` is an integer offset. Returns
@@ -266,7 +268,7 @@ class DispatchClient:
         """Run the timer pass on demand; returns the sweep summary."""
         return self._request("sweep", {})["body"]
 
-    def stats(self, window_s: Optional[int] = None) -> dict[str, Any]:
+    def stats(self, window_s: int | None = None) -> dict[str, Any]:
         """Return the drain-health snapshot: job counts by (lane, state), settled
         attempt outcomes over the trailing window (server default 15m), the grouped
         recent failure reasons, and the oldest-QUEUED age in seconds. Read-only —
@@ -279,6 +281,26 @@ class DispatchClient:
         for key in ("jobs", "attempts", "recent_failures"):
             view[key] = view.get(key) or []
         return view
+
+    def ref_put(self, uri: str, digest: str, media_type: str = "") -> None:
+        """Bind a human-friendly ref URI to a CAS digest."""
+        body: dict[str, Any] = {"uri": uri, "digest": digest}
+        if media_type:
+            body["media_type"] = media_type
+        self._request("ref_put", body)
+
+    def ref_get(self, uri: str) -> dict[str, Any]:
+        """Resolve a ref URI to its current entry (uri, digest, media_type?, updated_ts)."""
+        return self._request("ref_get", {"uri": uri})["body"]
+
+    def ref_ls(self, prefix: str = "") -> list[dict[str, Any]]:
+        """List refs matching ``prefix`` (or all refs when empty)."""
+        body: dict[str, Any] = {"prefix": prefix} if prefix else {}
+        return cast(list[dict[str, Any]], self._request("ref_ls", body)["body"].get("refs") or [])
+
+    def ref_rm(self, uri: str) -> None:
+        """Delete a ref binding by URI."""
+        self._request("ref_rm", {"uri": uri})
 
     # --- subscription ---
 
@@ -344,10 +366,8 @@ class DispatchClient:
                 with self._sub_lock:
                     if self._sub_sock is sock:
                         self._sub_sock = None
-                try:
+                with contextlib.suppress(OSError):
                     sock.close()
-                except OSError:
-                    pass
 
     def stop_completions(self) -> None:
         """Signal :meth:`completions` to stop and close its connection.
@@ -358,14 +378,10 @@ class DispatchClient:
         self._sub_stop.set()
         with self._sub_lock:
             if self._sub_sock is not None:
-                try:
+                with contextlib.suppress(OSError):
                     self._sub_sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
+                with contextlib.suppress(OSError):
                     self._sub_sock.close()
-                except OSError:
-                    pass
                 self._sub_sock = None
 
     def close(self) -> None:
@@ -374,8 +390,8 @@ class DispatchClient:
         with self._req_lock:
             self._drop_req_sock()
 
-    def __enter__(self) -> "DispatchClient":
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()

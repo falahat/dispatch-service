@@ -70,11 +70,6 @@ func (d *Dispatcher) Enqueue(req wire.Enqueue) (wire.EnqueueResult, *wire.Error)
 				return errAbortBatch
 			}
 
-			if cost > 0 && d.laneRate(ej.Lane) > 0 {
-				budgetErr = &wire.Error{Code: wire.CodeInvalid, Message: fmt.Sprintf("enqueue: lane %q is metered by wall time; it takes no cost_estimate_usd", ej.Lane)}
-				return errAbortBatch
-			}
-
 			state := "QUEUED"
 			if cost > 0 {
 				ok, err := reserveBudget(tx, cost)
@@ -178,6 +173,17 @@ func validatePolicy(p *wire.Policy) error {
 			return err
 		}
 	}
+	if len(p.PreferNodes) > 8 {
+		return errors.New("enqueue: at most 8 prefer_nodes allowed")
+	}
+	for _, n := range p.PreferNodes {
+		if err := validateNode(n); err != nil {
+			return errors.New("enqueue: invalid policy.prefer_nodes entry")
+		}
+	}
+	if p.MinRAMMB != nil && (*p.MinRAMMB < 1 || *p.MinRAMMB > 4194304) {
+		return errors.New("enqueue: min_ram_mb out of range")
+	}
 	if p.GPU != nil {
 		return validateGPUNeed(p.GPU)
 	}
@@ -206,17 +212,22 @@ func insertJob(tx *sql.Tx, jobID string, ej wire.EnqueueJob, pol ResolvedPolicy,
 		b, _ := json.Marshal(pol.ErrorClassOverrides)
 		overrides = string(b)
 	}
+	preferNodes := ""
+	if len(pol.PreferNodes) > 0 {
+		b, _ := json.Marshal(pol.PreferNodes)
+		preferNodes = string(b)
+	}
 	// attempt starts at 1: it is the current try number (states.json increments
 	// it on fail/lease_expired, never at claim), so a job has had `attempt`
 	// tries and max_attempts caps them.
 	_, err := tx.Exec(
 		`INSERT INTO jobs(job_id, job_key, lane, invocation_address, state, attempt, release_count,
 			priority, max_attempts, backoff_class, release_cap, expected_wall_s, error_class_overrides,
-			cost_cents, next_attempt_at, created_ts, updated_ts)
-		 VALUES(?,?,?,?,?,1,0,?,?,?,?,?,?,?,?,?,?)`,
+			min_ram_mb, prefer_nodes_json, cost_cents, next_attempt_at, created_ts, updated_ts)
+		 VALUES(?,?,?,?,?,1,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		jobID, ej.JobKey, ej.Lane, string(ej.InvocationAddress), state,
 		pol.Priority, pol.MaxAttempts, string(pol.BackoffClass), pol.ReleaseCap, pol.ExpectedWallS, overrides,
-		int64(cost), now, now, now)
+		pol.MinRAMMB, preferNodes, int64(cost), now, now, now)
 	return err
 }
 

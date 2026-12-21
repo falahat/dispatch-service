@@ -15,7 +15,7 @@ domain socket or loopback TCP.
 from .client import DispatchClient, DispatchError
 from .frame import CONTRACT_VERSION, FrameError
 
-__all__ = ["DispatchClient", "DispatchError", "FrameError", "CONTRACT_VERSION"]
+__all__ = ["CONTRACT_VERSION", "DispatchClient", "DispatchError", "FrameError"]
 
 # The CAS client (dispatch_client.cas) is imported explicitly by consumers that
 # need it — it carries the one non-stdlib dependency (PyNaCl for PoP signing):

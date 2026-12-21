@@ -10,7 +10,7 @@ the AWS Lambda Runtime API.
 1. **Serve HTTP/1.1 on `INVOKE_ADDR`** (env; a UDS path like `/sock/invoke.sock`, or
    `host:port` on the pair's private network) with exactly two endpoints:
 
-   **`GET /healthz`** → `200 {"ready": true, "op": "transcribe", "op_version": 2}`
+   **`GET /healthz`** → `200 {"ready": true, "op": "transcribe", "op_version": 2, "gpu"?: "...", "vram_free_mb"?: 8192, "vram_reclaimable_mb"?: 3072}`
    once models/resources are loaded. Anything else = not ready. This is the container's
    readiness probe AND what the runner polls at boot and before each lease.
 
@@ -20,13 +20,16 @@ the AWS Lambda Runtime API.
      "job_id": "j_…",
      "invocation": { …verbatim invocation/v0… },
      "workdir": "/work/attempt-…/j_…",    // both containers see the same volume
-     "inputs":  { "audio": "inputs/audio" },        // relative to workdir, laid out by the runner; a local input: its absolute path
+     "inputs":  { "audio": "inputs/audio/ep42.mp3" }, // relative to workdir, laid out by the runner; a local input: its absolute path
      "outputs_dir": "outputs",                       // write results under workdir/outputs/
      "deadline_ts": 1789999999000,
-     "roots": { "runs": "/srv/runs" }                // the runner's roots, present when it has any
+     "roots": { "runs": "/srv/runs" },               // the runner's roots, present when it has any
+     "hints": { "batch_scale": "0.5" },              // optional sizing feedback forwarded from the grant (contract 0.11)
+     "models": { "moge2/moge-2-vitl-normal.pt": "models/moge2/moge-2-vitl-normal.pt" }, // optional declared models mounted RO
+     "dirty": false                                  // true when running a --dirty code overlay (forces isolated subprocess)
    }
    ```
-   Success → `200 {"outputs": {"transcript": "outputs/transcript.json", "frames": "outputs/frames"}, "metrics": {…}}`
+   Success → `200 {"outputs": {"transcript": "outputs/transcript.json", "frames": "outputs/frames"}, "metrics": {…}, "meta"?: {…}}`
    (paths relative to workdir, each under `outputs/`; a path naming a folder publishes
    that folder's files as one output; `{"root": …, "path": …}` names a local output under
    one of the runner's roots, written where `roots` says that root lies; integer metrics). A

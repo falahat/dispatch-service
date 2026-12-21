@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dispatch-client"
-version = "0.10.0"
-description = "Python client for the dispatch-service app surface (wire contract v0.10) + the PEP's CAS surface."
+version = "0.11.0"
+description = "Python client for the dispatch-service app surface (wire contract v0.11) + the PEP's CAS surface."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -26,3 +26,10 @@ packages = ["dispatch_client"]
 
 [tool.black]
 line-length = 100 # match easy-podcast / antibody so cross-repo style stays uniform
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"]

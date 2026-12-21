@@ -12,6 +12,11 @@ stream-verify PUTs itself; blobs are content-addressed, so no migration.)
 | `GET /blobs/sha256/<hex>` | stream the blob or `404`. Consumers MUST verify-on-read regardless (trust lives in the address, not the store). |
 | `HEAD /blobs/sha256/<hex>` | existence + `Content-Length`; used by manifest-aware fetch planning. |
 | `PUT /blobs/sha256/<hex>` | body = the bytes. `Content-Length` REQUIRED. Streamed to a temp object, hashed en route; hash ≠ claimed address → `400 hash_mismatch`, temp discarded (a partial or failed upload is never readable). Existing address → `200` (idempotent no-op). New → `201`. |
+| `GET /ac/clean/<hex>` | fetch an immutable clean Action Cache JSON entry or `404`. Advisory only: clients MUST invalidate/recompute if a referenced CAS blob was evicted. |
+| `HEAD /ac/clean/<hex>` | existence probe for a clean Action Cache entry. |
+| `PUT /ac/clean/<hex>` | write-once clean Action Cache entry (`Content-Length` REQUIRED, capped at `min(max_blob_bytes, 1 MiB)`). If the key already exists (`HEAD` = `200`), the PEP rejects with `409 already_exists` (no silent overwrites). Requires `right("ac_put_clean")`. |
+| `GET/HEAD /ac/dirty/<id>/<hex>` | fetch/probe a dirty working-tree Action Cache entry scoped to `<id>` (lowercase hex identity `^[0-9a-f]{1,128}$`). Requires `right("ac_get")`. |
+| `PUT /ac/dirty/<id>/<hex>` | store a dirty Action Cache entry (capped at `min(max_blob_bytes, 1 MiB)`). Requires `right("ac_put_dirty")` with `<id> == verified_identity` (or `right("ac_put_clean")`). |
 | *(no LIST, no DELETE on this surface)* | enumeration and deletion are admin/GC-only. A GET requires knowing the exact 256-bit name. |
 
 Errors: `401 unauthenticated · 403 forbidden · 404 not_found · 400 hash_mismatch ·
@@ -26,9 +31,17 @@ it. The body may then take as long as it needs.
 - Biscuit + PoP; canonical string `cas/v0 <METHOD> /blobs/sha256/<hex> <nonce> <ts>` —
   note the address in the path IS the content commitment for PUT, so the signature binds
   the bytes without hashing twice.
-- Rights: `right("cas_get")` for GET/HEAD, `right("cas_put")` for PUT. Per-identity
+- Rights: `right("cas_get")` for blob GET/HEAD, `right("cas_put")` for blob PUT; `right("ac_get")` for `/ac/*` GET/HEAD, `right("ac_put_clean")` for `/ac/clean/*` PUT (write-once), `right("ac_put_dirty")` for `/ac/dirty/<self>/*` PUT. Per-identity
   policy: `max_blob_bytes` (per lane class), rolling byte + request quotas. Denials are
   logged as first-class outcomes.
+- **Runners NEVER access `/ac/*` (contract 0.11):** any credential whose authority block
+  grants `right("lease")` (or whose authority rights cannot be read) is unconditionally
+  denied `403 forbidden` on every `/ac/*` path (`GET`, `HEAD`, `PUT`). This preserves the
+  `LeaseBook` digest-as-capability boundary and prevents untrusted compute or workers from
+  poisoning clean Action Cache entries.
+- **Backend `/ac/` domain separation (`bazel-remote`):** under `BackendStyle::Bazel`, the
+  PEP hashes `/ac/clean/<hex>` to `/ac/<sha256("clean:" + hex)>` and `/ac/dirty/<id>/<hex>`
+  to `/ac/<sha256("dirty:" + id + ":" + hex)>` so clean and dirty namespaces cannot collide.
 - **Per-lease narrowing (contract 0.4):** a credential whose authority grants
   `right("lease")` (a runner's) may GET only the blobs of a job it holds a live lease on: the
   invocation, each input, and each file of a `manifest` input. It may HEAD or PUT only while

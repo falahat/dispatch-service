@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   error_class_overrides TEXT NOT NULL DEFAULT '{}',
   cost_cents            INTEGER NOT NULL DEFAULT 0,
   metered_cents         INTEGER NOT NULL DEFAULT 0,
+  min_ram_mb            INTEGER NOT NULL DEFAULT 0,
+  prefer_nodes_json     TEXT NOT NULL DEFAULT '',
   next_attempt_at       INTEGER NOT NULL DEFAULT 0,
   batch_scale           TEXT NOT NULL DEFAULT '',
   lease_id              TEXT,
@@ -181,20 +183,38 @@ CREATE TABLE IF NOT EXISTS approvals (
   action  TEXT NOT NULL,   -- approve | reject
   ts      INTEGER NOT NULL
 );
+
+-- Named asset refs mapping human-friendly URIs to CAS digests.
+CREATE TABLE IF NOT EXISTS refs (
+  uri        TEXT PRIMARY KEY,
+  digest     TEXT NOT NULL,
+  media_type TEXT NOT NULL DEFAULT '',
+  updated_ts INTEGER NOT NULL
+);
 `
 
 func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
 	}
-	// Databases made before metering lack the column (CREATE IF NOT EXISTS skips them).
-	var have int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name='metered_cents'`).Scan(&have); err != nil {
-		return fmt.Errorf("store: migrate: %w", err)
-	}
-	if have == 0 {
-		if _, err := s.db.Exec(`ALTER TABLE jobs ADD COLUMN metered_cents INTEGER NOT NULL DEFAULT 0`); err != nil {
+	// Databases created on older versions may lack newer columns on jobs
+	// (CREATE TABLE IF NOT EXISTS leaves existing tables untouched).
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"metered_cents", `ALTER TABLE jobs ADD COLUMN metered_cents INTEGER NOT NULL DEFAULT 0`},
+		{"min_ram_mb", `ALTER TABLE jobs ADD COLUMN min_ram_mb INTEGER NOT NULL DEFAULT 0`},
+		{"prefer_nodes_json", `ALTER TABLE jobs ADD COLUMN prefer_nodes_json TEXT NOT NULL DEFAULT ''`},
+	} {
+		var have int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name=?`, col.name).Scan(&have); err != nil {
 			return fmt.Errorf("store: migrate: %w", err)
+		}
+		if have == 0 {
+			if _, err := s.db.Exec(col.ddl); err != nil {
+				return fmt.Errorf("store: migrate: %w", err)
+			}
 		}
 	}
 	// Ensure the singleton budget row exists.
@@ -255,7 +275,7 @@ type Job struct {
 
 const jobColumns = `job_id, job_key, lane, invocation_address, state, attempt, release_count,
   priority, max_attempts, backoff_class, release_cap, expected_wall_s, error_class_overrides,
-  cost_cents, next_attempt_at, batch_scale, lease_id, lease_deadline_ts, lease_runner_id,
+  min_ram_mb, prefer_nodes_json, cost_cents, next_attempt_at, batch_scale, lease_id, lease_deadline_ts, lease_runner_id,
   result_json, result_attempt, completed_ts, reason, cancel_requested, created_ts, updated_ts`
 
 // scanner abstracts *sql.Row and *sql.Rows.
@@ -266,17 +286,17 @@ type scanner interface {
 func scanJob(sc scanner) (Job, error) {
 	var j Job
 	var (
-		priority, maxAttempts, releaseCap, expectedWallS int
-		backoffClass, overridesJSON                      string
-		costCents, nextAttemptAt                         int64
-		leaseID, leaseRunnerID, resultJSON, reason       sql.NullString
-		leaseDeadline, resultAttempt, completedTS        sql.NullInt64
-		cancel                                           int
+		priority, maxAttempts, releaseCap, expectedWallS, minRAMMB int
+		backoffClass, overridesJSON, preferNodesJSON               string
+		costCents, nextAttemptAt                                   int64
+		leaseID, leaseRunnerID, resultJSON, reason                 sql.NullString
+		leaseDeadline, resultAttempt, completedTS                  sql.NullInt64
+		cancel                                                     int
 	)
 	err := sc.Scan(
 		&j.JobID, &j.JobKey, &j.Lane, &j.InvocationAddress, &j.State, &j.Attempt, &j.ReleaseCount,
 		&priority, &maxAttempts, &backoffClass, &releaseCap, &expectedWallS, &overridesJSON,
-		&costCents, &nextAttemptAt, &j.BatchScale, &leaseID, &leaseDeadline, &leaseRunnerID,
+		&minRAMMB, &preferNodesJSON, &costCents, &nextAttemptAt, &j.BatchScale, &leaseID, &leaseDeadline, &leaseRunnerID,
 		&resultJSON, &resultAttempt, &completedTS, &reason, &cancel, &j.CreatedTS, &j.UpdatedTS,
 	)
 	if err != nil {
@@ -288,11 +308,18 @@ func scanJob(sc scanner) (Job, error) {
 		Priority:      priority,
 		ReleaseCap:    releaseCap,
 		ExpectedWallS: expectedWallS,
+		MinRAMMB:      minRAMMB,
 	}
 	if overridesJSON != "" && overridesJSON != "{}" {
 		m := map[wire.ErrorClass]string{}
 		if err := json.Unmarshal([]byte(overridesJSON), &m); err == nil {
 			j.Policy.ErrorClassOverrides = m
+		}
+	}
+	if preferNodesJSON != "" {
+		var nodes []string
+		if err := json.Unmarshal([]byte(preferNodesJSON), &nodes); err == nil && len(nodes) > 0 {
+			j.Policy.PreferNodes = nodes
 		}
 	}
 	j.CostCents = Money(costCents)

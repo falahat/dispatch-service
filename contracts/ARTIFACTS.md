@@ -27,13 +27,15 @@ grant. The compute container receives it verbatim.
   "op_version": 2,               // integer; bump on any semantic change to the op
   "params": { ... },             // arbitrary JSON object, canonicalization rules below
   "inputs": {                    // name -> input; names [a-z0-9_]{1,64}, ≤ 64 entries
-    "audio":  { "address": "sha256:…", "kind": "blob" },
+    "audio":  { "address": "sha256:…", "kind": "blob", "filename": "ep42.mp3" },
     "corpus": { "address": "sha256:…", "kind": "manifest" }
-  }
+  },
+  "models": ["moge2/moge-2-vitl-normal.pt"]  // optional declared model mount paths (≤ 32)
 }
 ```
 
-- `kind: "blob"` → the runner fetches one blob to `inputs/<name>`.
+- `kind: "blob"` → the runner fetches one blob to `inputs/<name>` (or `inputs/<name>/<filename>` when optional `filename` is set, preserving extensions like `.pdb`/`.mov` while excluding `filename` from the content digest).
+- `models` (optional, contract 0.11) → when the runner is configured with `--models-root DIR`, it exposes **only** these declared relative paths under `workdir/models/<mount_path>` (never exposing the entire models directory to compute).
 - `kind: "manifest"` → the runner fetches the manifest, then every listed entry into
   `inputs/<name>/<entry.path>`, verifying each. Incremental by construction: entries the
   runner already holds (same address) need no transfer.
@@ -102,6 +104,7 @@ The runner's `complete` payload — **addresses and numbers only, never domain b
     "frames":     { "address": "sha256:…", "size": 9120, "kind": "manifest" }
   },
   "metrics": { "wall_s": 512, "work_units": 3600, "peak_vram_mb": 9800 },  // integers only
+  "meta":    { "num_views": 142 },                                          // optional bounded sizing metadata (≤ 4 KiB)
   "runner":  { "node": "desktop-ai", "version": "runner/0.1.0" }
 }
 ```

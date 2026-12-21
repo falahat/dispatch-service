@@ -23,7 +23,7 @@ use crate::revocation::RevocationStore;
 // the rule it lands in. (biscuit's compile-time macros are off: their proc-macro crate is
 // unmaintained.)
 use biscuit_auth::builder::{fact, int, string, BlockBuilder};
-use biscuit_auth::error::{FailedCheck, Logic, Token as BiscuitError};
+use biscuit_auth::error::{FailedCheck, Logic, MatchedPolicy, Token as BiscuitError};
 use biscuit_auth::{AuthorizerLimits, Biscuit, KeyPair, PublicKey};
 
 /// Wall-clock backstop for the Datalog authorize. biscuit measures `max_time` as `Instant`
@@ -135,11 +135,24 @@ pub fn authority_rights(token_b64: &str, root_pub: &PublicKey) -> Option<Vec<Str
 /// refusal for one reason from a refusal for another. A block's rule is its writer's text,
 /// and biscuit prints its strings as they are, so the reason is made printable: the holder
 /// of a credential writes the checks it appends, and a runner names the lanes it asks for.
-fn refusal(e: &BiscuitError, right: &str) -> String {
+fn refusal(e: &BiscuitError, accepted_rights: &[&str]) -> String {
     let why = match e {
         BiscuitError::FailedLogic(Logic::NoMatchingPolicy { checks }) if checks.is_empty() => {
-            format!("right {right:?} not granted")
+            if accepted_rights.len() == 1 {
+                format!("right {:?} not granted", accepted_rights[0])
+            } else {
+                let joined = accepted_rights
+                    .iter()
+                    .map(|r| format!("{r:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                format!("right {joined} not granted")
+            }
         }
+        BiscuitError::FailedLogic(Logic::Unauthorized {
+            policy: MatchedPolicy::Deny(_),
+            checks,
+        }) if checks.is_empty() => "runner credential forbidden on /ac/".to_string(),
         BiscuitError::FailedLogic(
             Logic::Unauthorized { checks, .. } | Logic::NoMatchingPolicy { checks },
         ) if !checks.is_empty() => checks
@@ -231,6 +244,7 @@ pub fn verify(
         replay_id: req.nonce_b64.clone(),
         ts_ms: req.ts_ms,
     };
+    let accepted = req.op.accepted_rights(&proven.pubkey_hex);
     authorize_request(
         root_pub,
         nonces,
@@ -238,6 +252,8 @@ pub fn verify(
         now_ms,
         &req.biscuit_b64,
         req.op.required_right(),
+        &accepted,
+        req.op.is_ac(),
         &req.required_lanes,
         req.address_hex.as_deref(),
         &proven,
@@ -285,6 +301,8 @@ pub fn verify_http_dpop(
         now_ms,
         &req.biscuit_b64,
         &req.right,
+        &[req.right.as_str()],
+        false,
         &[],
         None,
         &proven,
@@ -303,7 +321,9 @@ fn authorize_request(
     revocations: &RevocationStore,
     now_ms: i64,
     biscuit_b64: &str,
-    right: &str,
+    operation: &str,
+    accepted_rights: &[&str],
+    deny_lease: bool,
     required_lanes: &[String],
     address_hex: Option<&str>,
     proven: &ProvenIdentity,
@@ -340,7 +360,7 @@ fn authorize_request(
         .add_fact(fact("presented_pubkey", &[string(&proven.pubkey_hex)]))
         .map_err(denied)?;
     authorizer
-        .add_fact(fact("operation", &[string(right)]))
+        .add_fact(fact("operation", &[string(operation)]))
         .map_err(denied)?;
     authorizer
         .add_fact(fact("now", &[int(now_ms)]))
@@ -360,10 +380,19 @@ fn authorize_request(
             .add_check(policy::lane_granted(lane)?)
             .map_err(internal)?;
     }
-    // The credential must grant the required right.
-    authorizer
-        .add_policy(policy::right_granted(right)?)
-        .map_err(internal)?;
+    // Runners (`right("lease")`) never access `/ac/*`. Added before any `allow`
+    // policy so even an over-privileged runner carrying `ac_*` rights is refused.
+    if deny_lease {
+        authorizer
+            .add_policy(policy::deny_lease()?)
+            .map_err(internal)?;
+    }
+    // The credential must grant at least one accepted right.
+    for right in accepted_rights {
+        authorizer
+            .add_policy(policy::right_granted(right)?)
+            .map_err(internal)?;
+    }
     // The DoS guard is DETERMINISTIC (facts/iterations), never the clock. A real credential is
     // tiny — a pubkey fact, a few rights and lanes, and the checks added above — so these
     // ceilings sit far above anything legitimate and far below what a fact-generating
@@ -378,7 +407,7 @@ fn authorize_request(
     });
     authorizer
         .authorize()
-        .map_err(|e| AuthError::Denied(refusal(&e, right)))?;
+        .map_err(|e| AuthError::Denied(refusal(&e, accepted_rights)))?;
 
     // 3. Freshness (+ single-use, if required) — only after the request
     //    authenticates, so unauthenticated traffic can never pollute the store.

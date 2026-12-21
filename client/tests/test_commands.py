@@ -1,10 +1,8 @@
 """The standard network dispatcher and runner execute an installed command."""
 
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
@@ -12,6 +10,8 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from dispatch_client import DispatchClient
 
@@ -107,15 +107,15 @@ class CommandWorkers(unittest.TestCase):
                         "-secrets",
                         str(root / "issuer.json"),
                     ]
-                    root_key = subprocess.check_output(signer + ["pubkey"], text=True).strip()
+                    root_key = subprocess.check_output([*signer, "pubkey"], text=True).strip()
                     credential = root / "worker.json"
                     public = subprocess.check_output(
                         [os.environ["RUNNER_BIN"], "keygen", "--out", str(credential)],
                         text=True,
                     ).strip()
                     capability = subprocess.check_output(
-                        signer
-                        + [
+                        [
+                            *signer,
                             "enroll",
                             "--pubkey",
                             public,
@@ -145,12 +145,25 @@ class CommandWorkers(unittest.TestCase):
                         text=True,
                     ).strip()
                     subprocess.run(
-                        [os.environ["RUNNER_BIN"], "seal", "--cred", str(application)]
-                        + ["--biscuit-file", "-"],
+                        [
+                            os.environ["RUNNER_BIN"],
+                            "seal",
+                            "--cred",
+                            str(application),
+                            "--biscuit-file",
+                            "-",
+                        ],
                         input=subprocess.check_output(
-                            signer
-                            + ["enroll", "--pubkey", public, "--rights", "cas_get,cas_put"]
-                            + ["--lanes", "build"]
+                            [
+                                *signer,
+                                "enroll",
+                                "--pubkey",
+                                public,
+                                "--rights",
+                                "cas_get,cas_put",
+                                "--lanes",
+                                "build",
+                            ]
                         ),
                         check=True,
                     )
@@ -192,11 +205,11 @@ class CommandWorkers(unittest.TestCase):
                         str(application),
                     ]
                     uploaded = subprocess.check_output(
-                        cas + ["put", str(script)], text=True
+                        [*cas, "put", str(script)], text=True
                     ).strip()
                     subprocess.run(
-                        cas
-                        + [
+                        [
+                            *cas,
                             "--max-bytes",
                             str(script.stat().st_size),
                             "get",
@@ -276,9 +289,12 @@ class CommandWorkers(unittest.TestCase):
                                         )[0]["job_id"]
                                         drained = []
 
-                                        def drain():
-                                            client.drain(identity)
-                                            drained.append(True)
+                                        def drain(
+                                            runner_id: str = identity,
+                                            done: list[bool] = drained,
+                                        ) -> None:
+                                            client.drain(runner_id)
+                                            done.append(True)
 
                                         drain_thread = threading.Thread(target=drain)
                                         drain_thread.start()
@@ -293,9 +309,9 @@ class CommandWorkers(unittest.TestCase):
                                         pending = client.enqueue([waiting])[0]["job_id"]
                                         held: list[bool] = []
 
-                                        def hold() -> None:
+                                        def hold(done: list[bool] = held) -> None:
                                             client.hold("native-node", "fixture")
-                                            held.append(True)
+                                            done.append(True)
 
                                         hold_thread = threading.Thread(target=hold)
                                         hold_thread.start()

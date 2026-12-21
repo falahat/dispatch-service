@@ -617,6 +617,20 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
             for e in tl
         )
 
+    def _wait_for_job(self, job_id: str) -> dict[str, Any]:
+        """Wait until runner finishes (including PERSISTING on wait_for_executor=true planes)."""
+        logs_fn = getattr(self.plane_client, "logs", None)
+        job_fn = getattr(self.plane_client, "job", None)
+        if callable(logs_fn) and callable(job_fn):
+            after = 0
+            while True:
+                page = logs_fn(job_id, after=after, wait=True)
+                after = int(page.get("next_offset", after))
+                if page.get("done"):
+                    break
+            return dict(job_fn(job_id))
+        return dict(self.plane_client.wait(job_id))
+
     def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
         prep = self._prepare(stage, args, kwargs)
         if (hit := self._lookup_with_prov(stage, prep)) is not None:
@@ -638,7 +652,7 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
         job_id, _, _, inv_addr = self._enqueue_job(
             stage, prep, job_key=job_key, budget_usd=self.budget_usd, cost_estimate_usd=None
         )
-        view = self.plane_client.wait(job_id)
+        view = self._wait_for_job(job_id)
 
         if self._is_cas_miss_view(view):
             rec_args, rec_kwargs, recovered, recomputed = list(args), dict(kwargs), False, {}

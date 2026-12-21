@@ -876,6 +876,7 @@ def test_real_dispatcherd_remote_store_and_executor(tmp_path: Path) -> None:
         f'db_path = "{(tmp_path / "dispatch.db").as_posix()}"\n'
         f'runner_listen = "{runner_addr}"\n'
         f'app_listen = "{app_addr}"\n'
+        "wait_for_executor = true\n"
         "lease_ttl_s = 60\n"
         "sweep_interval_s = 1\n"
         "[budget]\n"

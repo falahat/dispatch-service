@@ -24,6 +24,7 @@ from .config import (
     load_platform_config,
     write_env_lock,
 )
+from .cost import DEFAULT_LINK_PROFILES, LinkProfile, StageEstimate, decide_fetch_vs_recompute
 from .executor import (
     DispatchPlaneExecutor,
     LocalInProcExecutor,
@@ -35,7 +36,7 @@ from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import load_models_lock, sync_models
 from .stage import Stage, Workflow, collect_output_handles, use_executor
 from .store import LocalStore, RemoteStore, Store
-from .types import ArtifactRef, Dir, File, validate_digest
+from .types import ActionRecord, ArtifactRef, Dir, File, validate_digest
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
 
@@ -304,11 +305,14 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         stdout.write(f"  workflow {getattr(target, 'name', args.target)} (dynamic DAG)\n")
         return 0
     miss_reasons: list[str] = []
+    rec: ActionRecord | None = None
+    chosen: TargetSpec | None = None
+    link: LinkProfile = DEFAULT_LINK_PROFILES["local"]
     if not args.local:
         with _open_remote_runtime(args, stderr) as (rstore, rex):
             kw = _parse_call_kwargs(args, rstore)
             prep = rex._prepare(target, (), kw)
-            hit = rex._lookup_with_prov(target, prep)
+            rec = rex._check_hit(prep)
             res = target.resolve_resources(target.bind_arguments(**kw))
             try:
                 chosen = select_target(
@@ -317,7 +321,10 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
             except Exception as exc:
                 tgt = f"UNAVAILABLE ({exc})"
-            if hit is None and args.explain_miss:
+            link = DEFAULT_LINK_PROFILES[
+                "wan" if (chosen is not None and chosen.tier == "cloud") else "lan"
+            ]
+            if rec is None and args.explain_miss:
                 miss_reasons = _plan_miss_reasons(rstore, target.op, prep.components)
     else:
         store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
@@ -328,7 +335,7 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             models_root=_resolve_models_root(args),
         )
         prep = lex._prepare(target, (), kw)
-        hit = lex._lookup_with_prov(target, prep)
+        rec = lex._check_hit(prep)
         res = target.resolve_resources(target.bind_arguments(**kw))
         try:
             chosen = select_target(
@@ -338,13 +345,12 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
         except Exception as exc:
             tgt = f"UNAVAILABLE ({exc})"
-        if hit is None and args.explain_miss:
+        link = DEFAULT_LINK_PROFILES[
+            "cloud_same_region" if store.backing_dir is not None else "local"
+        ]
+        if rec is None and args.explain_miss:
             miss_reasons = _plan_miss_reasons(store, target.op, prep.components)
-    cache_note = (
-        f"HIT (saved {hit[1].wall_s:.2f}s from {hit[1].runner_node})"
-        if hit is not None
-        else "MISS"
-    )
+    cache_note = _format_plan_cache_note(rec, chosen, link)
     stdout.write(
         f"  {target.op:<32} {cache_note:<34} "
         f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
@@ -352,6 +358,23 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     for reason in miss_reasons:
         stdout.write(f"    miss: {reason}\n")
     return 0
+
+
+def _format_plan_cache_note(
+    rec: ActionRecord | None, chosen: TargetSpec | None, link: LinkProfile
+) -> str:
+    if rec is None:
+        return "MISS"
+    cost_hr = chosen.cost_usd_per_hour if chosen is not None else Decimal("0.00")
+    est = StageEstimate.from_action_record(rec, cost_usd_per_hour=cost_hr)
+    dec = decide_fetch_vs_recompute(est, link)
+    if rec.provenance.wall_s > 0.0 and dec.action == "recompute":
+        return f"RECOMPUTE ({dec.reason})"
+    action_label = "fetch" if (rec.provenance.wall_s <= 0.0 and dec.chosen_usd == 0) else dec.action
+    return (
+        f"HIT (saved {rec.provenance.wall_s:.2f}s from {rec.provenance.runner_node}; "
+        f"{dec.reason} -> {action_label})"
+    )
 
 
 def _plan_miss_reasons(

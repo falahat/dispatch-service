@@ -42,6 +42,8 @@ it. The body may then take as long as it needs.
 - **Backend `/ac/` domain separation (`bazel-remote`):** under `BackendStyle::Bazel`, the
   PEP hashes `/ac/clean/<hex>` to `/ac/<sha256("clean:" + hex)>` and `/ac/dirty/<id>/<hex>`
   to `/ac/<sha256("dirty:" + id + ":" + hex)>` so clean and dirty namespaces cannot collide.
+  Configure `bazel-remote` with `--disable_http_ac_validation` because v0.11 Action Cache
+  values are JSON (`ActionResult`), not Bazel REAPI protobuf messages.
 - **Per-lease narrowing (contract 0.4):** a credential whose authority grants
   `right("lease")` (a runner's) may GET only the blobs of a job it holds a live lease on: the
   invocation, each input, and each file of a `manifest` input. It may HEAD or PUT only while

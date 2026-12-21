@@ -268,7 +268,7 @@ func TestInputFilenameAndModelsAndMetaValidate(t *testing.T) {
 	if err := tooMany.Validate(); err == nil {
 		t.Error("33 models accepted")
 	}
-	for _, badModel := range []string{"", "../escape", "/abs/model", `win\model`, "a/\x01b"} {
+	for _, badModel := range []string{"", ".", "a/./b", "a//b", "a/", "../escape", "/abs/model", `win\model`, "a/\x01b"} {
 		bad := inv
 		bad.Models = []string{badModel}
 		if err := bad.Validate(); err == nil {

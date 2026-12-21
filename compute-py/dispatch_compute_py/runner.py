@@ -13,9 +13,11 @@ Every invocation runs in a fresh child process:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,8 @@ from .protocol import (
     OomError,
     TimeoutError_,
 )
+
+_MAX_RESPONSE_BYTES = 16 << 20  # 16 MiB cap on worker JSON response file
 
 
 def build_worker_env(*, dirty: bool, code_dir: Path | None) -> dict[str, str]:
@@ -153,25 +157,52 @@ class SubprocessRunner:
                 start_new_session=(os.name != "nt"),
             )
             try:
-                _stdout, stderr = proc.communicate(input=req_bytes, timeout=remaining)
-            except subprocess.TimeoutExpired:
-                kill_process_tree(proc)
                 try:
-                    proc.communicate(timeout=5)
+                    _stdout, stderr = proc.communicate(input=req_bytes, timeout=remaining)
                 except subprocess.TimeoutExpired:
-                    pass
-                raise TimeoutError_("invocation exceeded deadline_ts") from None
+                    kill_process_tree(proc)
+                    try:
+                        proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise TimeoutError_("invocation exceeded deadline_ts") from None
+            finally:
+                if proc.poll() is None:
+                    kill_process_tree(proc)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=2)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
 
-            if not response_file.is_file():
+            if not response_file.is_symlink() and not response_file.exists():
                 err_tail = stderr.decode("utf-8", "replace").strip()[-1024:]
                 return self._raise_crash(proc.returncode, err_tail)
 
             return self._decode_worker_payload(response_file)
 
     def _decode_worker_payload(self, response_file: Path) -> InvokeResponse:
+        if response_file.is_symlink():
+            raise FatalError("worker response file must not be a symlink")
         try:
-            doc: Any = json.loads(response_file.read_bytes().decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            st = response_file.lstat()
+        except OSError as exc:
+            raise FatalError(f"cannot stat worker response: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise FatalError("worker response must be a regular file")
+        if st.st_size > _MAX_RESPONSE_BYTES:
+            raise FatalError(f"worker response exceeds {_MAX_RESPONSE_BYTES} bytes")
+        try:
+            with response_file.open("rb") as fh:
+                raw_bytes = fh.read(_MAX_RESPONSE_BYTES + 1)
+        except OSError as exc:
+            raise FatalError(f"unreadable worker response: {exc}") from exc
+        if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+            raise FatalError(f"worker response exceeds {_MAX_RESPONSE_BYTES} bytes")
+        try:
+            doc: Any = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise FatalError(f"unreadable worker response: {exc}") from exc
         if not isinstance(doc, dict):
             raise FatalError("worker response is not a JSON object")

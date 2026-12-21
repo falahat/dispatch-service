@@ -138,16 +138,39 @@ def _infer_project_roots(fn: Callable[..., Any], entry_file: Path) -> list[Path]
     return [root.resolve()]
 
 
-def _resolve_module_in_roots(mod_name: str, roots: Sequence[Path]) -> tuple[Path, bool] | None:
+def _check_no_symlink(path: Path, roots: Sequence[Path] = ()) -> None:
+    """Reject symlinks on `path` itself and any intermediate directory under `roots`."""
+    if path.is_symlink():
+        raise ValueError(f"Symlink not allowed in stage source/data: {path}")
+    resolved_roots = [r.resolve() for r in roots]
+    cur = path.parent
+    while cur != cur.parent:
+        if cur.is_symlink():
+            raise ValueError(f"Symlink directory not allowed in stage source/data: {cur}")
+        if any(cur == rr or cur.resolve() == rr for rr in resolved_roots):
+            break
+        cur = cur.parent
+
+
+def _resolve_module_in_roots(
+    mod_name: str,
+    roots: Sequence[Path],
+    *,
+    reject_symlinks: bool = False,
+) -> tuple[Path, bool] | None:
     parts = [p for p in mod_name.split(".") if p]
     if not parts:
         return None
     for root in roots:
         py_file = root.joinpath(*parts).with_suffix(".py")
-        if py_file.is_file():
+        if py_file.is_symlink() or py_file.is_file():
+            if reject_symlinks:
+                _check_no_symlink(py_file, roots)
             return py_file.resolve(), False
         init_file = root.joinpath(*parts) / "__init__.py"
-        if init_file.is_file():
+        if init_file.is_symlink() or init_file.is_file():
+            if reject_symlinks:
+                _check_no_symlink(init_file, roots)
             return init_file.resolve(), True
     return None
 
@@ -170,9 +193,18 @@ def _module_name_for_path(path: Path, roots: Sequence[Path]) -> tuple[str, bool]
     return None
 
 
-def _walk_imports_from_files(entry_files: Sequence[Path], roots: Sequence[Path]) -> list[Path]:
+def _walk_imports_from_files(
+    entry_files: Sequence[Path],
+    roots: Sequence[Path],
+    *,
+    reject_symlinks: bool = False,
+) -> list[Path]:
     visited: set[Path] = set()
-    queue: list[Path] = [p.resolve() for p in entry_files]
+    queue: list[Path] = []
+    for p in entry_files:
+        if reject_symlinks:
+            _check_no_symlink(p, roots)
+        queue.append(p.resolve())
 
     while queue:
         cur = queue.pop()
@@ -191,7 +223,9 @@ def _walk_imports_from_files(entry_files: Sequence[Path], roots: Sequence[Path])
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    found = _resolve_module_in_roots(alias.name, roots)
+                    found = _resolve_module_in_roots(
+                        alias.name, roots, reject_symlinks=reject_symlinks
+                    )
                     if found is not None and found[0] not in visited:
                         queue.append(found[0])
             elif isinstance(node, ast.ImportFrom):
@@ -205,7 +239,9 @@ def _walk_imports_from_files(entry_files: Sequence[Path], roots: Sequence[Path])
                     mod_base = node.module or ""
                 if not mod_base:
                     continue
-                base_found = _resolve_module_in_roots(mod_base, roots)
+                base_found = _resolve_module_in_roots(
+                    mod_base, roots, reject_symlinks=reject_symlinks
+                )
                 if base_found is not None and base_found[0] not in visited:
                     queue.append(base_found[0])
                 for alias in node.names:
@@ -217,35 +253,82 @@ def _walk_imports_from_files(entry_files: Sequence[Path], roots: Sequence[Path])
                             stacklevel=3,
                         )
                         continue
-                    sub_found = _resolve_module_in_roots(f"{mod_base}.{alias.name}", roots)
+                    sub_found = _resolve_module_in_roots(
+                        f"{mod_base}.{alias.name}", roots, reject_symlinks=reject_symlinks
+                    )
                     if sub_found is not None and sub_found[0] not in visited:
                         queue.append(sub_found[0])
 
     return sorted(visited, key=lambda p: p.as_posix())
 
 
-def _source_file_for_fn(fn: Callable[..., Any]) -> Path:
+def _source_file_for_fn(fn: Callable[..., Any], *, resolve: bool = True) -> Path:
     src = inspect.getsourcefile(fn)
     if src is not None:
-        return Path(src).resolve()
+        return Path(src).resolve() if resolve else Path(src)
     mod_name = getattr(fn, "__module__", "")
     mod = sys.modules.get(mod_name)
     mod_file = getattr(mod, "__file__", None) if mod is not None else None
     if isinstance(mod_file, str):
-        return Path(mod_file).resolve()
+        return Path(mod_file).resolve() if resolve else Path(mod_file)
     raise FileNotFoundError(f"Cannot locate source file for callable {fn!r}")
+
+
+def _ancestor_init_files(
+    py_paths: Sequence[Path],
+    roots: Sequence[Path],
+    *,
+    reject_symlinks: bool = False,
+) -> list[Path]:
+    """Collect ancestor `__init__.py` files for `py_paths` strictly under `roots`."""
+    inits: set[Path] = set()
+    for p in py_paths:
+        resolved = p.resolve()
+        for root in roots:
+            try:
+                rel = resolved.relative_to(root)
+            except ValueError:
+                continue
+            cur = root
+            for part in rel.parts[:-1]:
+                cur = cur / part
+                init_p = cur / "__init__.py"
+                if init_p.is_symlink() or init_p.is_file():
+                    if reject_symlinks:
+                        _check_no_symlink(init_p, roots)
+                    inits.add(init_p.resolve())
+    return sorted(inits, key=lambda x: x.as_posix())
 
 
 def transitive_module_paths(
     fn: Callable[..., Any],
     project_roots: Sequence[Path] = (),
+    *,
+    dynamic_modules: Sequence[str] = (),
+    include_ancestor_inits: bool = False,
+    reject_symlinks: bool = False,
 ) -> list[Path]:
     """Return sorted local `.py` files transitively imported by `fn` under `project_roots`."""
-    entry = _source_file_for_fn(fn)
-    roots = [Path(r).resolve() for r in project_roots] if project_roots else _infer_project_roots(
-        fn, entry
+    raw_entry = _source_file_for_fn(fn, resolve=False)
+    roots = (
+        [Path(r).resolve() for r in project_roots]
+        if project_roots
+        else _infer_project_roots(fn, raw_entry.resolve())
     )
-    return _walk_imports_from_files([entry], roots)
+    if reject_symlinks:
+        _check_no_symlink(raw_entry, roots)
+    entries = [raw_entry] + [
+        _resolve_dynamic_module(m, roots, reject_symlinks=reject_symlinks)
+        for m in dynamic_modules
+    ]
+    paths = _walk_imports_from_files(entries, roots, reject_symlinks=reject_symlinks)
+    if include_ancestor_inits:
+        ancestors = _ancestor_init_files(paths, roots, reject_symlinks=reject_symlinks)
+        if ancestors:
+            paths = _walk_imports_from_files(
+                [*paths, *ancestors], roots, reject_symlinks=reject_symlinks
+            )
+    return paths
 
 
 def _rel_label(path: Path, roots: Sequence[Path]) -> str:
@@ -258,13 +341,21 @@ def _rel_label(path: Path, roots: Sequence[Path]) -> str:
     return resolved.as_posix()
 
 
-def _resolve_dynamic_module(mod_name: str, roots: Sequence[Path]) -> Path:
-    found = _resolve_module_in_roots(mod_name, roots)
+def _resolve_dynamic_module(
+    mod_name: str,
+    roots: Sequence[Path],
+    *,
+    reject_symlinks: bool = False,
+) -> Path:
+    found = _resolve_module_in_roots(mod_name, roots, reject_symlinks=reject_symlinks)
     if found is not None:
         return found[0]
     spec = importlib.util.find_spec(mod_name)
     if spec is not None and spec.origin and spec.origin != "built-in":
-        return Path(spec.origin).resolve()
+        origin_p = Path(spec.origin)
+        if reject_symlinks:
+            _check_no_symlink(origin_p, roots)
+        return origin_p.resolve()
     raise FileNotFoundError(f"Dynamic module {mod_name!r} could not be resolved")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -141,6 +142,42 @@ def _validate_canonical_value(value: Any, where: str) -> None:
     raise BadInputError(f"{where}: unsupported meta value type {type(value).__name__}")
 
 
+def _parse_batch_scale(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise BadInputError(f"invalid hints.batch_scale: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise BadInputError(f"hints.batch_scale must be finite and > 0, got {raw!r}")
+    return val
+
+
+def _validate_output_target(name: str, target: Any) -> str | dict[str, str]:
+    if not isinstance(name, str) or not _NAME_RE.match(name):
+        raise FatalError(f"invalid output name: {name!r}")
+    if isinstance(target, str):
+        if not _REL_PATH_RE.match(target):
+            raise FatalError(f"unsafe output path for {name!r}: {target!r}")
+        parts = target.split("/")
+        if len(parts) < 2 or parts[0] != "outputs" or any(seg in ("", ".", "..") for seg in parts):
+            raise FatalError(f"output path for {name!r} must stay inside 'outputs/': {target!r}")
+        return target
+    if (
+        isinstance(target, dict)
+        and set(target) == {"root", "path"}
+        and isinstance(target["root"], str)
+        and isinstance(target["path"], str)
+    ):
+        root, rel = target["root"], target["path"]
+        if not _NAME_RE.match(root) or not _REL_PATH_RE.match(rel):
+            raise FatalError(f"invalid local output target for {name!r}: {target!r}")
+        parts = rel.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            raise FatalError(f"invalid local output path for {name!r}: {rel!r}")
+        return {"root": root, "path": rel}
+    raise FatalError(f"invalid output target for {name!r}: {target!r}")
+
+
 @dataclass(frozen=True)
 class InvokeRequest:
     """Validated ``POST /invoke`` request payload."""
@@ -175,10 +212,7 @@ class InvokeRequest:
         raw = self.hints.get("batch_scale")
         if raw is None:
             return None
-        try:
-            return float(raw)
-        except ValueError as exc:
-            raise BadInputError(f"invalid hints.batch_scale: {raw!r}") from exc
+        return _parse_batch_scale(raw)
 
     @property
     def workdir_path(self) -> Path:
@@ -200,12 +234,13 @@ class InvokeRequest:
         if name not in self.inputs:
             raise BadInputError(f"missing input: {name!r}")
         raw = self.inputs[name]
-        if os.path.isabs(raw):
+        if os.path.isabs(raw) or bool(Path(raw).drive):
+            if not self.roots:
+                raise BadInputError(f"local input {name!r} requires declared roots")
             candidate = Path(raw).resolve()
-            if self.roots:
-                allowed = [Path(r).resolve() for r in self.roots.values()]
-                if not any(candidate == root or root in candidate.parents for root in allowed):
-                    raise BadInputError(f"local input {name!r} outside declared roots")
+            allowed = [Path(r).resolve() for r in self.roots.values()]
+            if not any(candidate == root or root in candidate.parents for root in allowed):
+                raise BadInputError(f"local input {name!r} outside declared roots")
             return candidate
         return safe_join(self.workdir, raw)
 
@@ -260,6 +295,8 @@ class InvokeRequest:
         inputs = _validate_str_map(raw.get("inputs"), "inputs")
         roots = _validate_str_map(raw.get("roots"), "roots")
         hints = _validate_str_map(raw.get("hints"), "hints")
+        if "batch_scale" in hints:
+            _parse_batch_scale(hints["batch_scale"])
         models = _validate_str_map(raw.get("models"), "models")
         for model_name, model_rel in models.items():
             safe_join(workdir, model_rel)
@@ -279,6 +316,9 @@ class InvokeRequest:
         dirty_raw = raw.get("dirty", False)
         if not isinstance(dirty_raw, bool):
             raise BadInputError("'dirty' must be a boolean")
+        params_raw = invocation.get("params")
+        params_dirty = isinstance(params_raw, dict) and params_raw.get("_work_dirty") is True
+        dirty = dirty_raw or ("work_code" in inputs) or params_dirty
 
         return cls(
             job_id=job_id,
@@ -290,7 +330,7 @@ class InvokeRequest:
             roots=roots,
             hints=hints,
             models=models,
-            dirty=dirty_raw,
+            dirty=dirty,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -330,19 +370,7 @@ class InvokeResponse:
             raise FatalError("handler response missing 'outputs' object")
         outputs: dict[str, str | dict[str, str]] = {}
         for name, target in outputs_raw.items():
-            if not isinstance(name, str) or not _NAME_RE.match(name):
-                raise FatalError(f"invalid output name: {name!r}")
-            if isinstance(target, str):
-                outputs[name] = target
-            elif (
-                isinstance(target, dict)
-                and set(target) == {"root", "path"}
-                and isinstance(target["root"], str)
-                and isinstance(target["path"], str)
-            ):
-                outputs[name] = {"root": target["root"], "path": target["path"]}
-            else:
-                raise FatalError(f"invalid output target for {name!r}: {target!r}")
+            outputs[name] = _validate_output_target(name, target)
 
         metrics_raw = raw.get("metrics") or {}
         if not isinstance(metrics_raw, dict):
@@ -367,12 +395,16 @@ class InvokeResponse:
         return cls(outputs=outputs, metrics=metrics, meta=meta)
 
     def to_dict(self) -> dict[str, Any]:
-        # Re-validate metrics and meta on serialization so constructed instances stay strict.
+        # Re-validate outputs, metrics, and meta on serialization so constructed instances
+        # stay strict.
+        validated_outputs = {
+            name: _validate_output_target(name, target) for name, target in self.outputs.items()
+        }
         for k, v in self.metrics.items():
             if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int):
                 raise FatalError(f"metric {k!r} must be an integer, got {v!r}")
         doc: dict[str, Any] = {
-            "outputs": self.outputs,
+            "outputs": validated_outputs,
             "metrics": self.metrics,
         }
         if self.meta is not None:

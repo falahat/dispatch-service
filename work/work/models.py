@@ -1,20 +1,25 @@
 """Model lockfile parsing and checksum-verified syncing (`models.lock.json`).
 
 Weights live in permanent non-LRU storage (never baked into Docker and never evicted by
-bazel-remote LRU). `sync_models` verifies existing files by SHA-256 and atomically swaps
-newly fetched weights only after checksum verification succeeds.
+bazel-remote LRU). `sync_models` verifies existing blobs and manifest directories by
+SHA-256 and atomically swaps newly fetched weights only after verification succeeds.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from .hashing import sha256_file
+from .hashing import canonical_json, sha256_bytes, sha256_file
+from .store import safe_rmtree
 from .types import ArtifactKind, IntegrityError, ModelRef, validate_digest
 
 
@@ -50,6 +55,32 @@ def _validate_mount_path(mount_path: str) -> str:
     return mount_path
 
 
+def hash_manifest_dir(root: Path) -> str:
+    """Compute canonical `manifest/v0` SHA-256 digest of a directory tree (rejecting symlinks)."""
+    entries: list[dict[str, Any]] = []
+
+    def _scan(cur: Path, prefix: str) -> None:
+        with os.scandir(cur) as listing:
+            children = sorted(listing, key=lambda e: e.name)
+        for item in children:
+            if item.is_symlink():
+                raise ValueError(f"Symlink not allowed in model manifest dir: {item.path}")
+            rel = f"{prefix}{item.name}"
+            if item.is_dir(follow_symlinks=False):
+                _scan(Path(item.path), f"{rel}/")
+            elif item.is_file(follow_symlinks=False):
+                fp = Path(item.path)
+                entries.append(
+                    {"path": rel, "address": sha256_file(fp), "size": fp.stat().st_size}
+                )
+            else:
+                raise ValueError(f"Non-regular file not allowed in model manifest dir: {item.path}")
+
+    _scan(Path(root), "")
+    entries.sort(key=lambda e: str(e["path"]))
+    return sha256_bytes(canonical_json({"kind": "manifest/v0", "entries": entries}).encode("utf-8"))
+
+
 def load_models_lock(path: Path) -> dict[str, ModelLockEntry]:
     """Load `models.lock.json` into a `{name: ModelLockEntry}` mapping."""
     lock_path = Path(path)
@@ -83,7 +114,11 @@ def resolve_model_ref(
     entry = lock.get(ref.name)
     if entry is None:
         if ref._local_path is not None and ref._local_path.exists():
-            digest = ref.digest or sha256_file(ref._local_path)
+            digest = ref.digest or (
+                hash_manifest_dir(ref._local_path)
+                if ref._local_path.is_dir()
+                else sha256_file(ref._local_path)
+            )
             return ModelRef(
                 name=ref.name,
                 digest=digest,
@@ -104,25 +139,70 @@ def resolve_model_ref(
     )
 
 
+def _fetch_hf(entry: ModelLockEntry, dest: Path) -> None:
+    spec = entry.source[5:]
+    repo_and_file, _, rev = spec.partition("@")
+    parts = [p for p in repo_and_file.split("/") if p]
+    if len(parts) < 2:
+        raise ValueError(f"Invalid hf:// source for {entry.name!r}: {entry.source!r}")
+    repo_id = f"{parts[0]}/{parts[1]}"
+    subpath = "/".join(parts[2:]) if len(parts) > 2 else ""
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=".hf_stage_", dir=dest.parent))
+    try:
+        cmd = ["hf", "download", "--local-dir", str(stage_dir)]
+        if rev:
+            cmd.extend(["--revision", rev])
+        cmd.extend(["--", repo_id])
+        if subpath:
+            cmd.append(subpath)
+        subprocess.run(cmd, check=True)
+        if entry.kind == "manifest":
+            src_dir = (stage_dir / subpath) if subpath else stage_dir
+            if dest.exists():
+                safe_rmtree(dest)
+            shutil.move(str(src_dir), str(dest))
+        else:
+            if subpath:
+                downloaded = stage_dir / subpath
+            else:
+                files = [p for p in sorted(stage_dir.rglob("*")) if p.is_file()]
+                if len(files) != 1:
+                    raise IntegrityError(
+                        f"hf:// blob source for {entry.name!r} expected 1 file, found {len(files)}"
+                    )
+                downloaded = files[0]
+            os.replace(downloaded, dest)
+    finally:
+        safe_rmtree(stage_dir)
+
+
 def _default_fetch(entry: ModelLockEntry, dest: Path) -> None:
     src = entry.source
     dest.parent.mkdir(parents=True, exist_ok=True)
     if src.startswith("hf://"):
-        spec = src[5:]
-        repo, _, rev = spec.partition("@")
-        cmd = ["hf", "download", repo, "--local-dir", str(dest.parent)]
-        if rev:
-            cmd.extend(["--revision", rev])
-    elif src.startswith(("gcs://", "gs://")):
+        _fetch_hf(entry, dest)
+        return
+    if src.startswith(("gcs://", "gs://")):
         gs_uri = "gs://" + src.split("://", 1)[1]
-        cmd = ["gcloud", "storage", "cp", gs_uri, str(dest)]
-    elif src.startswith(("http://", "https://")):
-        cmd = ["curl", "-fSL", "-o", str(dest), src]
-    elif src.startswith("gh://"):
-        cmd = ["curl", "-fSL", "-o", str(dest), f"https://github.com/{src[5:]}"]
-    else:
-        raise ValueError(f"Unsupported model source scheme for {entry.name!r}: {src!r}")
-    subprocess.run(cmd, check=True)
+        cmd = ["gcloud", "storage", "cp"]
+        if entry.kind == "manifest":
+            cmd.append("-r")
+        cmd.extend(["--", gs_uri, str(dest)])
+        subprocess.run(cmd, check=True)
+        return
+    if src.startswith(("http://", "https://")):
+        if entry.kind == "manifest":
+            raise ValueError(f"HTTP single-file source cannot fetch manifest model {entry.name!r}")
+        subprocess.run(["curl", "-fSL", "-o", str(dest), "--", src], check=True)
+        return
+    if src.startswith("gh://"):
+        if entry.kind == "manifest":
+            raise ValueError(f"gh:// single-file source cannot fetch manifest model {entry.name!r}")
+        url = f"https://github.com/{src[5:]}"
+        subprocess.run(["curl", "-fSL", "-o", str(dest), "--", url], check=True)
+        return
+    raise ValueError(f"Unsupported model source scheme for {entry.name!r}: {src!r}")
 
 
 def sync_models(
@@ -147,24 +227,47 @@ def sync_models(
         target = (root / entry.mount_path).resolve()
         if os.path.commonpath([str(root), str(target)]) != str(root):
             raise ValueError(f"Model mount_path escapes dest_dir: {entry.mount_path!r}")
-        if target.is_file() and sha256_file(target) == entry.digest:
-            synced[name] = target
-            continue
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.sync.{os.getpid()}")
-        try:
-            fetch_fn(entry, tmp)
-            if not tmp.is_file():
-                raise IntegrityError(f"Fetcher did not write expected file for {name!r}")
-            actual = sha256_file(tmp)
-            if actual != entry.digest:
-                raise IntegrityError(
-                    f"Model {name!r} checksum mismatch: expected {entry.digest}, got {actual}"
-                )
-            os.replace(tmp, target)
-            synced[name] = target
-        finally:
-            tmp.unlink(missing_ok=True)
+        if entry.kind == "manifest":
+            if target.is_dir() and hash_manifest_dir(target) == entry.digest:
+                synced[name] = target
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dir = target.with_name(f".{target.name}.sync.{os.getpid()}.{uuid.uuid4().hex}")
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                fetch_fn(entry, tmp_dir)
+                if not tmp_dir.is_dir():
+                    raise IntegrityError(f"Fetcher did not write expected dir for {name!r}")
+                actual = hash_manifest_dir(tmp_dir)
+                if actual != entry.digest:
+                    raise IntegrityError(
+                        f"Model {name!r} manifest mismatch: expected {entry.digest}, got {actual}"
+                    )
+                if target.exists():
+                    safe_rmtree(target)
+                os.replace(tmp_dir, target)
+                synced[name] = target
+            finally:
+                safe_rmtree(tmp_dir)
+        else:
+            if target.is_file() and sha256_file(target) == entry.digest:
+                synced[name] = target
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.sync.{os.getpid()}.{uuid.uuid4().hex}")
+            try:
+                fetch_fn(entry, tmp)
+                if not tmp.is_file():
+                    raise IntegrityError(f"Fetcher did not write expected file for {name!r}")
+                actual = sha256_file(tmp)
+                if actual != entry.digest:
+                    raise IntegrityError(
+                        f"Model {name!r} checksum mismatch: expected {entry.digest}, got {actual}"
+                    )
+                os.replace(tmp, target)
+                synced[name] = target
+            finally:
+                tmp.unlink(missing_ok=True)
 
     return synced

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/falahat/dispatch-service/internal/artifact"
 )
@@ -16,6 +17,8 @@ import (
 // model path to workdir-relative mount path ("models/<rel>"). Containment is
 // enforced through os.Root so symlinks or traversal segments cannot escape
 // ModelsRoot, and undeclared models remain invisible to the compute container.
+// Files are always copied through os.Root (never hardlinked directly to host
+// ModelsRoot) so a same-UID compute container can never poison host weights.
 func (r *Runner) mountModels(workdir string, declared []string) (map[string]string, error) {
 	if len(declared) == 0 {
 		return nil, nil
@@ -31,10 +34,15 @@ func (r *Runner) mountModels(workdir string, declared []string) (map[string]stri
 
 	destBase := filepath.Join(workdir, "models")
 	mounted := make(map[string]string, len(declared))
+	seen := make(map[string]bool, len(declared))
 	for _, rel := range declared {
 		if err := artifact.ValidatePlacePath(rel); err != nil {
 			return nil, fmt.Errorf("model %q: %w", rel, err)
 		}
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
 		info, err := root.Stat(rel)
 		if err != nil {
 			return nil, fmt.Errorf("model %q: %w", rel, err)
@@ -45,11 +53,11 @@ func (r *Runner) mountModels(workdir string, declared []string) (map[string]stri
 		}
 		switch {
 		case info.Mode().IsRegular():
-			if err := r.materializeModelFile(root, rel, dest); err != nil {
+			if err := copyFromRoot(root, rel, dest); err != nil {
 				return nil, fmt.Errorf("model %q: %w", rel, err)
 			}
 		case info.IsDir():
-			if err := r.materializeModelDir(root, rel, destBase); err != nil {
+			if err := materializeModelDir(root, rel, destBase); err != nil {
 				return nil, fmt.Errorf("model %q: %w", rel, err)
 			}
 		default:
@@ -60,21 +68,7 @@ func (r *Runner) mountModels(workdir string, declared []string) (map[string]stri
 	return mounted, nil
 }
 
-func (r *Runner) materializeModelFile(root *os.Root, rel, dst string) error {
-	linfo, err := root.Lstat(rel)
-	if err != nil {
-		return err
-	}
-	if linfo.Mode().IsRegular() {
-		src := filepath.Join(r.cfg.ModelsRoot, filepath.FromSlash(rel))
-		return linkOrCopyFile(src, dst)
-	}
-	// Symlink staying inside root (already checked via root.Stat): copy through
-	// the confined handle rather than hard-linking a symlink.
-	return copyFromRoot(root, rel, dst)
-}
-
-func (r *Runner) materializeModelDir(root *os.Root, rel, destBase string) error {
+func materializeModelDir(root *os.Root, rel, destBase string) error {
 	return fs.WalkDir(root.FS(), rel, func(p string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -93,7 +87,7 @@ func (r *Runner) materializeModelDir(root *os.Root, rel, destBase string) error 
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("path %q is not a regular file", p)
 		}
-		return r.materializeModelFile(root, p, dst)
+		return copyFromRoot(root, p, dst)
 	})
 }
 
@@ -111,13 +105,23 @@ func copyFromRoot(root *os.Root, rel, dst string) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	defer removeReadOnly(tmpName)
 	if _, err := io.Copy(tmp, in); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	mode := os.FileMode(0o444)
+	if runtime.GOOS == "windows" {
+		mode = 0o644
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	if _, err := os.Stat(dst); err == nil {
+		removeReadOnly(dst)
 	}
 	return os.Rename(tmpName, dst)
 }

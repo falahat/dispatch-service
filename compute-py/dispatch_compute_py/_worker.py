@@ -31,6 +31,7 @@ from .protocol import (
     InvokeRequest,
     InvokeResponse,
     classify_exception,
+    safe_join,
 )
 
 _MAX_FRAME_BYTES = 16 << 20
@@ -145,7 +146,12 @@ def _probe_telemetry(handler: Any, mod: Any) -> dict[str, Any]:
                 reading = gpu_fn()
             if box.error is None and isinstance(reading, tuple) and len(reading) == 2:
                 gpu_name, free_mb = reading
-                if isinstance(gpu_name, str) and isinstance(free_mb, int):
+                if (
+                    isinstance(gpu_name, str)
+                    and isinstance(free_mb, int)
+                    and not isinstance(free_mb, bool)
+                    and free_mb >= 0
+                ):
                     telemetry["gpu"] = gpu_name
                     telemetry["vram_free_mb"] = free_mb
                     break
@@ -189,15 +195,23 @@ def _close_quietly(handler: Any, mod: Any) -> None:
 
 
 def _invoke_once(handler: Any, request: InvokeRequest) -> InvokeResponse:
-    request.outputs_path.mkdir(parents=True, exist_ok=True)
+    outputs_abs = request.outputs_path
+    outputs_abs.mkdir(parents=True, exist_ok=True)
     result = handler(request)
     if isinstance(result, InvokeResponse):
-        # Validate via to_dict round-check so invalid metrics/meta fail inside worker.
-        result.to_dict()
-        return result
-    if isinstance(result, dict):
-        return InvokeResponse.from_dict(result)
-    raise FatalError(f"handler returned unsupported type: {type(result).__name__}")
+        response = result
+    elif isinstance(result, dict):
+        response = InvokeResponse.from_dict(result)
+    else:
+        raise FatalError(f"handler returned unsupported type: {type(result).__name__}")
+    # Validate outputs/metrics/meta and ensure string output paths resolve inside outputs_path.
+    response.to_dict()
+    for name, target in response.outputs.items():
+        if isinstance(target, str):
+            resolved = safe_join(request.workdir, target)
+            if outputs_abs not in resolved.parents:
+                raise FatalError(f"output {name!r} escapes outputs_dir: {target!r}")
+    return response
 
 
 def _write_response_file(path: Path, payload: dict[str, Any]) -> None:

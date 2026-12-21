@@ -234,8 +234,10 @@ func (d *Dispatcher) lanesByGPU(now int64) map[string]map[string]bool {
 // starvedGPUJob returns the GPU job that has waited longest past the starvation
 // limit among those that a runner asking for work now could start on one of the
 // offered GPUs once it drains, with the UUIDs of those GPUs. The offered GPUs are
-// on node, so a job pinned to another node is never among them.
-func (d *Dispatcher) starvedGPUJob(tx *sql.Tx, offered []offeredGPU, node string, now int64) (Job, gpuNeed, map[string]bool, error) {
+// on node, so a job pinned to another node is never among them, and when ramFreeMB
+// is reported, jobs requiring more host RAM are excluded so they never deadlock
+// smaller-RAM nodes.
+func (d *Dispatcher) starvedGPUJob(tx *sql.Tx, offered []offeredGPU, node string, ramFreeMB *int, now int64) (Job, gpuNeed, map[string]bool, error) {
 	byGPU := d.lanesByGPU(now)
 	var lanes []string
 	for _, o := range offered {
@@ -253,10 +255,16 @@ func (d *Dispatcher) starvedGPUJob(tx *sql.Tx, offered []offeredGPU, node string
 	for _, lane := range lanes {
 		args = append(args, lane)
 	}
+	args = append(args, nodeArgs...)
+	ramCond := ""
+	if ramFreeMB != nil {
+		ramCond = " AND (j.min_ram_mb = 0 OR j.min_ram_mb <= ?)"
+		args = append(args, *ramFreeMB)
+	}
 	rows, err := tx.Query(`SELECT j.job_id, j.lane, g.memory_mb, g.mode FROM jobs j JOIN job_gpu g ON g.job_id=j.job_id
 		WHERE j.state='QUEUED' AND j.next_attempt_at<=? AND j.lane IN (?`+strings.Repeat(",?", len(lanes)-1)+`)
-		AND j.`+nodeCond+`
-		ORDER BY j.next_attempt_at ASC, j.created_ts ASC LIMIT 64`, append(args, nodeArgs...)...)
+		AND j.`+nodeCond+ramCond+`
+		ORDER BY j.next_attempt_at ASC, j.created_ts ASC LIMIT 64`, args...)
 	if err != nil {
 		return Job{}, gpuNeed{}, nil, err
 	}

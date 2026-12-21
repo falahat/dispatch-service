@@ -22,12 +22,13 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol
 
-from .hashing import canonical_json, sha256_bytes
+from .hashing import canonical_json, sha256_bytes, sha256_file
 from .types import (
     ActionRecord,
     ArtifactRef,
@@ -123,10 +124,21 @@ def safe_link_or_copy(src: Path, dst: Path) -> bool:
         return False
 
 
+def _unlink_force(path: Path) -> None:
+    """Remove a file safely on Windows even if its read-only (`0o444`) attribute is set."""
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    path.unlink(missing_ok=True)
+
+
 def _copy_verified(src: Path, dst: Path, expected_digest: str) -> Path:
     """Stream-copy `src` to `dst` while verifying SHA-256 (never hardlinking)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.export.{os.getpid()}")
+    tmp = dst.with_name(f".{dst.name}.export.{os.getpid()}.{uuid.uuid4().hex}")
     h = hashlib.sha256()
     try:
         with src.open("rb") as rfh, tmp.open("wb") as wfh:
@@ -140,7 +152,7 @@ def _copy_verified(src: Path, dst: Path, expected_digest: str) -> Path:
         os.chmod(dst, 0o644)
         return dst
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        _unlink_force(tmp)
         raise
 
 
@@ -255,6 +267,8 @@ class Store(Protocol):
     def put_manifest(self, entries: Sequence[dict[str, Any]]) -> ArtifactRef: ...
 
     def has_blob(self, digest: str) -> bool: ...
+
+    def blob_size(self, digest: str) -> int: ...
 
     def get_bytes(self, digest: str) -> bytes: ...
 
@@ -446,15 +460,16 @@ class _SqliteAcIndex:
 
     def ref_ls(self, prefix: str = "") -> list[dict[str, Any]]:
         clean = prefix[6:] if prefix.startswith("ref://") else prefix
+        escaped = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT uri, digest, media_type, updated_ts
                 FROM refs
-                WHERE uri LIKE ?
+                WHERE uri LIKE ? ESCAPE '\\'
                 ORDER BY uri ASC
                 """,
-                (f"{clean}%",),
+                (f"{escaped}%",),
             ).fetchall()
         return [
             {
@@ -512,6 +527,22 @@ class LocalStore:
     def has_blob(self, digest: str) -> bool:
         return self.blob_path(digest).is_file()
 
+    def blob_size(self, digest: str) -> int:
+        p = self.blob_path(digest)
+        if not p.is_file():
+            raise CasMissError(digest)
+        return p.stat().st_size
+
+    def _commit_blob(self, tmp: Path, target: Path, digest: str) -> None:
+        os.chmod(tmp, 0o444)
+        try:
+            os.replace(tmp, target)
+        except PermissionError:
+            # On Windows NTFS, concurrent writes to an existing 0o444 blob raise PermissionError.
+            if target.is_file() and sha256_file(target) == digest:
+                return
+            raise
+
     def put_bytes(
         self, data: bytes, *, media_type: str = "application/octet-stream"
     ) -> ArtifactRef:
@@ -519,14 +550,12 @@ class LocalStore:
         target = self.blob_path(digest)
         if not target.is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.put.{os.getpid()}")
+            tmp = target.with_name(f".{target.name}.put.{os.getpid()}.{uuid.uuid4().hex}")
             try:
                 tmp.write_bytes(data)
-                os.chmod(tmp, 0o444)
-                os.replace(tmp, target)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+                self._commit_blob(tmp, target, digest)
+            finally:
+                _unlink_force(tmp)
         return ArtifactRef(digest=digest, size_bytes=len(data), kind="blob", media_type=media_type)
 
     def put_file(
@@ -543,14 +572,12 @@ class LocalStore:
         target = self.blob_path(digest)
         if not target.is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.put.{os.getpid()}")
+            tmp = target.with_name(f".{target.name}.put.{os.getpid()}.{uuid.uuid4().hex}")
             try:
                 shutil.copyfile(src_path, tmp)
-                os.chmod(tmp, 0o444)
-                os.replace(tmp, target)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+                self._commit_blob(tmp, target, digest)
+            finally:
+                _unlink_force(tmp)
         return ArtifactRef(digest=digest, size_bytes=size, kind="blob", media_type=media_type)
 
     def put_manifest(self, entries: Sequence[dict[str, Any]]) -> ArtifactRef:
@@ -603,6 +630,10 @@ class LocalStore:
         src = self.blob_path(ref.digest)
         if not src.is_file():
             raise CasMissError(ref.digest)
+        if os.name == "nt":
+            # On Windows NTFS, clearing FILE_ATTRIBUTE_READONLY during work_dir cleanup
+            # mutates the shared hardlink inode; copy verified bytes to protect CAS blobs.
+            return _copy_verified(src, Path(dest), ref.digest)
         # Verify on read before exposing bytes to compute.
         h = hashlib.sha256()
         with src.open("rb") as fh:
@@ -726,6 +757,12 @@ class RemoteStore:
     def has_blob(self, digest: str) -> bool:
         return self.cas_client.head(digest) is not None
 
+    def blob_size(self, digest: str) -> int:
+        size = self.cas_client.head(digest)
+        if size is None:
+            raise CasMissError(digest)
+        return size
+
     def put_bytes(
         self, data: bytes, *, media_type: str = "application/octet-stream"
     ) -> ArtifactRef:
@@ -775,11 +812,16 @@ class RemoteStore:
     def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path:
         dest_path = Path(dest)
         try:
-            self.cas_client.get_to_file(ref.digest, dest_path)
+            written = self.cas_client.get_to_file(ref.digest, dest_path)
         except Exception as exc:
             if getattr(exc, "status", None) == 404:
                 raise CasMissError(ref.digest) from exc
             raise
+        if written != ref.size_bytes:
+            _unlink_force(dest_path)
+            raise IntegrityError(
+                f"Blob size mismatch for {ref.digest}: expected {ref.size_bytes}, got {written}"
+            )
         return dest_path
 
     def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path:
@@ -836,12 +878,20 @@ class RemoteStore:
         key_hex = validate_digest(record.action_key)
         ns = f"dirty:{self.identity_hex}" if dirty else "clean"
         self._invalidated.discard((record.action_key, ns))
-        self.cas_client.ac_put(
-            key_hex,
-            record.to_dict(),
-            namespace="dirty" if dirty else "clean",
-            identity=self.identity_hex if dirty else None,
-        )
+        try:
+            self.cas_client.ac_put(
+                key_hex,
+                record.to_dict(),
+                namespace="dirty" if dirty else "clean",
+                identity=self.identity_hex if dirty else None,
+            )
+        except Exception as exc:
+            # Clean /ac/clean/<hex> is write-once: HTTP 409 conflict is idempotent success.
+            is_conflict = (
+                getattr(exc, "status", None) == 409 or type(exc).__name__ == "CasConflictError"
+            )
+            if dirty or not is_conflict:
+                raise
         self._index.ac_put(record, ns, components)
 
     def ac_get_history(self, op: str, *, limit: int = 2) -> list[tuple[str, dict[str, Any]]]:

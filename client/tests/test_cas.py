@@ -261,7 +261,7 @@ def test_get_to_file_never_leaves_partial(pep, tmp_path):
     with pytest.raises(CasIntegrityError):
         client.get_to_file(addr, dest)
     assert not dest.exists()
-    assert not (tmp_path / "out.bin.casfetch").exists()
+    assert list(tmp_path.glob("out.bin*.casfetch")) == []
 
 
 def test_put_file_wrong_claimed_hash_rejected(pep, tmp_path):
@@ -447,3 +447,33 @@ def test_ac_rejects_invalid_arguments(pep, key_hex, namespace, identity):
         client.ac_get(key_hex, namespace=namespace, identity=identity)
     with pytest.raises(ValueError):
         client.ac_put(key_hex, {"ok": True}, namespace=namespace, identity=identity)
+
+
+def test_ac_get_enforces_1mib_cap(pep):
+    from dispatch_client.cas import CasError
+
+    server, client = pep
+    key_hex = "d" * 64
+    oversized = b'{"pad":"' + b"x" * ((1 << 20) + 64) + b'"}'
+    server.ac_clean[key_hex] = oversized
+    with pytest.raises(CasError) as exc:
+        client.ac_get(key_hex)
+    assert exc.value.status == 413
+
+
+def test_get_to_file_concurrent_unique_temp_files(pep, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, client = pep
+    payload = b"concurrent-fetch-payload-" * 2048
+    addr = client.put(payload)
+    dest = tmp_path / "shared.bin"
+
+    def fetch(_i: int) -> int:
+        return client.get_to_file(addr, dest)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        sizes = list(pool.map(fetch, range(4)))
+    assert sizes == [len(payload)] * 4
+    assert dest.read_bytes() == payload
+    assert list(tmp_path.glob("shared.bin*.casfetch")) == []

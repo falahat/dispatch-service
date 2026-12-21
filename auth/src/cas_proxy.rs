@@ -15,15 +15,16 @@ use crate::shutdown::{self, Stop};
 use crate::Op;
 use biscuit_auth::PublicKey;
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::net::TcpListener;
 
 type BoxedBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
@@ -89,6 +90,80 @@ pub struct CasConfig {
     pub style: BackendStyle, // backend blob-path convention
 }
 
+/// Per-key async lock table serializing concurrent `PUT /ac/clean/<hex>` requests
+/// across the `HEAD` existence probe through backend `PUT` completion, preventing
+/// TOCTOU overwrites against backends like bazel-remote that allow AC overwrites.
+#[derive(Clone, Default)]
+struct CleanAcLocks {
+    map: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+struct CleanAcGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    key: String,
+    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for CleanAcGuard {
+    fn drop(&mut self) {
+        // Release the permit BEFORE pruning the Weak map entry so `strong_count()`
+        // drops to 0 when no other waiter is queued on this key.
+        self.permit.take();
+        prune_clean_ac_lock(&self.map, &self.key);
+    }
+}
+
+fn prune_clean_ac_lock(
+    map: &std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    key: &str,
+) {
+    let mut guard = map.lock().unwrap();
+    if guard.get(key).is_some_and(|w| w.strong_count() == 0) {
+        guard.remove(key);
+    }
+}
+
+impl CleanAcLocks {
+    async fn lock(&self, key: &str) -> CleanAcGuard {
+        let mutex = {
+            let mut map = self.map.lock().unwrap();
+            if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key.to_string(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        // If this task is cancelled while waiting for `lock_owned`, prune any now-dead
+        // Weak entry once the `lock_owned` future (holding `mutex`) has dropped.
+        struct WaiterPrune {
+            map: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+            key: String,
+            armed: bool,
+        }
+        impl Drop for WaiterPrune {
+            fn drop(&mut self) {
+                if self.armed {
+                    prune_clean_ac_lock(&self.map, &self.key);
+                }
+            }
+        }
+        let mut prune = WaiterPrune {
+            map: self.map.clone(),
+            key: key.to_string(),
+            armed: true,
+        };
+        let permit = mutex.lock_owned().await;
+        prune.armed = false;
+        CleanAcGuard {
+            map: self.map.clone(),
+            key: key.to_string(),
+            permit: Some(permit),
+        }
+    }
+}
+
 /// The CAS proxy (cheaply cloneable — shared state is behind Arc).
 #[derive(Clone)]
 pub struct CasProxy {
@@ -100,6 +175,7 @@ pub struct CasProxy {
     client: Client<HttpConnector, BoxedBody>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     leases: Option<LeaseBook>, // narrows runner credentials to their live leases
+    clean_ac_locks: CleanAcLocks,
     stop: Stop,
 }
 
@@ -122,6 +198,7 @@ impl CasProxy {
             client,
             now,
             leases: None,
+            clean_ac_locks: CleanAcLocks::default(),
             stop: Stop::default(),
         }
     }
@@ -233,7 +310,8 @@ impl CasProxy {
             }
         }
 
-        // Per-PUT size cap (Content-Length is required by the CAS contract).
+        // Per-PUT size cap (Content-Length is required by the CAS contract;
+        // Transfer-Encoding is rejected to eliminate framing ambiguity).
         // Action Cache entries are additionally capped at MAX_AC_BYTES (1 MiB).
         let max_bytes = if route.is_ac() {
             self.cfg.max_blob_bytes.min(MAX_AC_BYTES)
@@ -241,6 +319,13 @@ impl CasProxy {
             self.cfg.max_blob_bytes
         };
         if method == Method::PUT {
+            if req.headers().contains_key(hyper::header::TRANSFER_ENCODING) {
+                log::warn!(
+                    "cas: 400 transfer-encoding rejected on PUT by {}",
+                    identity.id
+                );
+                return text(StatusCode::BAD_REQUEST, "transfer_encoding_not_allowed");
+            }
             match req
                 .headers()
                 .get(hyper::header::CONTENT_LENGTH)
@@ -272,21 +357,34 @@ impl CasProxy {
             self.cfg.style.route_path(&route)
         );
 
-        // Clean Action Cache entries are write-once: probe the backend with HEAD first
-        // and refuse overwrites with 409 already_exists (fail closed on any other error).
-        if method == Method::PUT && matches!(route, CasPath::AcClean { .. }) {
-            if let Some(rejection) = self
-                .check_clean_ac_absent(&backend_uri, &path, &identity.id)
-                .await
-            {
-                return rejection;
+        // Clean Action Cache entries are write-once: serialize concurrent PUTs for the
+        // same key across the HEAD probe through backend PUT completion so two racing
+        // writers cannot both observe 404 and overwrite each other.
+        let _clean_guard = if method == Method::PUT {
+            if let CasPath::AcClean { hex } = &route {
+                let guard = self.clean_ac_locks.lock(hex).await;
+                if let Some(rejection) = self
+                    .check_clean_ac_absent(&backend_uri, &path, &identity.id)
+                    .await
+                {
+                    return rejection;
+                }
+                Some(guard)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
         let (parts, body) = req.into_parts();
-        let boxed: BoxedBody = body
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            .boxed();
+        let boxed: BoxedBody = if parts.method == Method::PUT {
+            let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            Limited::new(body, limit).boxed()
+        } else {
+            body.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                .boxed()
+        };
         let mut fwd = Request::builder().method(parts.method).uri(backend_uri);
         if let Some(cl) = parts.headers.get(hyper::header::CONTENT_LENGTH) {
             fwd = fwd.header(hyper::header::CONTENT_LENGTH, cl);
@@ -460,6 +558,29 @@ mod tests {
         assert_eq!(
             answer,
             (StatusCode::UNAUTHORIZED, "replayed nonce".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_ac_locks_prune_entries_on_drop_and_waiter_cancellation() {
+        let locks = CleanAcLocks::default();
+        let g1 = locks.lock("k1").await;
+        assert_eq!(locks.map.lock().unwrap().len(), 1);
+
+        // Start a waiter on the same key and cancel it before g1 drops.
+        let locks_c = locks.clone();
+        let waiter = tokio::spawn(async move {
+            let _g2 = locks_c.lock("k1").await;
+        });
+        tokio::task::yield_now().await;
+        waiter.abort();
+        let _ = waiter.await;
+
+        drop(g1);
+        assert_eq!(
+            locks.map.lock().unwrap().len(),
+            0,
+            "completed and cancelled locks must leave no leaked map entries"
         );
     }
 }

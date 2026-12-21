@@ -171,6 +171,107 @@ func TestPreferNodesDisabledWhenLocalPreferWaitZero(t *testing.T) {
 	}
 }
 
+func TestPreferNodesDeferralAfterApproval(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(filepath.Join(dir, "d.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	cfg := testConfig()
+	cfg.LocalPreferWaitS = 3
+	cfg.Budget.CapUSD = "20.00"
+	clk := NewManualClock(1_000_000)
+	d, err := New(store, cfg, clk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloOn(t, d, "bigboi-1", "bigboi", "embed")
+	helloOn(t, d, "cloud-1", "cloud-a", "embed")
+
+	// Enqueue priced job; let it sit in AWAITING_APPROVAL longer than LocalPreferWaitS.
+	res, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{
+		JobKey: "await-pref", Lane: "embed", InvocationAddress: invAddr("ap"),
+		Policy:          &wire.Policy{PreferNodes: []string{"bigboi"}},
+		CostEstimateUSD: "1.00",
+	}}})
+	if werr != nil {
+		t.Fatalf("enqueue: %v", werr)
+	}
+	jobID := res.Results[0].JobID
+	clk.Advance(10_000) // > LocalPreferWaitS (3s) since CreatedTS
+	heardFrom(t, d, "bigboi-1", "cloud-1")
+
+	if werr := d.Approve(wire.Approval{JobID: jobID, Author: "aryan", Reason: "ok"}); werr != nil {
+		t.Fatalf("approve: %v", werr)
+	}
+	// Right after approval, NextAttemptAt == now so cloud-1 must still defer for 3s.
+	if g, _ := leaseOne(t, d, "cloud-1", "embed"); g != nil {
+		t.Fatalf("cloud-1 claimed job right after approval instead of deferring: %+v", g)
+	}
+	// Once 3s after approval elapses, cloud-1 can claim it.
+	clk.Advance(3000)
+	heardFrom(t, d, "bigboi-1", "cloud-1")
+	if g, _ := leaseOne(t, d, "cloud-1", "embed"); g == nil || g.Job.JobID != jobID {
+		t.Fatalf("cloud-1 did not claim after post-approval wait elapsed: %+v", g)
+	}
+}
+
+// Regression: a starved GPU job requiring more host RAM than a runner reports
+// must never strip GPUs from that smaller-RAM runner and deadlock its GPU queue.
+func TestStarvedHighRAMGPUJobDoesNotDeadlockSmallerRAMRunner(t *testing.T) {
+	d, clk := newTestDispatcher(t)
+	helloOn(t, d, "small-ram-1", "small-ram", "pose")
+	helloOn(t, d, "big-ram-1", "big-ram", "pose")
+
+	need64G := 65536
+	need4G := 4096
+	bigGPU := wire.GPUNeed{MemoryMB: 7000}
+	smallGPU := wire.GPUNeed{MemoryMB: 1000}
+
+	bigID := enqueueOne(t, d, "starved-64g", "pose", invAddr("s64"), &wire.Policy{GPU: &bigGPU, MinRAMMB: &need64G})
+	clk.Advance(int64(d.cfg.GPUStarveAfterS)*1000 + 1)
+	heardFrom(t, d, "small-ram-1", "big-ram-1")
+	smallID := enqueueOne(t, d, "normal-4g", "pose", invAddr("n4"), &wire.Policy{GPU: &smallGPU, MinRAMMB: &need4G})
+
+	// Seed GPU offers for both runners.
+	smallRAM := 16384
+	bigRAM := 131072
+	// Smaller-RAM runner with a free 8 GiB GPU MUST NOT be deadlocked by starved-64g:
+	// it claims normal-4g cleanly.
+	g1, _, werr := d.Lease(context.Background(), "small-ram-1", wire.Lease{
+		Lanes:     []string{"pose"},
+		WaitS:     0,
+		GPUs:      []wire.GPUReading{reading(gpuA, 0, 8192, 8000, 0)},
+		RAMFreeMB: &smallRAM,
+	})
+	if werr != nil || g1 == nil || g1.Job.JobID != smallID {
+		t.Fatalf("small-RAM runner got g=%+v err=%v, want normal-4g %s (must not deadlock on starved 64G job)", g1, werr, smallID)
+	}
+
+	// Larger-RAM runner with a busy GPU still holds back a new small job for starved-64g,
+	// and claims starved-64g once its GPU is free.
+	enqueueOne(t, d, "normal-4g-2", "pose", invAddr("n4-2"), &wire.Policy{GPU: &smallGPU, MinRAMMB: &need4G})
+	gBusy, _, werr := d.Lease(context.Background(), "big-ram-1", wire.Lease{
+		Lanes:     []string{"pose"},
+		WaitS:     0,
+		GPUs:      []wire.GPUReading{reading(gpuB, 0, 8192, 2000, 1)},
+		RAMFreeMB: &bigRAM,
+	})
+	if werr != nil || gBusy != nil {
+		t.Fatalf("big-RAM runner with busy GPU should hold back for starved-64g, got %+v (%v)", gBusy, werr)
+	}
+	gFree, _, werr := d.Lease(context.Background(), "big-ram-1", wire.Lease{
+		Lanes:     []string{"pose"},
+		WaitS:     0,
+		GPUs:      []wire.GPUReading{reading(gpuB, 0, 8192, 8000, 0)},
+		RAMFreeMB: &bigRAM,
+	})
+	if werr != nil || gFree == nil || gFree.Job.JobID != bigID {
+		t.Fatalf("big-RAM runner with free GPU got %+v (%v), want starved-64g %s", gFree, werr, bigID)
+	}
+}
+
 func TestOpenStoreMigratesV11ColumnsAndRefsTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old_v10.db")
 	s, err := OpenStore(path)

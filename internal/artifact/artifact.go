@@ -202,7 +202,7 @@ func (inv *Invocation) Validate() error {
 		}
 	}
 	for i, m := range inv.Models {
-		if err := ValidateRelPath(m); err != nil {
+		if err := ValidatePlacePath(m); err != nil {
 			return fmt.Errorf("artifact: model %d: %w", i, err)
 		}
 	}

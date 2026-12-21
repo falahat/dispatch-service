@@ -289,7 +289,7 @@ func (r *Runner) processJob(ctx context.Context, dc *dispatcherConn, g *wire.Gra
 	retainAttempt := false
 	defer func() {
 		if !retainAttempt {
-			if err := os.RemoveAll(attempt); err != nil {
+			if err := removeAllSafe(attempt); err != nil {
 				r.log.Warn("remove run workspace failed", "job", g.Job.JobID, "err", err)
 			}
 		}

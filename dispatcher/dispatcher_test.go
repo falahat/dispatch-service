@@ -745,6 +745,48 @@ func TestMeteredLaneUpfrontReservationAndSettlement(t *testing.T) {
 	if len(b.Ledger) != 1 || b.Ledger[0].CostUSD != "1.42" {
 		t.Fatalf("ledger after ack = %+v, want single entry with actual metered cost 1.42", b.Ledger)
 	}
+	jobsView, err := d.Jobs(JobsFilter{Lane: "cloud"})
+	if err != nil || len(jobsView.Jobs) != 1 || jobsView.Jobs[0].CostUSD != "1.42" {
+		t.Fatalf("jobView after ack = %+v (%v), want CostUSD=1.42", jobsView, err)
+	}
+
+	// A settled metered job whose actual runtime rounded to $0.00 must display $0.00
+	// (never falling back to its upfront estimate) in both Jobs() and Budget().
+	resZero, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{
+		JobKey: "me-zero", Lane: "cloud", InvocationAddress: invAddr("metered-zero"), CostEstimateUSD: "2.00",
+	}}})
+	if werr != nil {
+		t.Fatalf("enqueue zero-time metered: %v", werr)
+	}
+	zeroID := resZero.Results[0].JobID
+	if werr := d.Approve(wire.Approval{JobID: zeroID, Author: "aryan", Reason: "ok"}); werr != nil {
+		t.Fatalf("approve zero: %v", werr)
+	}
+	heardFrom(t, d, "R1")
+	gZero, _ := leaseOne(t, d, "R1", "cloud")
+	if gZero == nil || gZero.Job.JobID != zeroID {
+		t.Fatalf("grant zero = %+v", gZero)
+	}
+	// Complete immediately (0 ms -> 0 cents).
+	if werr := d.Complete("R1", wire.Complete{LeaseID: gZero.Lease.LeaseID, JobID: zeroID, Attempt: 1, ActionResult: sampleResult(invAddr("metered-zero"))}); werr != nil {
+		t.Fatalf("complete zero: %v", werr)
+	}
+	if werr := d.Ack(wire.Ack{JobID: zeroID, Disposition: wire.DispositionPersisted}); werr != nil {
+		t.Fatalf("ack zero: %v", werr)
+	}
+	b, _ = d.Budget()
+	if b.ReservedUSD != "0.00" || b.SpentUSD != "1.42" {
+		t.Fatalf("budget after 0ms metered job = %+v, want reserved=0.00 spent=1.42", b)
+	}
+	for _, it := range b.Ledger {
+		if it.JobID == zeroID && it.CostUSD != "0.00" {
+			t.Fatalf("settled 0ms metered ledger entry = %+v, want CostUSD=0.00", it)
+		}
+	}
+	jvZero, _ := d.Jobs(JobsFilter{JobKeyPrefix: "me-zero"})
+	if len(jvZero.Jobs) != 1 || jvZero.Jobs[0].CostUSD != "0.00" {
+		t.Fatalf("settled 0ms metered jobView = %+v, want CostUSD=0.00", jvZero)
+	}
 
 	// A rejected metered job with an estimate releases its reservation cleanly.
 	res2, werr := d.Enqueue(wire.Enqueue{Jobs: []wire.EnqueueJob{{

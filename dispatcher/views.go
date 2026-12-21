@@ -75,10 +75,25 @@ func (d *Dispatcher) Jobs(f JobsFilter) (wire.JobsResult, error) {
 	return out, nil
 }
 
+func (d *Dispatcher) displayCost(lane, state string, costCents, meteredCents Money) Money {
+	if d.laneRate(lane) > 0 {
+		switch state {
+		case "SUCCEEDED", "FAILED", "REJECTED", "CANCELLED":
+			return meteredCents
+		default:
+			if meteredCents > 0 {
+				return meteredCents
+			}
+			return costCents
+		}
+	}
+	return costCents
+}
+
 func (d *Dispatcher) jobView(j Job) (wire.JobView, error) {
 	view := wire.JobView{JobID: j.JobID, JobKey: j.JobKey, Lane: j.Lane, State: j.State,
 		Attempt: j.Attempt, ReleaseCount: j.ReleaseCount, InvocationAddress: j.InvocationAddress,
-		NextAttemptAt: j.NextAttemptAt, CostUSD: j.CostCents.String(), Reason: j.Reason,
+		NextAttemptAt: j.NextAttemptAt, CostUSD: d.displayCost(j.Lane, j.State, j.CostCents, j.MeteredCents).String(), Reason: j.Reason,
 		CreatedTS: j.CreatedTS, UpdatedTS: j.UpdatedTS, RunnerID: j.LeaseRunnerID,
 		CancelRequested: j.CancelRequested, ActionResult: json.RawMessage(j.ResultJSON)}
 	var progress string
@@ -166,18 +181,19 @@ func (d *Dispatcher) Budget() (wire.BudgetView, error) {
 		return wire.BudgetView{}, err
 	}
 	out := wire.BudgetView{CapUSD: Money(cap).String(), ReservedUSD: Money(reserved).String(), SpentUSD: Money(spent).String()}
-	rows, err := d.store.db.Query(`SELECT job_id, job_key, state, CASE WHEN metered_cents > 0 THEN metered_cents ELSE cost_cents END FROM jobs WHERE cost_cents + metered_cents > 0 ORDER BY created_ts DESC LIMIT 200`)
+	rows, err := d.store.db.Query(`SELECT job_id, job_key, lane, state, cost_cents, metered_cents FROM jobs WHERE cost_cents + metered_cents > 0 ORDER BY created_ts DESC LIMIT 200`)
 	if err != nil {
 		return wire.BudgetView{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var it wire.BudgetLedgerItem
-		var cents int64
-		if err := rows.Scan(&it.JobID, &it.JobKey, &it.State, &cents); err != nil {
+		var lane string
+		var costCents, meteredCents int64
+		if err := rows.Scan(&it.JobID, &it.JobKey, &lane, &it.State, &costCents, &meteredCents); err != nil {
 			return wire.BudgetView{}, err
 		}
-		it.CostUSD = Money(cents).String()
+		it.CostUSD = d.displayCost(lane, it.State, Money(costCents), Money(meteredCents)).String()
 		out.Ledger = append(out.Ledger, it)
 	}
 	return out, rows.Err()

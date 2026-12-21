@@ -57,6 +57,15 @@ class _StatefulOp:
             raise OomError("simulated VRAM OOM")
         if req.params.get("mode") == "sleep":
             time.sleep(float(req.params.get("seconds", "5.0")))
+        if req.params.get("mode") == "flood_logs":
+            import sys
+
+            # Exceed OS pipe buffers (4 KiB Windows / 64 KiB Linux) on both stdout and stderr.
+            chunk = ("X" * 1023 + "\\n") * 200  # ~200 KiB
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+            sys.stderr.write(chunk)
+            sys.stderr.flush()
 
         self._calls += 1
         out = req.outputs_path / "out.json"
@@ -265,7 +274,7 @@ def test_idle_eviction_and_healthz_vram_reclaimable_mb(tmp_path: Path) -> None:
         server.close()
 
 
-def test_dirty_request_bypasses_warm_pool(tmp_path: Path) -> None:
+def test_dirty_request_bypasses_warm_pool_and_evicts_first(tmp_path: Path) -> None:
     mod_dir = tmp_path / "mods"
     mod_dir.mkdir()
     (mod_dir / "multi_ops.py").write_text(_MULTI_OP_MODULE, encoding="utf-8")
@@ -279,14 +288,19 @@ def test_dirty_request_bypasses_warm_pool(tmp_path: Path) -> None:
     )
     try:
         # 1. Warm up op_a cleanly.
-        r1, w1 = _make_req(tmp_path, "warm1", "op_a")
+        close_marker = tmp_path / "dirty_evicted_warm.txt"
+        r1, w1 = _make_req(tmp_path, "warm1", "op_a", params={"close_marker": str(close_marker)})
         host.execute(r1)
         out1 = _read_out(w1)
         warm_pid = out1["pid"]
         assert out1["source"] == "clean_warm"
         assert out1["calls"] == 1
+        assert host.warm_ops() == ["op_a"]
+        assert not close_marker.exists()
 
         # 2. Submit dirty=True for op_a with work_code overriding multi_ops.py.
+        #    ModelHost MUST evict resident warm workers before running dirty fallback so GPU
+        #    VRAM is freed first, and dirty must run in a fresh isolated subprocess.
         w_dirty = tmp_path / "dirty_job"
         code_dir = w_dirty / "inputs" / "work_code"
         code_dir.mkdir(parents=True)
@@ -294,25 +308,78 @@ def test_dirty_request_bypasses_warm_pool(tmp_path: Path) -> None:
         (code_dir / "multi_ops.py").write_text(_DIRTY_OVERRIDE, encoding="utf-8")
         (code_dir / "sitecustomize.py").write_text("raise RuntimeError('blocked')\n")
 
-        r_dirty = InvokeRequest(
-            job_id="j_dirty",
-            invocation={"kind": "invocation/v0", "op": "op_a", "op_version": 1, "params": {}},
-            workdir=str(w_dirty),
-            inputs={"work_code": "inputs/work_code"},
-            outputs_dir="outputs",
-            dirty=True,
+        r_dirty = InvokeRequest.from_dict(
+            {
+                "job_id": "j_dirty",
+                "invocation": {
+                    "kind": "invocation/v0",
+                    "op": "op_a",
+                    "op_version": 1,
+                    "params": {},
+                },
+                "workdir": str(w_dirty),
+                "inputs": {"work_code": "inputs/work_code"},
+                "outputs_dir": "outputs",
+                # Even if caller omits dirty=True, presence of work_code forces dirty=True!
+                "dirty": False,
+            }
         )
+        assert r_dirty.dirty is True
         host.execute(r_dirty)
         out_dirty = _read_out(w_dirty)
+        assert close_marker.exists(), "warm worker must be evicted before dirty fallback runs"
+        assert host.warm_ops() == []
         assert out_dirty["source"] == "dirty_isolated"
         assert out_dirty["pid"] != warm_pid
 
-        # 3. Clean op_a continues using the untainted warm worker.
+        # 3. Subsequent clean op_a starts a fresh untainted warm worker.
         r2, w2 = _make_req(tmp_path, "warm2", "op_a")
         host.execute(r2)
         out2 = _read_out(w2)
         assert out2["source"] == "clean_warm"
-        assert out2["pid"] == warm_pid
+        assert out2["pid"] != warm_pid
+        assert out2["pid"] != out_dirty["pid"]
+        assert out2["calls"] == 1
+        assert host.warm_ops() == ["op_a"]
+    finally:
+        host.close()
+
+
+def test_warm_worker_high_volume_stdout_and_stderr_never_deadlocks(tmp_path: Path) -> None:
+    mod_dir = tmp_path / "mods"
+    mod_dir.mkdir()
+    (mod_dir / "multi_ops.py").write_text(_MULTI_OP_MODULE, encoding="utf-8")
+
+    host = ModelHost(
+        "multi_ops",
+        ops=["op_a"],
+        max_warm_ops=1,
+        idle_evict_s=60.0,
+        module_paths=[mod_dir],
+    )
+    try:
+        r1, w1 = _make_req(
+            tmp_path,
+            "flood1",
+            "op_a",
+            params={"mode": "flood_logs"},
+            deadline_ts=int((time.time() + 10.0) * 1000),
+        )
+        host.execute(r1)
+        out1 = _read_out(w1)
+        assert out1["calls"] == 1
+
+        # Second flooded call reuses the same warm worker without deadlocking or corrupting frames.
+        r2, w2 = _make_req(
+            tmp_path,
+            "flood2",
+            "op_a",
+            params={"mode": "flood_logs"},
+            deadline_ts=int((time.time() + 10.0) * 1000),
+        )
+        host.execute(r2)
+        out2 = _read_out(w2)
+        assert out2["pid"] == out1["pid"]
         assert out2["calls"] == 2
     finally:
         host.close()

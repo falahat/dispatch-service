@@ -174,11 +174,8 @@ class DispatchClient:
 
     def wait(self, job_id: str) -> dict[str, Any]:
         """Block until execution ends, independently of the completion subscriber."""
-        observer = DispatchClient(self._address, timeout=self._timeout, retry_requests=False)
-        try:
+        with DispatchClient(self._address, timeout=None, retry_requests=False) as observer:
             return observer._request("wait", {"job_id": job_id})["body"]
-        finally:
-            observer.close()
 
     def enqueue(self, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Enqueue a batch of jobs. Idempotent on a live ``job_key``: a repeat
@@ -282,12 +279,12 @@ class DispatchClient:
             view[key] = view.get(key) or []
         return view
 
-    def ref_put(self, uri: str, digest: str, media_type: str = "") -> None:
-        """Bind a human-friendly ref URI to a CAS digest."""
+    def ref_put(self, uri: str, digest: str, media_type: str = "") -> dict[str, Any]:
+        """Bind a human-friendly ref URI to a CAS digest; returns the stored ref entry."""
         body: dict[str, Any] = {"uri": uri, "digest": digest}
         if media_type:
             body["media_type"] = media_type
-        self._request("ref_put", body)
+        return self._request("ref_put", body)["body"]
 
     def ref_get(self, uri: str) -> dict[str, Any]:
         """Resolve a ref URI to its current entry (uri, digest, media_type?, updated_ts)."""

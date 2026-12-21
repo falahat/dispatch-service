@@ -16,6 +16,7 @@ process:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import os
 import queue
 import subprocess
@@ -42,6 +43,7 @@ from .runner import SubprocessRunner, build_worker_env, default_op_label, kill_p
 
 _ENDS_WORKER = frozenset({"oom", "fatal", "timeout"})
 _STOP_TIMEOUT_S = 5.0
+_STDERR_RING_BYTES = 64 * 1024  # bounded stderr ring buffer per warm worker
 
 
 class _WarmWorker:
@@ -56,11 +58,15 @@ class _WarmWorker:
         python_executable: str,
     ) -> None:
         self.op = op
-        self.last_used = time.monotonic()
-        self.gpu: str | None = None
-        self.vram_free_mb: int | None = None
-        self.vram_used_mb: int | None = None
+        self._state_lock = threading.Lock()
+        self._last_used = time.monotonic()
+        self._gpu: str | None = None
+        self._vram_free_mb: int | None = None
+        self._vram_used_mb: int | None = None
         self._stopped = False
+
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf = bytearray()
 
         cmd = [
             python_executable,
@@ -87,8 +93,10 @@ class _WarmWorker:
         )
         assert self._proc.stdin is not None
         assert self._proc.stdout is not None
+        assert self._proc.stderr is not None
         self._stdin = self._proc.stdin
         self._stdout = self._proc.stdout
+        self._stderr = self._proc.stderr
 
         # Dedicated reader thread enables portable deadline timeouts on Windows pipes.
         self._replies: queue.Queue[dict[str, Any] | BaseException | None] = queue.Queue()
@@ -97,13 +105,47 @@ class _WarmWorker:
         )
         self._reader.start()
 
+        # Continuously drain stderr (which also carries redirected user stdout) into a bounded
+        # ring buffer so verbose logs can never fill the OS pipe buffer and deadlock the worker.
+        self._stderr_drainer = threading.Thread(
+            target=self._drain_stderr, name=f"warm-stderr-{op}", daemon=True
+        )
+        self._stderr_drainer.start()
+
     @property
     def pid(self) -> int:
         return self._proc.pid
 
     @property
     def alive(self) -> bool:
-        return not self._stopped and self._proc.poll() is None
+        with self._state_lock:
+            stopped = self._stopped
+        return not stopped and self._proc.poll() is None
+
+    @property
+    def last_used(self) -> float:
+        with self._state_lock:
+            return self._last_used
+
+    def telemetry_snapshot(self) -> tuple[str | None, int | None, int | None]:
+        with self._state_lock:
+            return self._gpu, self._vram_free_mb, self._vram_used_mb
+
+    def stderr_tail(self, limit: int = 1024) -> str:
+        with self._stderr_lock:
+            return bytes(self._stderr_buf[-limit:]).decode("utf-8", "replace").strip()
+
+    def _drain_stderr(self) -> None:
+        with Contained():
+            while True:
+                chunk = self._stderr.read(8192)
+                if not chunk:
+                    return
+                with self._stderr_lock:
+                    self._stderr_buf.extend(chunk)
+                    excess = len(self._stderr_buf) - _STDERR_RING_BYTES
+                    if excess > 0:
+                        del self._stderr_buf[:excess]
 
     def _read_loop(self) -> None:
         with Contained() as box:
@@ -131,12 +173,17 @@ class _WarmWorker:
             self.stop(force=True)
             raise TimeoutError_("invocation exceeded deadline_ts") from None
 
-        self.last_used = time.monotonic()
+        with self._state_lock:
+            self._last_used = time.monotonic()
 
         if item is None:
             self._proc.poll()
+            self._stderr_drainer.join(timeout=0.5)
+            tail = self.stderr_tail()
+            suffix = f": {tail}" if tail else ""
             raise FatalError(
-                f"warm worker for {self.op!r} exited unexpectedly (code {self._proc.returncode})"
+                f"warm worker for {self.op!r} exited unexpectedly"
+                f" (code {self._proc.returncode}){suffix}"
             )
         if isinstance(item, BaseException):
             raise FatalError(f"warm worker protocol error: {item}") from item
@@ -158,24 +205,24 @@ class _WarmWorker:
         gpu = telemetry.get("gpu")
         free_mb = telemetry.get("vram_free_mb")
         used_mb = telemetry.get("vram_used_mb")
-        if isinstance(gpu, str):
-            self.gpu = gpu
-        if isinstance(free_mb, int) and not isinstance(free_mb, bool):
-            self.vram_free_mb = free_mb
-        if isinstance(used_mb, int) and not isinstance(used_mb, bool) and used_mb >= 0:
-            self.vram_used_mb = used_mb
+        with self._state_lock:
+            if isinstance(gpu, str):
+                self._gpu = gpu
+            if isinstance(free_mb, int) and not isinstance(free_mb, bool) and free_mb >= 0:
+                self._vram_free_mb = free_mb
+            if isinstance(used_mb, int) and not isinstance(used_mb, bool) and used_mb >= 0:
+                self._vram_used_mb = used_mb
 
     def stop(self, *, force: bool = False) -> None:
-        if self._stopped:
-            return
-        self._stopped = True
+        with self._state_lock:
+            if self._stopped:
+                return
+            self._stopped = True
         if force:
             kill_process_tree(self._proc)
         elif self._proc.poll() is None:
-            try:
+            with contextlib.suppress(OSError):
                 write_frame(self._stdin, {"cmd": "stop"})
-            except OSError:
-                pass
             try:
                 self._proc.wait(timeout=_STOP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
@@ -184,14 +231,13 @@ class _WarmWorker:
             self._proc.wait(timeout=_STOP_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             kill_process_tree(self._proc)
-            self._proc.wait(timeout=2.0)
-        for stream in (self._stdin, self._stdout, self._proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self._proc.wait(timeout=2.0)
+        for stream in (self._stdin, self._stdout, self._stderr):
+            with contextlib.suppress(OSError):
+                stream.close()
         self._reader.join(timeout=2.0)
+        self._stderr_drainer.join(timeout=2.0)
 
 
 class ModelHost:
@@ -241,6 +287,7 @@ class ModelHost:
         self._lock = threading.Lock()
         self._workers: OrderedDict[str, _WarmWorker] = OrderedDict()
         self._active_op: str | None = None
+        self._evict_gen = 0
         self._gpu: str | None = None
         self._vram_free_mb: int | None = None
         self._saw_vram_accounting = False
@@ -273,12 +320,13 @@ class ModelHost:
             for worker in self._workers.values():
                 if not worker.alive:
                     continue
-                if worker.gpu is not None:
-                    gpu = worker.gpu
-                if worker.vram_free_mb is not None:
-                    free_mb = worker.vram_free_mb
-                if worker.vram_used_mb is not None:
-                    reclaimable_total += worker.vram_used_mb
+                w_gpu, w_free, w_used = worker.telemetry_snapshot()
+                if w_gpu is not None:
+                    gpu = w_gpu
+                if w_free is not None:
+                    free_mb = w_free
+                if w_used is not None:
+                    reclaimable_total += w_used
                     any_used = True
             reclaimable: int | None = None
             if any_used:
@@ -299,7 +347,9 @@ class ModelHost:
             raise BadInputError(f"op {request.op!r} is not served by this compute container")
 
         # CRITICAL SECURITY INVARIANT: dirty code overlays NEVER share or touch warm workers.
+        # Evict all resident warm workers first so any held GPU VRAM is freed before fallback runs.
         if request.dirty:
+            self.evict_all()
             return self._fallback.execute(request)
 
         worker = self._acquire_worker(request.op)
@@ -339,6 +389,7 @@ class ModelHost:
                 _old_op, old_worker = self._workers.popitem(last=False)
                 to_stop.append(old_worker)
             self._active_op = op
+            spawn_gen = self._evict_gen
 
         for dead in to_stop:
             dead.stop()
@@ -357,20 +408,22 @@ class ModelHost:
             raise
 
         with self._lock:
-            if self._closed:
-                self._active_op = None
+            if self._closed or self._evict_gen != spawn_gen:
+                if self._active_op == op:
+                    self._active_op = None
                 worker.stop(force=True)
-                raise FatalError("model host closed during worker startup")
+                raise FatalError("model host evicted or closed during worker startup")
             self._workers[op] = worker
             return worker
 
     def _sync_telemetry(self, worker: _WarmWorker) -> None:
+        w_gpu, w_free, w_used = worker.telemetry_snapshot()
         with self._lock:
-            if worker.gpu is not None:
-                self._gpu = worker.gpu
-            if worker.vram_free_mb is not None:
-                self._vram_free_mb = worker.vram_free_mb
-            if worker.vram_used_mb is not None:
+            if w_gpu is not None:
+                self._gpu = w_gpu
+            if w_free is not None:
+                self._vram_free_mb = w_free
+            if w_used is not None:
                 self._saw_vram_accounting = True
 
     def _evict_worker(self, op: str, worker: _WarmWorker) -> None:
@@ -401,6 +454,7 @@ class ModelHost:
     def evict_all(self) -> None:
         """Stop all resident warm workers immediately."""
         with self._lock:
+            self._evict_gen += 1
             workers = list(self._workers.values())
             self._workers.clear()
         for worker in workers:

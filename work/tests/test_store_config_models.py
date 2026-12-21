@@ -190,3 +190,96 @@ def test_sync_models_verifies_existing_fetches_missing_and_rejects_corrupt(tmp_p
     with pytest.raises(IntegrityError):
         sync_models(lock_path, bad_dir, fetcher=_fetch_bad)
     assert not (bad_dir / "moge2" / "weights.pt").exists()
+
+
+def test_windows_materialize_preserves_cas_readonly_and_concurrent_put(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalStore(tmp_path / "cas")
+    ref = store.put_bytes(b"protected-blob")
+    blob_path = store.blob_path(ref.digest)
+    assert not (blob_path.stat().st_mode & stat.S_IWRITE)
+
+    # Materialize into a temporary workdir and safe_rmtree it; CAS blob MUST remain readonly!
+    work_dir = tmp_path / "attempt_work"
+    mat = store.materialize_blob(ref, work_dir / "inputs" / "in.bin")
+    assert mat.read_bytes() == b"protected-blob"
+    safe_rmtree(work_dir)
+    assert not work_dir.exists()
+    assert not (blob_path.stat().st_mode & stat.S_IWRITE)
+    assert store.get_bytes(ref.digest) == b"protected-blob"
+
+    # Concurrent Windows put hitting PermissionError on existing identical blob succeeds cleanly.
+    orig_replace = os.replace
+    real_blob = store.blob_path(sha256_bytes(b"race-bytes"))
+    store.put_bytes(b"race-bytes")
+
+    def _race_replace(src: object, dst: object) -> None:
+        if Path(str(dst)) == real_blob:
+            raise PermissionError("WinError 5 on existing readonly blob")
+        orig_replace(str(src), str(dst))
+
+    monkeypatch.setattr(os, "replace", _race_replace)
+    # Force _commit_blob path by calling it directly with a temp file.
+    tmp_f = real_blob.with_name(".race.tmp")
+    tmp_f.write_bytes(b"race-bytes")
+    store._commit_blob(tmp_f, real_blob, sha256_bytes(b"race-bytes"))
+    if tmp_f.exists():
+        os.chmod(tmp_f, stat.S_IWRITE | stat.S_IREAD)
+        tmp_f.unlink()
+
+
+def test_ref_ls_escapes_like_wildcards(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "cas")
+    ref = store.put_bytes(b"x")
+    store.ref_put("ref://a_b/one", ref.digest)
+    store.ref_put("ref://axb/two", ref.digest)
+
+    # `_` in prefix MUST match literal underscore, not `x`!
+    under = store.ref_ls("ref://a_b/")
+    assert [r["uri"] for r in under] == ["a_b/one"]
+    # `%` in prefix MUST be escaped so it does NOT match all refs!
+    assert store.ref_ls("ref://%") == []
+
+
+def test_sync_models_manifest_directory(tmp_path: Path) -> None:
+    from work.models import hash_manifest_dir
+
+    src_model = tmp_path / "src_model"
+    (src_model / "sub").mkdir(parents=True)
+    (src_model / "config.json").write_text('{"dim": 128}', encoding="utf-8")
+    (src_model / "sub" / "weights.bin").write_bytes(b"0123456789")
+    expected_digest = hash_manifest_dir(src_model)
+
+    lock_path = tmp_path / "models.lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "sapiens-seg": {
+                    "digest": expected_digest,
+                    "size_bytes": 100,
+                    "kind": "manifest",
+                    "mount_path": "sapiens/seg",
+                    "source": "gcs://bucket/sapiens/seg",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fetches: list[str] = []
+
+    def _fetch_dir(entry: ModelLockEntry, dest: Path) -> None:
+        fetches.append(entry.name)
+        (dest / "sub").mkdir(parents=True, exist_ok=True)
+        (dest / "config.json").write_text('{"dim": 128}', encoding="utf-8")
+        (dest / "sub" / "weights.bin").write_bytes(b"0123456789")
+
+    dest_root = tmp_path / "weights"
+    res = sync_models(lock_path, dest_root, fetcher=_fetch_dir)
+    assert fetches == ["sapiens-seg"]
+    assert (res["sapiens-seg"] / "sub" / "weights.bin").read_bytes() == b"0123456789"
+
+    # Second call verifies manifest digest and skips re-fetch!
+    sync_models(lock_path, dest_root, fetcher=_fetch_dir)
+    assert fetches == ["sapiens-seg"]

@@ -9,6 +9,7 @@ code bundling with `.gitignore` + `max_dirty_bundle_mb` caps, and advisory `/ac/
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import os
 import pdb
@@ -34,6 +35,7 @@ from .hashing import (
 )
 from .models import ModelLockEntry, resolve_model_ref
 from .stage import (
+    RESERVED_STAGE_PARAMS,
     Stage,
     extract_stage_inputs,
     materialize_stage_inputs,
@@ -251,34 +253,48 @@ def pack_dirty_bundle(
 ) -> ArtifactRef:
     """Pack narrow per-stage `manifest/v0` dirty code overlay respecting `.gitignore` and cap."""
     root = Path(repo_root).resolve()
-    py_paths = transitive_module_paths(stage.fn, [root])
+    py_paths = transitive_module_paths(
+        stage.fn,
+        [root],
+        dynamic_modules=stage.dynamic_modules,
+        include_ancestor_inits=True,
+        reject_symlinks=True,
+    )
     candidates: list[Path] = list(py_paths)
 
     for data_item in stage.data_files:
         p = data_item if data_item.is_absolute() else (root / data_item)
-        if not p.exists():
+        if not p.exists() and not p.is_symlink():
             raise FileNotFoundError(f"Declared data_file missing for dirty bundle: {data_item}")
         if p.is_symlink():
             raise ValueError(f"Symlink not allowed in dirty bundle: {p}")
         if p.is_dir():
-            for dirpath, _dirnames, filenames in os.walk(p):
+            for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+                dirnames[:] = [d for d in sorted(dirnames) if d != ".git"]
+                for dname in dirnames:
+                    dp = Path(dirpath) / dname
+                    if dp.is_symlink():
+                        raise ValueError(f"Symlink directory not allowed in dirty bundle: {dp}")
                 for fname in sorted(filenames):
                     fp = Path(dirpath) / fname
                     if fp.is_symlink():
                         raise ValueError(f"Symlink not allowed in dirty bundle: {fp}")
-                    candidates.append(fp.resolve())
+                    candidates.append(fp)
         else:
-            candidates.append(p.resolve())
+            candidates.append(p)
 
     unique_files: dict[str, Path] = {}
     for fp in candidates:
         if fp.is_symlink():
             raise ValueError(f"Symlink not allowed in dirty bundle: {fp}")
+        resolved = fp.resolve()
         try:
-            rel = fp.resolve().relative_to(root).as_posix()
+            rel_path = resolved.relative_to(root)
         except ValueError:
             continue
-        unique_files[rel] = fp.resolve()
+        if ".git" in rel_path.parts:
+            continue
+        unique_files[rel_path.as_posix()] = resolved
 
     if respect_gitignore and unique_files:
         patterns = _load_gitignore_patterns(root)
@@ -602,6 +618,14 @@ def _replace_digest_in_value(val: Any, old_digest: str, replacement: Any) -> Any
         return [_replace_digest_in_value(item, old_digest, replacement) for item in val]
     if isinstance(val, tuple):
         return tuple(_replace_digest_in_value(item, old_digest, replacement) for item in val)
+    if isinstance(val, dict):
+        return {k: _replace_digest_in_value(v, old_digest, replacement) for k, v in val.items()}
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        updates = {
+            f.name: _replace_digest_in_value(getattr(val, f.name), old_digest, replacement)
+            for f in dataclasses.fields(val)
+        }
+        return dataclasses.replace(val, **updates)
     return val
 
 
@@ -687,19 +711,40 @@ class DispatchPlaneExecutor:
             return list(self.targets)
         derived: list[TargetSpec] = []
         for runner in self.plane_client.fleet():
+            if not runner.get("online", True):
+                continue
+            if runner.get("quarantined", False):
+                continue
+            if runner.get("draining", False):
+                continue
+            if runner.get("held", False):
+                continue
             node = str(runner.get("node", "worker"))
             lanes = runner.get("lanes") or ["default"]
-            lane = str(lanes[0])
-            derived.append(
-                TargetSpec(
-                    node=node,
-                    lane=lane,
-                    tier="lan",
-                    vram_mb=int(runner.get("vram_free_mb", 0) or 0),
-                    ram_mb=int(runner.get("ram_free_mb", 0) or 0),
-                    idle=not bool(runner.get("current_job_id")),
-                )
+            running_jobs = runner.get("running_jobs")
+            idle = (
+                int(running_jobs) == 0
+                if running_jobs is not None
+                else (not bool(runner.get("current_job_id")))
             )
+            vram_mb = int(runner.get("vram_free_mb", 0) or 0)
+            gpus = runner.get("gpus")
+            if isinstance(gpus, list) and gpus:
+                gpu_vals = [int(g.get("free_mb", 0) or 0) for g in gpus if isinstance(g, dict)]
+                if gpu_vals:
+                    vram_mb = max(vram_mb, max(gpu_vals))
+            ram_mb = int(runner.get("ram_free_mb", 0) or 0)
+            for lane in lanes:
+                derived.append(
+                    TargetSpec(
+                        node=node,
+                        lane=str(lane),
+                        tier="lan",
+                        vram_mb=vram_mb,
+                        ram_mb=ram_mb,
+                        idle=idle,
+                    )
+                )
         return derived
 
     def _register_ac_producers(
@@ -825,6 +870,15 @@ class DispatchPlaneExecutor:
             )
 
         wire_inputs = dict(cas_inputs)
+        wire_params = dict(semantic_params)
+        reserved_conflicts = (
+            set(wire_inputs.keys()) | set(wire_params.keys())
+        ) & RESERVED_STAGE_PARAMS
+        if reserved_conflicts:
+            raise ValueError(
+                f"Stage {stage.op} uses reserved wire field(s): "
+                f"{', '.join(sorted(reserved_conflicts))}"
+            )
         if is_dirty:
             bundle_ref = pack_dirty_bundle(
                 stage,
@@ -833,15 +887,16 @@ class DispatchPlaneExecutor:
                 respect_gitignore=self.platform.dirty.respect_gitignore,
                 max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
             )
-            wire_inputs["code"] = {
+            wire_inputs["work_code"] = {
                 "address": bundle_ref.digest,
                 "kind": "manifest",
                 "size": bundle_ref.size_bytes,
             }
+            wire_params["_work_dirty"] = True
 
         invocation = _build_invocation_payload(
             stage,
-            semantic_params=semantic_params,
+            semantic_params=wire_params,
             cas_inputs=wire_inputs,
             model_mounts=model_mounts,
         )
@@ -941,12 +996,17 @@ class DispatchPlaneExecutor:
         )
 
     def _is_cas_miss_view(self, view: Mapping[str, Any]) -> bool:
-        if str(view.get("reason", "")) == "cas_miss":
+        if str(view.get("state", "")) != "FAILED":
+            return False
+        if str(view.get("reason", "")) in ("input_evicted", "cas_miss"):
             return True
         timeline = view.get("timeline")
         if isinstance(timeline, list):
             for entry in timeline:
-                if isinstance(entry, Mapping) and str(entry.get("reason", "")) == "cas_miss":
+                if isinstance(entry, Mapping) and str(entry.get("reason", "")) in (
+                    "input_evicted",
+                    "cas_miss",
+                ):
                     return True
         return False
 
@@ -1026,7 +1086,10 @@ class DispatchPlaneExecutor:
                     recovered = True
             if recovered:
                 return self.run(stage, tuple(recovered_args), recovered_kwargs)
-            raise CasMissError(next(iter(cas_inputs.values()))["address"])
+            missing_addr = (
+                str(next(iter(cas_inputs.values()))["address"]) if cas_inputs else inv_addr
+            )
+            raise CasMissError(missing_addr)
 
         state = str(view.get("state", ""))
         if state not in ("SUCCEEDED", "PERSISTING"):
@@ -1065,11 +1128,12 @@ class DispatchPlaneExecutor:
             provenance=provenance,
             code_files=code_files,
         )
-        if state == "PERSISTING":
-            self.plane_client.ack(job_id, "persisted")
-        self.store.ac_put(action_record, dirty=is_dirty, components=components)
-        self.last_provenance = provenance
+        # Reconstruct and persist /ac/ BEFORE acking PERSISTING so crash never drops results.
         val: R = reconstruct_stage_output(
             stage.return_type, outputs, meta, store=self.store
         )
+        self.store.ac_put(action_record, dirty=is_dirty, components=components)
+        if state == "PERSISTING":
+            self.plane_client.ack(job_id, "persisted")
+        self.last_provenance = provenance
         return val

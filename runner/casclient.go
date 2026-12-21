@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,14 +59,39 @@ func removeReadOnly(path string) {
 	_ = os.Remove(path)
 }
 
-// linkOrCopyFile materializes src at dst using a hard link when possible,
-// falling back to an atomic copy on EXDEV or any link error.
+// removeAllSafe removes path and its subtree, clearing read-only bits on any
+// files or directories if an initial os.RemoveAll fails (e.g. 0444 model or
+// input files on Windows NTFS).
+func removeAllSafe(path string) error {
+	if err := os.RemoveAll(path); err == nil {
+		return nil
+	}
+	_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		} else {
+			_ = os.Chmod(p, 0o644)
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
+}
+
+// linkOrCopyFile materializes src at dst using a hard link on Unix when
+// possible, falling back to an atomic 0644 copy on EXDEV or any link error.
+// On Windows, always copies at 0644 so workdir files never share an NTFS
+// FILE_ATTRIBUTE_READONLY inode with the 0444 CAS cache.
 func linkOrCopyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := linkFile(src, dst); err == nil {
-		return nil
+	if runtime.GOOS != "windows" {
+		if err := linkFile(src, dst); err == nil {
+			return nil
+		}
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -77,12 +103,15 @@ func linkOrCopyFile(src, dst string) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	defer removeReadOnly(tmpName)
 	if _, err := io.Copy(tmp, in); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, dst)
@@ -312,6 +341,9 @@ func (c *CAS) GetToFileBounded(ctx context.Context, a artifact.Address, destPath
 			return 0, &casError{casOther, err}
 		}
 		return n, nil
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return 0, &casError{casOther, err}
 	}
 	if err := os.Rename(tmpName, destPath); err != nil {
 		return 0, &casError{casOther, err}

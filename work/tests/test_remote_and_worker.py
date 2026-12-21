@@ -46,6 +46,10 @@ class _NotFoundError(RuntimeError):
     status = 404
 
 
+class CasConflictError(RuntimeError):
+    status = 409
+
+
 class FakeCasClient:
     """In-memory Wave-0-compatible CAS + `/ac/` fake."""
 
@@ -54,6 +58,8 @@ class FakeCasClient:
         self.ac_clean: dict[str, dict[str, Any]] = {}
         self.ac_dirty: dict[tuple[str, str], dict[str, Any]] = {}
         self.fail_get: bool = False
+        self.conflict_on_clean_ac_put: bool = False
+        self.events: list[str] = []
 
     def head(self, address: str) -> int | None:
         raw = self.blobs.get(address)
@@ -127,9 +133,12 @@ class FakeCasClient:
         namespace: str = "clean",
         identity: str | None = None,
     ) -> None:
+        self.events.append(f"ac_put:{namespace}")
         if namespace == "dirty" and identity is not None:
             self.ac_dirty[(identity, key_hex)] = payload
         else:
+            if self.conflict_on_clean_ac_put:
+                raise CasConflictError("already_exists")
             self.ac_clean[key_hex] = payload
 
 
@@ -142,7 +151,10 @@ class FakePlaneClient:
         self.acks: list[tuple[str, str]] = []
         self.refs: dict[str, dict[str, Any]] = {}
         self.completion_queue: list[dict[str, Any]] = []
+        self.fleet_runners: list[dict[str, Any]] = []
         self.wait_handler: Any = None
+        self.subscribe_calls: int = 0
+        self.stop_calls: int = 0
         self._counter = 0
 
     def enqueue(self, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -163,13 +175,21 @@ class FakePlaneClient:
         return {"job_id": job_id, "state": "QUEUED"}
 
     def ack(self, job_id: str, disposition: str, reason: str | None = None) -> None:
+        self.cas.events.append(f"ack:{disposition}")
         self.acks.append((job_id, disposition))
 
+    def stop_completions(self) -> None:
+        self.stop_calls += 1
+
     def completions(self) -> Iterator[dict[str, Any]]:
-        yield from self.completion_queue
+        self.subscribe_calls += 1
+        acked_ids = {jid for jid, _ in self.acks}
+        for comp in list(self.completion_queue):
+            if str(comp.get("job_id")) not in acked_ids:
+                yield comp
 
     def fleet(self) -> list[dict[str, Any]]:
-        return []
+        return list(self.fleet_runners)
 
     def ref_put(self, uri: str, digest: str, media_type: str = "") -> dict[str, Any]:
         entry = {"uri": uri, "digest": digest, "media_type": media_type, "updated_ts": 1}
@@ -507,7 +527,10 @@ def test_advisory_ac_cas_miss_auto_recovery(tmp_path: Path) -> None:
 def test_completion_worker_commit_before_ack_and_transient_deferral(tmp_path: Path) -> None:
     cas = FakeCasClient()
     plane = FakePlaneClient(cas)
-    worker = CompletionWorker(plane, cas, staging_dir=tmp_path / "worker")
+    worker = CompletionWorker(
+        plane, cas, staging_dir=tmp_path / "worker", resubscribe_backoff_s=0.0
+    )
+    assert worker._store.identity_hex == "00"
 
     events: list[str] = []
     fail_once = {"flag": True}
@@ -550,14 +573,17 @@ def test_completion_worker_commit_before_ack_and_transient_deferral(tmp_path: Pa
         },
     }
 
-    # Deliver twice: first fails transiently (MUST NOT ack), redelivery persists & acks!
-    plane.completion_queue = [completion, completion]
+    # Deliver once in queue: first fails transiently (MUST NOT ack; re-subscribes so
+    # dispatcherd redelivers the un-acked PERSISTING job), second succeeds and acks!
+    plane.completion_queue = [completion]
     errors: list[tuple[str, str]] = []
     acked = worker.run(max_events=2, on_error=lambda jid, exc: errors.append((jid, str(exc))))
 
     assert acked == 1
     assert len(errors) == 1
     assert "transient DB hiccup" in errors[0][1]
+    assert plane.subscribe_calls == 2
+    assert plane.stop_calls >= 1
     assert plane.acks == [("j_00000000000000000000000001", "persisted")]
     assert events == [
         "handler:ep-42:transcript-json:bigboi",
@@ -646,7 +672,7 @@ def test_remote_store_dirty_fallback_refs_and_nonblocking_submit(tmp_path: Path)
     assert plane.enqueued[-1]["cost_estimate_usd"] == "0.45"
 
     # CompletionWorker handles REJECTED and defers ack on CAS unreachable.
-    worker = CompletionWorker(plane, cas, staging_dir=tmp_path / "w2")
+    worker = CompletionWorker(plane, cas, staging_dir=tmp_path / "w2", resubscribe_backoff_s=0.0)
 
     @worker.on_complete(remote_downstream)
     def reject_handler(job_key: str, result: File[None], prov: Provenance) -> AckDisposition:
@@ -688,3 +714,282 @@ def test_remote_store_dirty_fallback_refs_and_nonblocking_submit(tmp_path: Path)
     plane.completion_queue = [comp]
     assert worker.run(max_events=1) == 1
     assert plane.acks == [("j_00000000000000000000000002", "rejected")]
+
+
+def test_dirty_slot_work_code_work_dirty_and_reserved_params(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="reserved parameter"):
+        @stage
+        def bad_code(work_code: File[None]) -> File[None]:
+            return work_code
+
+    with pytest.raises(ValueError, match="reserved parameter"):
+        @stage
+        def bad_dirty(_work_dirty: bool = False) -> bool:
+            return _work_dirty
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    store = RemoteStore(cas, plane, identity_hex="cafe02", local_staging_dir=tmp_path / "st")
+    platform = PlatformConfig(
+        project_name="demo",
+        default_env="pose",
+        envs={"pose": EnvSpec(name="pose", image="pose/deps", base_abi="cu130")},
+    )
+    target = TargetSpec(node="laptop", lane="gpu", tier="local", vram_mb=12288, ram_mb=32768)
+    ex = DispatchPlaneExecutor(
+        store, plane, platform, repo_root=repo, targets=[target], dirty=True
+    )
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("gpkg.stage_a")
+        in_f = tmp_path / "in.bin"
+        in_f.write_bytes(b"hello")
+        with use_executor(ex):
+            sub = mod.run_a.submit(File.from_path(in_f), job_key="dirty-1")
+        assert isinstance(sub, SubmittedJob)
+        inv = cas.get_json(plane.enqueued[-1]["invocation_address"])
+        assert "work_code" in inv["inputs"]
+        assert inv["inputs"]["work_code"]["kind"] == "manifest"
+        assert "code" not in inv["inputs"]
+        assert inv["params"]["_work_dirty"] is True
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "gpkg" or name.startswith("gpkg."):
+                del sys.modules[name]
+
+
+def test_fleet_targets_filters_health_reads_running_jobs_and_all_lanes(tmp_path: Path) -> None:
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    plane.fleet_runners = [
+        {
+            "node": "offline-node",
+            "lanes": ["gpu"],
+            "online": False,
+            "vram_free_mb": 24000,
+            "running_jobs": 0,
+        },
+        {
+            "node": "quar-node",
+            "lanes": ["gpu"],
+            "online": True,
+            "quarantined": True,
+            "vram_free_mb": 24000,
+            "running_jobs": 0,
+        },
+        {
+            "node": "drain-node",
+            "lanes": ["gpu"],
+            "online": True,
+            "draining": True,
+            "vram_free_mb": 24000,
+            "running_jobs": 0,
+        },
+        {
+            "node": "held-node",
+            "lanes": ["gpu"],
+            "online": True,
+            "held": True,
+            "vram_free_mb": 24000,
+            "running_jobs": 0,
+        },
+        {
+            "node": "busy-node",
+            "lanes": ["gpu"],
+            "online": True,
+            "vram_free_mb": 12000,
+            "running_jobs": 1,
+        },
+        {
+            "node": "healthy-node",
+            "lanes": ["cpu", "gpu-8g"],
+            "online": True,
+            "vram_free_mb": 8192,
+            "running_jobs": 0,
+        },
+    ]
+    store = RemoteStore(cas, plane, identity_hex="aa", local_staging_dir=tmp_path / "st")
+    platform = PlatformConfig(
+        project_name="demo",
+        default_env="pose",
+        envs={"pose": EnvSpec(name="pose", image="pose/deps", base_abi="cu130")},
+    )
+    ex = DispatchPlaneExecutor(store, plane, platform, repo_root=tmp_path, dirty=False)
+    derived = ex._fleet_targets()
+    assert [(t.node, t.lane, t.idle) for t in derived] == [
+        ("busy-node", "gpu", False),
+        ("healthy-node", "cpu", True),
+        ("healthy-node", "gpu-8g", True),
+    ]
+
+
+def test_cas_miss_only_on_failed_ac_before_ack_and_clean_409(tmp_path: Path) -> None:
+    from dataclasses import dataclass
+
+    from work import ArtifactRef, CasMissError, IntegrityError
+
+    @dataclass(frozen=True)
+    class BundleArg:
+        item: File[None]
+
+    @stage(gpu="6g")
+    def consume_bundle(arg: BundleArg) -> File[None]:
+        return arg.item
+
+    @stage(gpu="6g")
+    def no_inputs_stage() -> File[None]:
+        return File(ref=ArtifactRef(digest=sha256_bytes(b"x"), size_bytes=1))
+
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    store = RemoteStore(cas, plane, identity_hex="bb", local_staging_dir=tmp_path / "st")
+    platform = PlatformConfig(
+        project_name="demo",
+        default_env="pose",
+        envs={"pose": EnvSpec(name="pose", image="pose/deps", base_abi="cu130")},
+    )
+    target = TargetSpec(node="laptop", lane="gpu", tier="local", vram_mb=12288, ram_mb=32768)
+    ex = DispatchPlaneExecutor(
+        store,
+        plane,
+        platform,
+        repo_root=Path(__file__).resolve().parent,
+        targets=[target],
+        dirty=False,
+    )
+
+    # 1. SUCCEEDED view with old timeline cas_miss is NOT misclassified as cas_miss!
+    assert (
+        ex._is_cas_miss_view(
+            {"state": "SUCCEEDED", "timeline": [{"attempt": 1, "reason": "cas_miss"}]}
+        )
+        is False
+    )
+    assert ex._is_cas_miss_view({"state": "FAILED", "reason": "input_evicted"}) is True
+
+    # 2. Frozen dataclass arg replacement works during advisory cas_miss recovery!
+    out_digest = cas.put(b"recomputed")
+    fresh_file: File[None] = File(
+        ref=ArtifactRef(digest=out_digest, size_bytes=len(b"recomputed")), filename="f.bin"
+    )
+    old_digest = sha256_bytes(b"stale")
+    old_file: File[None] = File(ref=ArtifactRef(digest=old_digest, size_bytes=5), filename="f.bin")
+    from work.executor import _replace_digest_in_value
+
+    replaced = _replace_digest_in_value(BundleArg(item=old_file), old_digest, fresh_file)
+    assert isinstance(replaced, BundleArg) and replaced.item == fresh_file
+
+    # 3. Empty cas_inputs on FAILED cas_miss raises CasMissError cleanly (no StopIteration)!
+    plane.wait_handler = lambda jid, _j: {"job_id": jid, "state": "FAILED", "reason": "cas_miss"}
+    with use_executor(ex), pytest.raises(CasMissError):
+        no_inputs_stage.run()
+
+    # 4. ac_put runs BEFORE ack("persisted"), and HTTP 409 on clean ac_put is idempotent!
+    cas.events.clear()
+    cas.conflict_on_clean_ac_put = True
+    plane.wait_handler = lambda jid, j: {
+        "job_id": jid,
+        "state": "PERSISTING",
+        "action_result": {
+            "kind": "action_result/v0",
+            "invocation_address": j["invocation_address"],
+            "outputs": {
+                "out": {
+                    "address": out_digest,
+                    "size": len(b"recomputed"),
+                    "kind": "blob",
+                    "filename": "f.bin",
+                }
+            },
+            "metrics": {"wall_s": 1},
+            "meta": {"result": {"__slot__": "out", "filename": "f.bin", "meta": None}},
+            "runner": {"node": "laptop", "version": "0.11"},
+        },
+    }
+    with use_executor(ex):
+        res = consume_bundle.run(BundleArg(item=fresh_file))
+    assert res.ref is not None and res.ref.digest == out_digest
+    assert cas.events == ["ac_put:clean", "ack:persisted"]
+
+    # 5. RemoteStore.materialize_blob checks ref.size_bytes!
+    wrong_size_ref = ArtifactRef(digest=out_digest, size_bytes=999, kind="blob")
+    with pytest.raises(IntegrityError, match="Blob size mismatch"):
+        store.materialize_blob(wrong_size_ref, tmp_path / "wrong.bin")
+
+
+def test_pack_dirty_bundle_dot_git_dynamic_modules_ancestors_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo2"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+
+    pkg = repo / "gpkg2"
+    nested = pkg / "sub" / "inner"
+    nested.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("TOP = 1\n", encoding="utf-8")
+    (pkg / "sub" / "__init__.py").write_text("SUB = 2\n", encoding="utf-8")
+    (nested / "__init__.py").write_text("INNER = 3\n", encoding="utf-8")
+    (pkg / "plugin.py").write_text("PLUG = 4\n", encoding="utf-8")
+    (nested / "entry.py").write_text(
+        "from work import File, stage\n"
+        "@stage(data_files=['.'], dynamic_modules=['gpkg2.plugin'])\n"
+        "def run_nested(x: File[None]) -> File[None]:\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    store = RemoteStore(cas, plane, identity_hex="cc", local_staging_dir=tmp_path / "st")
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("gpkg2.sub.inner.entry")
+        bundle = pack_dirty_bundle(
+            mod.run_nested, repo_root=repo, store=store, respect_gitignore=False
+        )
+        manifest = cas.get_json(bundle.digest)
+        paths = [e["path"] for e in manifest["entries"]]
+        # .git/ files MUST NEVER leak even when data_files=['.']!
+        assert not any(p == ".git" or p.startswith(".git/") or "/.git/" in p for p in paths)
+        # Ancestor __init__.py files AND dynamic_modules MUST be included!
+        assert "gpkg2/__init__.py" in paths
+        assert "gpkg2/sub/__init__.py" in paths
+        assert "gpkg2/sub/inner/__init__.py" in paths
+        assert "gpkg2/plugin.py" in paths
+        assert "gpkg2/sub/inner/entry.py" in paths
+
+        # Symlinked .py source MUST be rejected before .resolve() hides it!
+        orig_is_symlink = Path.is_symlink
+
+        def _fake_symlink(self: Path) -> bool:
+            if self.name == "plugin.py":
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", _fake_symlink)
+        with pytest.raises(ValueError, match="Symlink not allowed"):
+            pack_dirty_bundle(
+                mod.run_nested, repo_root=repo, store=store, respect_gitignore=False
+            )
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "gpkg2" or name.startswith("gpkg2."):
+                del sys.modules[name]
+
+
+def test_completion_worker_context_manager_cleans_owned_staging() -> None:
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    with CompletionWorker(plane, cas) as worker:
+        staging = worker._staging_root
+        assert staging.is_dir()
+    assert not staging.exists()
+    assert plane.stop_calls >= 1

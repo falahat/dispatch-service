@@ -269,18 +269,23 @@ func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]b
 		return nil, err
 	}
 
-	refRows, err := d.store.db.Query(`SELECT DISTINCT digest FROM refs`)
+	type refRow struct {
+		digest    artifact.Address
+		mediaType string
+	}
+	var refs []refRow
+	refRows, err := d.store.db.Query(`SELECT DISTINCT digest, media_type FROM refs`)
 	if err != nil {
 		return nil, err
 	}
 	for refRows.Next() {
-		var digest artifact.Address
-		if err := refRows.Scan(&digest); err != nil {
+		var r refRow
+		if err := refRows.Scan(&r.digest, &r.mediaType); err != nil {
 			refRows.Close()
 			return nil, err
 		}
-		if digest != "" {
-			pinned[digest] = true
+		if r.digest != "" {
+			refs = append(refs, r)
 		}
 	}
 	err = refRows.Err()
@@ -291,18 +296,16 @@ func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]b
 
 	visitedInv := map[artifact.Address]bool{}
 	visitedManifest := map[artifact.Address]bool{}
-	pinManifest := func(addr artifact.Address) error {
-		if addr == "" || visitedManifest[addr] {
-			return nil
-		}
-		visitedManifest[addr] = true
-		raw, err := fetch(addr)
-		if err != nil {
-			return fmt.Errorf("sweep: fetch manifest %s: %w", addr, err)
+	pinManifestBytes := func(addr artifact.Address, raw []byte) error {
+		if !addr.Matches(raw) {
+			return fmt.Errorf("sweep: manifest %s integrity mismatch", addr)
 		}
 		var m artifact.Manifest
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return fmt.Errorf("sweep: decode manifest %s: %w", addr, err)
+		}
+		if err := m.Validate(); err != nil {
+			return fmt.Errorf("sweep: invalid manifest %s: %w", addr, err)
 		}
 		for _, e := range m.Entries {
 			if e.Address != "" {
@@ -311,9 +314,58 @@ func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]b
 		}
 		return nil
 	}
+	pinManifest := func(addr artifact.Address) error {
+		if addr == "" || visitedManifest[addr] {
+			return nil
+		}
+		if err := addr.Validate(); err != nil {
+			return fmt.Errorf("sweep: manifest address: %w", err)
+		}
+		visitedManifest[addr] = true
+		raw, err := fetch(addr)
+		if err != nil {
+			return fmt.Errorf("sweep: fetch manifest %s: %w", addr, err)
+		}
+		return pinManifestBytes(addr, raw)
+	}
+
+	for _, ref := range refs {
+		pinned[ref.digest] = true
+		switch ref.mediaType {
+		case "application/vnd.dispatch.manifest+json":
+			if err := pinManifest(ref.digest); err != nil {
+				return nil, err
+			}
+		case "", "application/json":
+			if !visitedManifest[ref.digest] {
+				if err := ref.digest.Validate(); err != nil {
+					return nil, fmt.Errorf("sweep: ref address: %w", err)
+				}
+				raw, err := fetch(ref.digest)
+				if err != nil {
+					return nil, fmt.Errorf("sweep: fetch ref %s: %w", ref.digest, err)
+				}
+				if !ref.digest.Matches(raw) {
+					return nil, fmt.Errorf("sweep: ref %s integrity mismatch", ref.digest)
+				}
+				var hdr struct {
+					Kind string `json:"kind"`
+				}
+				if json.Unmarshal(raw, &hdr) == nil && hdr.Kind == artifact.ManifestKind {
+					visitedManifest[ref.digest] = true
+					if err := pinManifestBytes(ref.digest, raw); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
 
 	for _, row := range live {
 		if row.inv != "" {
+			if err := row.inv.Validate(); err != nil {
+				return nil, fmt.Errorf("sweep: invocation address: %w", err)
+			}
 			pinned[row.inv] = true
 			if !visitedInv[row.inv] {
 				visitedInv[row.inv] = true
@@ -321,9 +373,15 @@ func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]b
 				if err != nil {
 					return nil, fmt.Errorf("sweep: fetch invocation %s: %w", row.inv, err)
 				}
+				if !row.inv.Matches(raw) {
+					return nil, fmt.Errorf("sweep: invocation %s integrity mismatch", row.inv)
+				}
 				var inv artifact.Invocation
 				if err := json.Unmarshal(raw, &inv); err != nil {
 					return nil, fmt.Errorf("sweep: decode invocation %s: %w", row.inv, err)
+				}
+				if err := inv.Validate(); err != nil {
+					return nil, fmt.Errorf("sweep: invalid invocation %s: %w", row.inv, err)
 				}
 				for _, in := range inv.Inputs {
 					switch in.Kind {
@@ -346,6 +404,9 @@ func (d *Dispatcher) PinnedAddressesTransitive(fetch func(artifact.Address) ([]b
 			var ar artifact.ActionResult
 			if err := json.Unmarshal([]byte(row.result), &ar); err != nil {
 				return nil, fmt.Errorf("sweep: decode persisting action_result: %w", err)
+			}
+			if err := ar.Validate(); err != nil {
+				return nil, fmt.Errorf("sweep: invalid persisting action_result: %w", err)
 			}
 			for _, o := range ar.Outputs {
 				if o.Kind == artifact.KindLocal || o.Address == "" {

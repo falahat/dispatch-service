@@ -277,8 +277,8 @@ func (d *Dispatcher) meterAttempt(tx *sql.Tx, job Job, leaseID string, now int64
 		return err
 	}
 	const msPerHour = 3600 * 1000
-	cost := (now-claimed)*int64(rate) + msPerHour/2
-	cost /= msPerHour
+	elapsed := max(int64(0), now-claimed)
+	cost := (elapsed*int64(rate) + msPerHour/2) / msPerHour
 	if _, err := tx.Exec(`UPDATE jobs SET metered_cents=metered_cents+? WHERE job_id=?`, cost, job.JobID); err != nil {
 		return err
 	}

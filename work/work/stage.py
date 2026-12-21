@@ -60,6 +60,7 @@ _active_executor: contextvars.ContextVar[Executor | None] = contextvars.ContextV
 _registered_stages: dict[str, list[str]] = {}
 _registered_workflows: dict[str, list[str]] = {}
 _stages_by_op: dict[str, Stage[Any, Any]] = {}
+RESERVED_STAGE_PARAMS: frozenset[str] = frozenset({"work_code", "_work_dirty"})
 
 
 class Executor(Protocol):
@@ -179,6 +180,11 @@ class Stage(Generic[P, R]):
         self.__module__ = fn.__module__
         self.__doc__ = fn.__doc__
         self._signature = inspect.signature(fn)
+        reserved = sorted(set(self._signature.parameters.keys()) & RESERVED_STAGE_PARAMS)
+        if reserved:
+            raise ValueError(
+                f"Stage {self.op} uses reserved parameter name(s): {', '.join(reserved)}"
+            )
         self._hints = _safe_type_hints(fn)
         _record_module_symbol(_registered_stages, fn)
         _stages_by_op[self.op] = self

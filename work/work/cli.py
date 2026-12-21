@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import shlex
 import sys
 import time
 from collections.abc import Sequence
@@ -84,13 +85,24 @@ def _resolve_input_arg(raw: str, store: Store) -> File[None] | Dir[None]:
         if entry is None:
             raise FileNotFoundError(f"Asset ref not found: {raw}")
         digest = str(entry["digest"])
-        size = len(store.get_bytes(digest))
+        size = store.blob_size(digest)
         name = Path(raw[6:]).name or "file"
-        return File(ref=ArtifactRef(digest=digest, size_bytes=size, kind="blob"), filename=name)
+        media_type = str(entry.get("media_type", "application/octet-stream"))
+        if "manifest" in media_type:
+            return Dir(
+                ref=ArtifactRef(
+                    digest=digest, size_bytes=size, kind="manifest", media_type=media_type
+                ),
+                filename=name,
+            )
+        return File(
+            ref=ArtifactRef(digest=digest, size_bytes=size, kind="blob", media_type=media_type),
+            filename=name,
+        )
     if raw.startswith("cas://"):
         digest = raw[6:]
         validate_digest(digest)
-        size = len(store.get_bytes(digest))
+        size = store.blob_size(digest)
         return File(ref=ArtifactRef(digest=digest, size_bytes=size, kind="blob"), filename="blob")
     p = Path(raw)
     if p.is_dir():
@@ -164,6 +176,11 @@ def render_lineage(
 
 
 def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    if args.clean and args.dirty:
+        raise ValueError("Cannot pass both --clean and --dirty")
+    budget = Decimal(args.budget)
+    if budget < Decimal("0.00"):
+        raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
     store = _open_local_store(args.cas_dir)
     if args.clean:
         env_lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
@@ -193,6 +210,14 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     for k, v in _parse_kv_pairs(args.param).items():
         call_kwargs[k] = _parse_param_value(v)
 
+    if isinstance(target, Stage):
+        bound = target.bind_arguments(**call_kwargs)
+        res = target.resolve_resources(bound)
+        local_targets = [
+            TargetSpec(node="local", lane="local", tier="local", vram_mb=12288, ram_mb=32768)
+        ]
+        select_target(res, local_targets, budget_usd=budget, prefer_nodes=args.prefer)
+
     with use_executor(executor):
         result = target.run(**call_kwargs) if isinstance(target, Stage) else target(**call_kwargs)
 
@@ -215,6 +240,8 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
 
 def _cmd_plan(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
     """Stateless read-only preview — NEVER writes plan.json."""
+    if args.clean and args.dirty:
+        raise ValueError("Cannot pass both --clean and --dirty")
     store = _open_local_store(args.cas_dir)
     target = _load_target_obj(args.target)
     budget = Decimal(args.budget)
@@ -236,7 +263,9 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
         bound = target.bind_arguments(**call_kwargs)
         res = target.resolve_resources(bound)
         try:
-            chosen = select_target(res, default_targets, budget_usd=budget)
+            chosen = select_target(
+                res, default_targets, budget_usd=budget, prefer_nodes=args.prefer
+            )
             tgt_desc = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
         except Exception as exc:
             tgt_desc = f"UNAVAILABLE ({exc})"
@@ -299,10 +328,11 @@ def _cmd_debug(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int
         raise KeyError(f"No recorded invocation for job {args.job!r}")
     if args.in_container:
         image = args.image or "work-env:latest"
+        mount_arg = shlex.quote(f"{Path.cwd().as_posix()}:/app/src")
         pdb_flag = " --pdb" if args.pdb else ""
         cmd = (
-            f"docker run -it --rm -v {Path.cwd().as_posix()}:/app/src "
-            f"{image} python -I -m work debug --job {args.job}{pdb_flag}"
+            f"docker run -it --rm -v {mount_arg} "
+            f"{shlex.quote(image)} python -I -m work debug --job {shlex.quote(args.job)}{pdb_flag}"
         )
         stdout.write(f"{cmd}\n")
         return 0
@@ -345,7 +375,7 @@ def _cmd_asset(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int
             kind = "blob"
         else:
             raise ValueError(f"asset get requires explicit ref:// or cas:// URI, got {uri!r}")
-        size = len(store.get_bytes(digest))
+        size = store.blob_size(digest)
         ref = ArtifactRef(
             digest=digest, size_bytes=size, kind="manifest" if kind == "manifest" else "blob"
         )

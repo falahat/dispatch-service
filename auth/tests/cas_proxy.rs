@@ -769,6 +769,7 @@ struct StatefulStore {
     objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
     seen: Arc<std::sync::Mutex<Vec<RecordedReq>>>,
     head_override: Arc<std::sync::Mutex<Option<hyper::StatusCode>>>,
+    put_delay: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -786,12 +787,15 @@ impl StatefulStore {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let head_override: Arc<std::sync::Mutex<Option<hyper::StatusCode>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let put_delay: Arc<std::sync::Mutex<Option<std::time::Duration>>> =
+            Arc::new(std::sync::Mutex::new(None));
 
         let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = ln.local_addr().unwrap();
         let objects_c = objects.clone();
         let seen_c = seen.clone();
         let head_override_c = head_override.clone();
+        let put_delay_c = put_delay.clone();
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = match ln.accept().await {
@@ -802,11 +806,13 @@ impl StatefulStore {
                 let objects = objects_c.clone();
                 let seen = seen_c.clone();
                 let head_override = head_override_c.clone();
+                let put_delay = put_delay_c.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let objects = objects.clone();
                         let seen = seen.clone();
                         let head_override = head_override.clone();
+                        let put_delay = put_delay.clone();
                         async move {
                             let method = req.method().clone();
                             let uri = req.uri().path().to_string();
@@ -857,6 +863,10 @@ impl StatefulStore {
                                     }
                                 }
                                 hyper::Method::PUT => {
+                                    let delay = *put_delay.lock().unwrap();
+                                    if let Some(d) = delay {
+                                        tokio::time::sleep(d).await;
+                                    }
                                     objects.lock().unwrap().insert(uri, body.to_vec());
                                     Response::builder()
                                         .status(hyper::StatusCode::CREATED)
@@ -882,6 +892,7 @@ impl StatefulStore {
             objects,
             seen,
             head_override,
+            put_delay,
             task,
         }
     }
@@ -892,6 +903,10 @@ impl StatefulStore {
 
     fn set_head_override(&self, code: Option<hyper::StatusCode>) {
         *self.head_override.lock().unwrap() = code;
+    }
+
+    fn set_put_delay(&self, delay: Option<std::time::Duration>) {
+        *self.put_delay.lock().unwrap() = delay;
     }
 
     fn stored(&self, uri: &str) -> Option<Vec<u8>> {
@@ -1676,4 +1691,88 @@ async fn ac_tampered_path_or_method_breaks_pop_401() {
     let r = send(&pep.addr, "HEAD", &ac_clean_path(ADDR), &hdrs, b"", None).await;
     assert_eq!(r.status, 401, "GET->HEAD method swap must 401: {}", r.body);
     assert!(store.seen().is_empty());
+}
+
+// ---------- adversarial: concurrent PUT /ac/clean/<hex> TOCTOU serialization ----------
+
+#[tokio::test]
+async fn ac_clean_concurrent_puts_serialize_so_one_wins_and_other_gets_409() {
+    let store = StatefulStore::start().await;
+    // Slow backend PUT so an unserialized concurrent PUT would also see HEAD -> 404.
+    store.set_put_delay(Some(std::time::Duration::from_millis(150)));
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Bazel, None).await;
+    let (sk1, pk1) = holder();
+    let (sk2, pk2) = holder();
+    let cred1 = pep.mint(&pk1, &["ac_put_clean"]);
+    let cred2 = pep.mint(&pk2, &["ac_put_clean"]);
+    let path = ac_clean_path(ADDR);
+
+    let (r1, r2) = tokio::join!(
+        signed_req(&pep, &sk1, &pk1, &cred1, "PUT", &path, b"winner-1"),
+        signed_req(&pep, &sk2, &pk2, &cred2, "PUT", &path, b"winner-2"),
+    );
+
+    let backend_path = format!("/ac/{}", sha256_hex(&format!("clean:{ADDR}")));
+    let puts: Vec<_> = store
+        .seen()
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .collect();
+    assert_eq!(
+        puts.len(),
+        1,
+        "backend must receive exactly 1 PUT across concurrent writers, saw {} (r1={}, r2={})",
+        puts.len(),
+        r1.status,
+        r2.status
+    );
+
+    match (r1.status, r2.status) {
+        (200 | 201, 409) => {
+            assert_eq!(r2.body, "already_exists");
+            assert_eq!(
+                store.stored(&backend_path).as_deref(),
+                Some(b"winner-1".as_slice())
+            );
+        }
+        (409, 200 | 201) => {
+            assert_eq!(r1.body, "already_exists");
+            assert_eq!(
+                store.stored(&backend_path).as_deref(),
+                Some(b"winner-2".as_slice())
+            );
+        }
+        other => panic!(
+            "expected one 200/201 and one 409 already_exists, got {other:?} (r1={:?}, r2={:?})",
+            r1.body, r2.body
+        ),
+    }
+}
+
+#[tokio::test]
+async fn put_with_transfer_encoding_is_rejected_400() {
+    let store = StatefulStore::start().await;
+    let pep = start_pep_styled(&store.addr, 1 << 30, BackendStyle::Passthrough, None).await;
+    let (sk, pk) = holder();
+    let cred = pep.mint(&pk, &["cas_put", "ac_put_clean", "ac_put_dirty"]);
+
+    for path in [
+        blob_path(ADDR),
+        ac_clean_path(ADDR),
+        ac_dirty_path(&pk, ADDR),
+    ] {
+        let nonce = nonce_b64();
+        let pop = sign_cas(&sk, "PUT", &path, &nonce, NOW);
+        let hdrs = auth_headers(&cred, &pk, &nonce, NOW, &pop);
+        let r = send_chunked(&pep.addr, "PUT", &path, &hdrs, b"hello").await;
+        assert_eq!(
+            r.status, 400,
+            "Transfer-Encoding on PUT {path} must be 400: {}",
+            r.body
+        );
+    }
+    assert!(
+        store.seen().is_empty(),
+        "rejected Transfer-Encoding PUT must never reach backend"
+    );
 }

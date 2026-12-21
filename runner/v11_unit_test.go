@@ -102,11 +102,21 @@ func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
 		t.Fatalf("cache file mode %o should be read-only (0444)", cInfo.Mode().Perm())
 	}
 	d1Info, err := os.Stat(dest1)
-	if err != nil || !os.SameFile(cInfo, d1Info) {
-		t.Fatalf("expected dest1 to hardlink cache file (err=%v)", err)
+	if err != nil {
+		t.Fatalf("stat dest1: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if os.SameFile(cInfo, d1Info) {
+			t.Fatal("on Windows, CAS cache must copy (not hardlink) into workdir so 0444 inode is never shared")
+		}
+		if d1Info.Mode().Perm()&0o200 == 0 {
+			t.Fatalf("on Windows, copied workdir input should be writable (0644), got %o", d1Info.Mode().Perm())
+		}
+	} else if !os.SameFile(cInfo, d1Info) {
+		t.Fatal("on Unix, expected dest1 to hardlink cache file")
 	}
 
-	// 2. Second fetch hits local cache (remote GET stays 1) and hardlinks dest2.
+	// 2. Second fetch hits local cache (remote GET stays 1).
 	dest2 := filepath.Join(workDir, "d2", "blob")
 	if _, err := cas.GetToFile(context.Background(), addr, dest2); err != nil {
 		t.Fatalf("second GetToFile: %v", err)
@@ -115,11 +125,14 @@ func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
 		t.Fatalf("second fetch should hit cache; remote gets = %d", gets.Load())
 	}
 	d2Info, err := os.Stat(dest2)
-	if err != nil || !os.SameFile(cInfo, d2Info) {
-		t.Fatalf("expected dest2 to hardlink cache file (err=%v)", err)
+	if err != nil {
+		t.Fatalf("stat dest2: %v", err)
+	}
+	if runtime.GOOS != "windows" && !os.SameFile(cInfo, d2Info) {
+		t.Fatal("on Unix, expected dest2 to hardlink cache file")
 	}
 
-	// 3. Copy fallback on EXDEV / link error.
+	// 3. Copy fallback on EXDEV / link error sets readable mode (0644, not 0600).
 	origLink := linkFile
 	linkFile = func(string, string) error { return syscall.EXDEV }
 	defer func() { linkFile = origLink }()
@@ -139,6 +152,9 @@ func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
 	if os.SameFile(cInfo, d3Info) {
 		t.Fatal("EXDEV fallback should have copied rather than hardlinked")
 	}
+	if d3Info.Mode().Perm()&0o444 != 0o444 {
+		t.Fatalf("EXDEV fallback copy mode %o should be world-readable (0644)", d3Info.Mode().Perm())
+	}
 
 	// 4. Verify-on-read heals corrupted cache entry from remote CAS.
 	if err := os.Chmod(cachePath, 0o644); err != nil {
@@ -157,6 +173,64 @@ func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
 	got4, err := os.ReadFile(dest4)
 	if err != nil || string(got4) != string(payload) {
 		t.Fatalf("healed bytes = %q (%v)", got4, err)
+	}
+}
+
+func TestMountModelsIsolatesHostDeduplicatesAndRemoveAllSafe(t *testing.T) {
+	modelsRoot := t.TempDir()
+	hostFile := filepath.Join(modelsRoot, "whisper", "weights.bin")
+	if err := os.MkdirAll(filepath.Dir(hostFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostFile, []byte("host-weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(Config{ModelsRoot: modelsRoot}, nil, nil, nil)
+	workDir := t.TempDir()
+
+	// Duplicate entries in declared models must succeed cleanly without EEXIST.
+	mounted, err := r.mountModels(workDir, []string{"whisper/weights.bin", "whisper/weights.bin", "whisper"})
+	if err != nil {
+		t.Fatalf("mountModels: %v", err)
+	}
+	if mounted["whisper/weights.bin"] != "models/whisper/weights.bin" || mounted["whisper"] != "models/whisper" {
+		t.Fatalf("unexpected mounted map: %+v", mounted)
+	}
+
+	dstFile := filepath.Join(workDir, "models", "whisper", "weights.bin")
+	hostInfo, err := os.Stat(hostFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Stat(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(hostInfo, dstInfo) {
+		t.Fatal("mountModels must copy (never hardlink) host ModelsRoot so compute cannot poison host weights")
+	}
+	if dstInfo.Mode().Perm()&0o444 != 0o444 {
+		t.Fatalf("mounted model mode %o must be readable across UIDs", dstInfo.Mode().Perm())
+	}
+	if runtime.GOOS != "windows" && dstInfo.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("on Unix, mounted model mode %o should be read-only (0444)", dstInfo.Mode().Perm())
+	}
+
+	// Verify removeAllSafe cleans up a tree containing 0444 read-only files cleanly.
+	roDir := filepath.Join(t.TempDir(), "attempt-ro")
+	if err := os.MkdirAll(filepath.Join(roDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	roFile := filepath.Join(roDir, "sub", "locked.bin")
+	if err := os.WriteFile(roFile, []byte("ro"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeAllSafe(roDir); err != nil {
+		t.Fatalf("removeAllSafe failed on 0444 file: %v", err)
+	}
+	if _, err := os.Stat(roDir); !os.IsNotExist(err) {
+		t.Fatalf("roDir still exists after removeAllSafe: %v", err)
 	}
 }
 

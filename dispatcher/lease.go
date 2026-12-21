@@ -202,7 +202,7 @@ func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPURe
 		if len(offered) > 0 {
 			// A GPU job past the starvation limit starts first where it fits; until
 			// then the GPUs where it could run take no other new GPU job.
-			starved, need, usable, err := d.starvedGPUJob(tx, offered, node, now)
+			starved, need, usable, err := d.starvedGPUJob(tx, offered, node, ramFreeMB, now)
 			if err != nil {
 				return err
 			}
@@ -213,8 +213,7 @@ func (d *Dispatcher) tryClaim(runnerID string, lanes []string, gpus []wire.GPURe
 						mine = append(mine, o)
 					}
 				}
-				ramOK := ramFreeMB == nil || starved.Policy.MinRAMMB <= *ramFreeMB
-				if _, fits := pickGPU(mine, need, reserve); fits && ramOK && slices.Contains(open, starved.Lane) {
+				if _, fits := pickGPU(mine, need, reserve); fits && slices.Contains(open, starved.Lane) {
 					job, ok, offered = starved, true, mine
 				} else {
 					offered = slices.DeleteFunc(offered, func(o offeredGPU) bool { return usable[o.reading.UUID] })
@@ -413,7 +412,8 @@ func shouldDeferForPreferred(job Job, node string, now, waitMS int64, activeNode
 	if len(job.Policy.PreferNodes) == 0 || slices.Contains(job.Policy.PreferNodes, node) {
 		return false
 	}
-	if job.CreatedTS+waitMS <= now {
+	readyAt := max(job.CreatedTS, job.NextAttemptAt)
+	if readyAt+waitMS <= now {
 		return false
 	}
 	for _, preferred := range job.Policy.PreferNodes {

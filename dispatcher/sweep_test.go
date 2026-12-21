@@ -93,13 +93,42 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 		t.Fatalf("cancel: %v", werr)
 	}
 
-	// Also add a named ref whose digest should be pinned.
+	// Also add named refs:
+	// 1. Plain untagged blob ref.
+	// 2. Explicit manifest ref (media_type = application/vnd.dispatch.manifest+json) with child blob.
+	// 3. Untagged manifest ref (media_type = "") whose JSON is manifest/v0 with child blob.
+	// 4. Non-JSON binary ref (media_type = audio/wav) that must be pinned WITHOUT calling fetch.
 	refBlob := putBlob([]byte("pinned-ref"))
 	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/live.bin", Digest: refBlob}); werr != nil {
-		t.Fatalf("RefPut: %v", werr)
+		t.Fatalf("RefPut blob: %v", werr)
+	}
+	refChild1 := putBlob([]byte("ref-manifest-child-1"))
+	refM1Bytes, _ := json.Marshal(artifact.Manifest{
+		Kind:    artifact.ManifestKind,
+		Entries: []artifact.ManifestEntry{{Path: "part1.bin", Address: refChild1, Size: 20}},
+	})
+	refM1 := putBlob(refM1Bytes)
+	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/tree-typed", Digest: refM1, MediaType: "application/vnd.dispatch.manifest+json"}); werr != nil {
+		t.Fatalf("RefPut typed manifest: %v", werr)
+	}
+	refChild2 := putBlob([]byte("ref-manifest-child-2"))
+	refM2Bytes, _ := json.Marshal(artifact.Manifest{
+		Kind:    artifact.ManifestKind,
+		Entries: []artifact.ManifestEntry{{Path: "part2.bin", Address: refChild2, Size: 20}},
+	})
+	refM2 := putBlob(refM2Bytes)
+	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/tree-untagged", Digest: refM2}); werr != nil {
+		t.Fatalf("RefPut untagged manifest: %v", werr)
+	}
+	refAudio := artifact.ComputeAddress([]byte("huge-audio-not-in-fetch-map"))
+	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/audio.wav", Digest: refAudio, MediaType: "audio/wav"}); werr != nil {
+		t.Fatalf("RefPut audio: %v", werr)
 	}
 
 	fetch := func(a artifact.Address) ([]byte, error) {
+		if a == refAudio {
+			return nil, errors.New("must not fetch non-JSON binary ref")
+		}
 		b, ok := blobs[a]
 		if !ok {
 			return nil, errors.New("not found: " + string(a))
@@ -114,7 +143,7 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 	want := []artifact.Address{
 		inv1, inBlob, inManifest, inChild1, inChild2,
 		outBlob, outManifest, outChild1, outChild2,
-		refBlob,
+		refBlob, refM1, refChild1, refM2, refChild2, refAudio,
 	}
 	for _, a := range want {
 		if !pinned[a] {
@@ -142,5 +171,36 @@ func TestPinnedAddressesTransitive(t *testing.T) {
 		return nil, errors.New("cas down")
 	}); err == nil {
 		t.Fatal("expected PinnedAddressesTransitive to fail closed on fetch error")
+	}
+
+	// Fail-closed: integrity mismatch (tampered bytes) on fetched invocation or manifest fails.
+	if _, err := d.PinnedAddressesTransitive(func(a artifact.Address) ([]byte, error) {
+		if a == inManifest {
+			return []byte(`{"kind":"manifest/v0","entries":[]}`), nil // hash != inManifest
+		}
+		return fetch(a)
+	}); err == nil {
+		t.Fatal("expected PinnedAddressesTransitive to fail closed on manifest hash mismatch")
+	}
+	if _, err := d.PinnedAddressesTransitive(func(a artifact.Address) ([]byte, error) {
+		if a == inv1 {
+			return []byte(`{"kind":"invocation/v0","op":"echo","op_version":1,"params":{},"inputs":{}}`), nil // hash != inv1
+		}
+		return fetch(a)
+	}); err == nil {
+		t.Fatal("expected PinnedAddressesTransitive to fail closed on invocation hash mismatch")
+	}
+
+	// Fail-closed: invalid manifest (e.g. traversal entry) stored under matching hash fails Validate().
+	badMBytes, _ := json.Marshal(artifact.Manifest{
+		Kind:    artifact.ManifestKind,
+		Entries: []artifact.ManifestEntry{{Path: "../escape", Address: inChild1, Size: 10}},
+	})
+	badMAddr := putBlob(badMBytes)
+	if _, werr := d.RefPut(wire.RefPut{URI: "datasets/bad-manifest", Digest: badMAddr, MediaType: "application/vnd.dispatch.manifest+json"}); werr != nil {
+		t.Fatalf("RefPut bad manifest: %v", werr)
+	}
+	if _, err := d.PinnedAddressesTransitive(fetch); err == nil {
+		t.Fatal("expected PinnedAddressesTransitive to fail closed on invalid manifest")
 	}
 }

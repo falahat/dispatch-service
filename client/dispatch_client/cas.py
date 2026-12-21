@@ -46,6 +46,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTITY_RE = re.compile(r"^[0-9a-f]{1,128}$")
 _CHUNK = 1 << 20  # 1 MiB streaming chunk
 _CHECK_FIRST = 1 << 20  # files this large are looked up before they are sent
+_MAX_AC_BYTES = 1 << 20  # 1 MiB Action Cache JSON cap (contracts/CAS.md)
 _PARALLEL = 8  # folder files in flight at once
 _MAX_MANIFEST_ENTRIES = 65536  # artifacts contract
 _MAX_PATH_BYTES = 512  # artifacts contract
@@ -281,7 +282,7 @@ class CasClient:
         """
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".casfetch")
+        tmp = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.casfetch")
         h = hashlib.sha256()
         total = 0
         try:
@@ -434,7 +435,9 @@ class CasClient:
             if resp.status != 200:
                 body = resp.read(4096).decode("utf-8", "replace")
                 self._raise_for(resp.status, body)
-            raw = resp.read()
+            raw = resp.read(_MAX_AC_BYTES + 1)
+            if len(raw) > _MAX_AC_BYTES:
+                raise CasError(413, f"action cache entry exceeds {_MAX_AC_BYTES} bytes")
             self._count("downloaded", len(raw))
         finally:
             conn.close()

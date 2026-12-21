@@ -259,6 +259,7 @@ type Job struct {
 	ReleaseCount      int
 	Policy            ResolvedPolicy
 	CostCents         Money
+	MeteredCents      Money
 	NextAttemptAt     int64
 	BatchScale        string
 	LeaseID           string
@@ -275,7 +276,7 @@ type Job struct {
 
 const jobColumns = `job_id, job_key, lane, invocation_address, state, attempt, release_count,
   priority, max_attempts, backoff_class, release_cap, expected_wall_s, error_class_overrides,
-  min_ram_mb, prefer_nodes_json, cost_cents, next_attempt_at, batch_scale, lease_id, lease_deadline_ts, lease_runner_id,
+  min_ram_mb, prefer_nodes_json, cost_cents, metered_cents, next_attempt_at, batch_scale, lease_id, lease_deadline_ts, lease_runner_id,
   result_json, result_attempt, completed_ts, reason, cancel_requested, created_ts, updated_ts`
 
 // scanner abstracts *sql.Row and *sql.Rows.
@@ -288,7 +289,7 @@ func scanJob(sc scanner) (Job, error) {
 	var (
 		priority, maxAttempts, releaseCap, expectedWallS, minRAMMB int
 		backoffClass, overridesJSON, preferNodesJSON               string
-		costCents, nextAttemptAt                                   int64
+		costCents, meteredCents, nextAttemptAt                     int64
 		leaseID, leaseRunnerID, resultJSON, reason                 sql.NullString
 		leaseDeadline, resultAttempt, completedTS                  sql.NullInt64
 		cancel                                                     int
@@ -296,7 +297,7 @@ func scanJob(sc scanner) (Job, error) {
 	err := sc.Scan(
 		&j.JobID, &j.JobKey, &j.Lane, &j.InvocationAddress, &j.State, &j.Attempt, &j.ReleaseCount,
 		&priority, &maxAttempts, &backoffClass, &releaseCap, &expectedWallS, &overridesJSON,
-		&minRAMMB, &preferNodesJSON, &costCents, &nextAttemptAt, &j.BatchScale, &leaseID, &leaseDeadline, &leaseRunnerID,
+		&minRAMMB, &preferNodesJSON, &costCents, &meteredCents, &nextAttemptAt, &j.BatchScale, &leaseID, &leaseDeadline, &leaseRunnerID,
 		&resultJSON, &resultAttempt, &completedTS, &reason, &cancel, &j.CreatedTS, &j.UpdatedTS,
 	)
 	if err != nil {
@@ -323,6 +324,7 @@ func scanJob(sc scanner) (Job, error) {
 		}
 	}
 	j.CostCents = Money(costCents)
+	j.MeteredCents = Money(meteredCents)
 	j.NextAttemptAt = nextAttemptAt
 	j.LeaseID = leaseID.String
 	j.LeaseDeadlineTS = leaseDeadline.Int64

@@ -31,6 +31,7 @@ from .protocol import (
 )
 
 _MAX_REQUEST_BODY_BYTES = 16 << 20  # 16 MiB cap on /invoke JSON control payload
+DEFAULT_REQUEST_TIMEOUT_S = 30.0  # socket read/write timeout bounding stalled peers
 
 
 def parse_invoke_addr(addr: str) -> tuple[str, str | tuple[str, int]]:
@@ -59,9 +60,15 @@ def parse_invoke_addr(addr: str) -> tuple[str, str | tuple[str, int]]:
     return "tcp", (host, port)
 
 
-def _build_handler(executor: Executor, invoke_lock: threading.Lock) -> type[BaseHTTPRequestHandler]:
+def _build_handler(
+    executor: Executor,
+    invoke_lock: threading.Lock,
+    *,
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+) -> type[BaseHTTPRequestHandler]:
     class InvokeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = request_timeout_s
 
         def address_string(self) -> str:
             # UnixStreamServer yields an empty string client_address rather than (host, port).
@@ -188,10 +195,20 @@ def _create_http_server(
 class ComputeServer:
     """Single-flight HTTP/1.1 server hosting an :class:`Executor`."""
 
-    def __init__(self, addr: str, executor: Executor) -> None:
+    def __init__(
+        self,
+        addr: str,
+        executor: Executor,
+        *,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    ) -> None:
         self._executor = executor
         self._invoke_lock = threading.Lock()
-        handler_cls = _build_handler(executor, self._invoke_lock)
+        handler_cls = _build_handler(
+            executor,
+            self._invoke_lock,
+            request_timeout_s=request_timeout_s,
+        )
         self._httpd, self._unix_path = _create_http_server(addr, handler_cls)
         self._closed = False
 

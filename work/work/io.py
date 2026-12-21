@@ -12,6 +12,7 @@ import io
 import json
 import os
 import tarfile
+import uuid
 import zipfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -55,7 +56,7 @@ def save_npz(path: Path, arrays: Mapping[str, Any], *, compress: bool = False) -
     """
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
     np_support = _numpy_writer()
     compression = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
 
@@ -147,7 +148,7 @@ def save_tar(path: Path, root: Path) -> Path:
 
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
 
     try:
         with tarfile.open(tmp, mode="w", format=tarfile.GNU_FORMAT) as tf:

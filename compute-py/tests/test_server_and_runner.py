@@ -11,7 +11,16 @@ from typing import Any
 
 import pytest
 
-from dispatch_compute_py import ComputeServer, SubprocessRunner, parse_invoke_addr
+from dispatch_compute_py import (
+    BadInputError,
+    ComputeServer,
+    FatalError,
+    InvokeRequest,
+    InvokeResponse,
+    SubprocessRunner,
+    parse_invoke_addr,
+)
+from dispatch_compute_py._worker import _probe_telemetry
 
 _DEMO_HANDLER_SOURCE = """
 from __future__ import annotations
@@ -363,3 +372,147 @@ def test_parse_invoke_addr() -> None:
     for bad in ("", "unix:", "no-port", "127.0.0.1:abc", "127.0.0.1:70000"):
         with pytest.raises(ValueError):
             parse_invoke_addr(bad)
+
+
+def test_resolve_input_rejects_absolute_paths_without_declared_roots(tmp_path: Path) -> None:
+    work = _make_workdir(tmp_path, "abs_check")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top secret", encoding="utf-8")
+
+    # Absolute path with empty roots MUST fail closed.
+    req_no_roots = InvokeRequest(
+        job_id="j_abs1",
+        invocation={"op": "demo"},
+        workdir=str(work),
+        inputs={"data": str(secret)},
+        outputs_dir="outputs",
+        roots={},
+    )
+    with pytest.raises(BadInputError, match="requires declared roots"):
+        req_no_roots.resolve_input("data")
+
+    # Absolute path outside declared roots MUST fail closed.
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    req_outside = InvokeRequest(
+        job_id="j_abs2",
+        invocation={"op": "demo"},
+        workdir=str(work),
+        inputs={"data": str(secret)},
+        outputs_dir="outputs",
+        roots={"runs": str(allowed_root)},
+    )
+    with pytest.raises(BadInputError, match="outside declared roots"):
+        req_outside.resolve_input("data")
+
+    # Absolute path inside declared roots succeeds.
+    inside = allowed_root / "clip.bin"
+    inside.write_bytes(b"ok")
+    req_inside = InvokeRequest(
+        job_id="j_abs3",
+        invocation={"op": "demo"},
+        workdir=str(work),
+        inputs={"data": str(inside)},
+        outputs_dir="outputs",
+        roots={"runs": str(allowed_root)},
+    )
+    assert req_inside.resolve_input("data") == inside.resolve()
+
+
+def test_defensive_dirty_detection_from_work_code_and_params(tmp_path: Path) -> None:
+    work = _make_workdir(tmp_path, "dirty_detect")
+    req_from_input = InvokeRequest.from_dict(
+        {
+            "job_id": "j_d1",
+            "invocation": {"op": "demo", "params": {}},
+            "workdir": str(work),
+            "inputs": {"work_code": "inputs/work_code"},
+            "outputs_dir": "outputs",
+            "dirty": False,
+        }
+    )
+    assert req_from_input.dirty is True
+
+    req_from_param = InvokeRequest.from_dict(
+        {
+            "job_id": "j_d2",
+            "invocation": {"op": "demo", "params": {"_work_dirty": True}},
+            "workdir": str(work),
+            "inputs": {},
+            "outputs_dir": "outputs",
+            "dirty": False,
+        }
+    )
+    assert req_from_param.dirty is True
+
+
+@pytest.mark.parametrize("bad_scale", ["nan", "NaN", "inf", "-inf", "0", "-0.5", "not-a-float"])
+def test_batch_scale_rejects_non_finite_and_non_positive(tmp_path: Path, bad_scale: str) -> None:
+    work = _make_workdir(tmp_path, "scale_check")
+    with pytest.raises(BadInputError):
+        InvokeRequest.from_dict(
+            {
+                "job_id": "j_scale",
+                "invocation": {"op": "demo", "params": {}},
+                "workdir": str(work),
+                "inputs": {},
+                "outputs_dir": "outputs",
+                "hints": {"batch_scale": bad_scale},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_output",
+    ["../escape.json", "/etc/passwd", "inputs/stolen.json", "outputs", "outputs/../evil.json"],
+)
+def test_invoke_response_rejects_outputs_outside_outputs_dir(bad_output: str) -> None:
+    with pytest.raises(FatalError):
+        InvokeResponse.from_dict({"outputs": {"res": bad_output}, "metrics": {}})
+    with pytest.raises(FatalError):
+        InvokeResponse(outputs={"res": bad_output}).to_dict()
+
+
+def test_decode_worker_payload_rejects_symlink_and_oversized_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = SubprocessRunner("demo_op", ops=["demo"])
+
+    # 1. Symlink response file must be rejected before reading.
+    real_target = tmp_path / "real.json"
+    real_target.write_text('{"ok": true}', encoding="utf-8")
+    link_path = tmp_path / "resp_link.json"
+    try:
+        link_path.symlink_to(real_target)
+        symlink_created = True
+    except OSError:
+        symlink_created = False
+
+    if symlink_created:
+        with pytest.raises(FatalError, match="symlink"):
+            runner._decode_worker_payload(link_path)
+    else:
+        fake_link = tmp_path / "fake_link.json"
+        fake_link.write_text('{"ok": true}', encoding="utf-8")
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self == fake_link)
+        with pytest.raises(FatalError, match="symlink"):
+            runner._decode_worker_payload(fake_link)
+
+    # 2. Response file larger than 16 MiB must be rejected before loading.
+    huge = tmp_path / "huge.json"
+    with huge.open("wb") as fh:
+        fh.seek((16 << 20) + 1)
+        fh.write(b"\x00")
+    with pytest.raises(FatalError, match="exceeds"):
+        runner._decode_worker_payload(huge)
+
+
+def test_probe_telemetry_rejects_bool_vram() -> None:
+    class _BoolTelemetry:
+        def gpu_reading(self) -> tuple[str, bool]:
+            return ("TestGPU", True)
+
+        def vram_used_mb(self) -> bool:
+            return True
+
+    assert _probe_telemetry(_BoolTelemetry(), None) == {}

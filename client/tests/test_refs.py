@@ -57,7 +57,16 @@ class _StubRefServer:
             if "media_type" in body:
                 entry["media_type"] = body["media_type"]
             self.refs[body["uri"]] = entry
-            frame.write_message(conn, req_id, "ok", {})
+            frame.write_message(conn, req_id, "ref_result", entry)
+        elif msg_type == "wait":
+            # Simulate a slow blocking wait that outlasts a short client request timeout.
+            threading.Event().wait(0.2)
+            frame.write_message(
+                conn,
+                req_id,
+                "job_result",
+                {"job_id": body["job_id"], "state": "SUCCEEDED"},
+            )
         elif msg_type == "ref_get":
             uri = body["uri"]
             if uri not in self.refs:
@@ -122,8 +131,19 @@ def test_ref_put_get_ls_rm_roundtrip(ref_server: _StubRefServer):
         # Empty list normalizes Go JSON null to [].
         assert client.ref_ls() == []
 
-        client.ref_put("datasets/audio/ep1.mp3", digest_a, media_type="audio/mpeg")
-        client.ref_put("models/whisper/v3", digest_b)
+        put_a = client.ref_put("datasets/audio/ep1.mp3", digest_a, media_type="audio/mpeg")
+        assert put_a == {
+            "uri": "datasets/audio/ep1.mp3",
+            "digest": digest_a,
+            "media_type": "audio/mpeg",
+            "updated_ts": 1_700_000_000_000,
+        }
+        put_b = client.ref_put("models/whisper/v3", digest_b)
+        assert put_b == {
+            "uri": "models/whisper/v3",
+            "digest": digest_b,
+            "updated_ts": 1_700_000_000_000,
+        }
 
         got_a = client.ref_get("datasets/audio/ep1.mp3")
         assert got_a["uri"] == "datasets/audio/ep1.mp3"
@@ -164,3 +184,9 @@ def test_ref_put_get_ls_rm_roundtrip(ref_server: _StubRefServer):
     # Verify optional fields omitted cleanly when empty.
     assert ref_server.received[0]["body"] == {}
     assert ref_server.received[2]["body"] == {"uri": "models/whisper/v3", "digest": digest_b}
+
+
+def test_wait_does_not_inherit_short_request_timeout(ref_server: _StubRefServer):
+    with DispatchClient(ref_server.addr, timeout=0.05, retry_requests=False) as client:
+        res = client.wait("j_01TEST00000000000000000000")
+        assert res["state"] == "SUCCEEDED"

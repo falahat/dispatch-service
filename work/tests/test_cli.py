@@ -199,3 +199,46 @@ def test_cli_plan_run_lineage_cache_explain_asset_env_lock_debug_smoke(tmp_path:
         for name in list(sys.modules):
             if name == "cli_demo" or name.startswith("cli_demo."):
                 del sys.modules[name]
+
+
+def test_cli_clean_dirty_conflict_manifest_ref_and_debug_quoting(tmp_path: Path) -> None:
+    cas_dir = tmp_path / "cas"
+
+    # 1. Conflicting --clean and --dirty MUST fail!
+    rc, _, err = _run_cli(["run", "some.mod:fn", "--clean", "--dirty", "--cas-dir", str(cas_dir)])
+    assert rc != 0
+    assert "--clean" in err and "--dirty" in err
+
+    # 2. Manifest ref:// resolves as Dir(kind="manifest") without buffering full bytes!
+    folder = tmp_path / "views_dir"
+    folder.mkdir()
+    (folder / "a.txt").write_text("hi", encoding="utf-8")
+    rc, _, _ = _run_cli(
+        ["asset", "put", str(folder), "ref://demo/views", "--cas-dir", str(cas_dir)]
+    )
+    assert rc == 0
+    store = LocalStore(cas_dir)
+    resolved = cli._resolve_input_arg("ref://demo/views", store)
+    from work import Dir
+
+    assert isinstance(resolved, Dir)
+    assert resolved.ref is not None and resolved.ref.kind == "manifest"
+
+    # 3. debug --in-container shell-quotes untrusted job IDs and image names!
+    bad_job = "j_1; echo pwned"
+    store.record_invocation(bad_job, {"op": "demo__op", "inputs": {}})
+    rc, out, _ = _run_cli(
+        [
+            "debug",
+            "--job",
+            bad_job,
+            "--in-container",
+            "--image",
+            "img;id",
+            "--cas-dir",
+            str(cas_dir),
+        ]
+    )
+    assert rc == 0
+    assert "'j_1; echo pwned'" in out
+    assert "'img;id'" in out

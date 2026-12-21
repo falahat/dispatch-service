@@ -6,13 +6,16 @@ Commit-before-ack invariant:
 3. Invoke the registered user handler `(job_key, result, provenance) -> AckDisposition`.
 4. Call `plane_client.ack(job_id, disposition.value)` ONLY AFTER the handler returns
    `AckDisposition.PERSISTED` or `AckDisposition.REJECTED`.
-5. On any transient exception (DB error, CAS unreachable, integrity error), do NOT ack so
-   `dispatch-service` redelivers cleanly.
+5. On any transient exception (DB error, CAS unreachable, integrity error), do NOT ack;
+   close the current subscription and re-subscribe after a short backoff so `dispatcherd`
+   redelivers the un-acked `PERSISTING` job cleanly.
 """
 
 from __future__ import annotations
 
+import logging
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +24,8 @@ from typing import Any, Generic, TypeVar
 from .stage import Stage, reconstruct_stage_output
 from .store import CasClientProtocol, PlaneClientProtocol, RemoteStore, safe_rmtree
 from .types import AckDisposition, Provenance
+
+logger = logging.getLogger(__name__)
 
 R = TypeVar("R")
 
@@ -42,22 +47,41 @@ class CompletionWorker:
         cas_client: CasClientProtocol,
         *,
         staging_dir: Path | None = None,
+        resubscribe_backoff_s: float = 0.5,
     ) -> None:
         self.plane_client = plane_client
         self.cas_client = cas_client
+        self._owns_staging = staging_dir is None
         self._staging_root = (
             Path(staging_dir)
             if staging_dir is not None
             else Path(tempfile.mkdtemp(prefix="work_worker_"))
         )
         self._staging_root.mkdir(parents=True, exist_ok=True)
+        self._resubscribe_backoff_s = max(0.0, float(resubscribe_backoff_s))
+        self._stopped = False
         self._store = RemoteStore(
             cas_client=cas_client,
             plane_client=plane_client,
-            identity_hex="worker",
+            identity_hex="00",
             local_staging_dir=self._staging_root / "_meta",
         )
         self._handlers: dict[str, _RegisteredHandler[Any]] = {}
+
+    def close(self) -> None:
+        """Stop completion subscription and clean up worker staging files."""
+        self._stopped = True
+        stop_fn = getattr(self.plane_client, "stop_completions", None)
+        if callable(stop_fn):
+            stop_fn()
+        if self._owns_staging:
+            safe_rmtree(self._staging_root)
+
+    def __enter__(self) -> CompletionWorker:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def on_complete(
         self,
@@ -133,19 +157,41 @@ class CompletionWorker:
         max_events: int | None = None,
         on_error: Callable[[str, Exception], None] | None = None,
     ) -> int:
-        """Consume `plane_client.completions()`, deferring ack on any transient error."""
+        """Consume `plane_client.completions()`, re-subscribing on transient errors."""
         acked = 0
         seen = 0
-        for completion in self.plane_client.completions():
-            seen += 1
-            job_id = str(completion.get("job_id", "<unknown>"))
-            try:
-                self.process_one(completion)
-                acked += 1
-            except Exception as exc:
-                # Never ack on error so the plane redelivers cleanly.
-                if on_error is not None:
-                    on_error(job_id, exc)
+        self._stopped = False
+
+        while not self._stopped:
+            resubscribe = False
+            for completion in self.plane_client.completions():
+                seen += 1
+                job_id = str(completion.get("job_id", "<unknown>"))
+                try:
+                    self.process_one(completion)
+                    acked += 1
+                except Exception as exc:
+                    # Never ack on transient error; close subscription so dispatcherd redelivers.
+                    logger.warning(
+                        "Completion handler deferred ack for job %s; re-subscribing: %s",
+                        job_id,
+                        exc,
+                    )
+                    if on_error is not None:
+                        on_error(job_id, exc)
+                    stop_fn = getattr(self.plane_client, "stop_completions", None)
+                    if callable(stop_fn):
+                        stop_fn()
+                    resubscribe = True
+                    break
+                if max_events is not None and seen >= max_events:
+                    return acked
+
+            if not resubscribe:
+                break
             if max_events is not None and seen >= max_events:
                 break
+            if self._resubscribe_backoff_s > 0.0:
+                time.sleep(self._resubscribe_backoff_s)
+
         return acked

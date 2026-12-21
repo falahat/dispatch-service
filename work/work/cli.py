@@ -3,28 +3,38 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
+import os
 import shlex
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
 from .config import (
+    EnvSpec,
+    PlatformConfig,
     hash_uv_lock_slice,
     load_client_config,
     load_env_lock,
     load_platform_config,
     write_env_lock,
 )
-from .executor import LocalInProcExecutor, TargetSpec, ensure_clean_or_warn, select_target
+from .executor import (
+    DispatchPlaneExecutor,
+    LocalInProcExecutor,
+    TargetSpec,
+    ensure_clean_or_warn,
+    select_target,
+)
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import load_models_lock, sync_models
 from .stage import Stage, Workflow, collect_output_handles, use_executor
-from .store import LocalStore, Store
+from .store import LocalStore, RemoteStore, Store
 from .types import ArtifactRef, Dir, File, validate_digest
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
@@ -104,6 +114,79 @@ def _open_local_store(cas_dir: str | None) -> LocalStore:
     return LocalStore(Path(cas_dir) if cas_dir else load_client_config().local_cas_dir)
 
 
+def _load_platform_for_cli(platform_arg: str | None) -> PlatformConfig:
+    path = Path(platform_arg or "platform.toml")
+    if path.is_file():
+        return load_platform_config(path)
+    if platform_arg is not None:
+        raise FileNotFoundError(f"Platform config not found: {path}")
+    return PlatformConfig(
+        Path.cwd().name or "work",
+        "default",
+        envs={"default": EnvSpec("default", "", "")},
+    )
+
+
+def _connect_remote_clients(addr: str, cas_url: str, cred_path: Path) -> tuple[Any, Any, str]:
+    dc_mod: Any = importlib.import_module("dispatch_client")
+    cas_mod: Any = importlib.import_module("dispatch_client.cas")
+    cred = cas_mod.Credential.load(cred_path)
+    return dc_mod.DispatchClient(addr), cas_mod.CasClient(cas_url, cred), str(cred.pubkey_hex)
+
+
+@contextlib.contextmanager
+def _open_remote_runtime(
+    args: argparse.Namespace, stderr: TextIO
+) -> Iterator[tuple[RemoteStore, DispatchPlaneExecutor]]:
+    cfg = load_client_config()
+    addr = str(args.addr or os.environ.get("DISPATCH_ADDR") or cfg.control_plane).strip()
+    cas_url = str(args.cas_url or os.environ.get("DISPATCH_CAS_URL") or cfg.cas_url).strip()
+    cred_raw = args.credential or os.environ.get("DISPATCH_CREDENTIAL") or (
+        str(cfg.credential) if cfg.credential is not None else ""
+    )
+    if not addr or not cas_url or not cred_raw:
+        raise ValueError(
+            "Remote execution (--no-local) requires --addr/control_plane, "
+            "--cas-url/cas_url, and --credential/credential"
+        )
+    cred_path = Path(str(cred_raw)).expanduser()
+    plane_client, cas_client, pubkey_hex = _connect_remote_clients(addr, cas_url, cred_path)
+    try:
+        staging = Path(args.cas_dir) if args.cas_dir else cfg.local_cas_dir
+        store = RemoteStore(
+            cas_client,
+            plane_client,
+            identity_hex=cfg.identity_hex or pubkey_hex,
+            local_staging_dir=staging,
+        )
+        platform = _load_platform_for_cli(getattr(args, "platform", None))
+        env_lock_path = Path(args.env_lock) if getattr(args, "env_lock", None) else Path(
+            "env.lock.json"
+        )
+        models_lock_path = Path(args.models_lock) if getattr(args, "models_lock", None) else Path(
+            "models.lock.json"
+        )
+        ex = DispatchPlaneExecutor(
+            store,
+            plane_client,
+            platform,
+            env_lock=load_env_lock(env_lock_path) if env_lock_path.is_file() else None,
+            models_lock=load_models_lock(models_lock_path) if models_lock_path.is_file() else None,
+            repo_root=Path.cwd(),
+            clean=bool(args.clean),
+            dirty=True if args.dirty else (False if args.clean else None),
+            budget_usd=Decimal(args.budget),
+            prefer_nodes=list(args.prefer),
+            explain_miss=bool(getattr(args, "explain_miss", False)),
+            stderr=stderr,
+        )
+        yield store, ex
+    finally:
+        close = getattr(plane_client, "close", None)
+        if callable(close):
+            close()
+
+
 def render_lineage(target: str, store: Store, *, max_depth: int = 16) -> str:
     if target.startswith(("ref://", "cas://")):
         digest = _ref_from_uri(target, store)[0].digest
@@ -145,11 +228,14 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         raise ValueError("Cannot pass both --clean and --dirty")
     if Decimal(args.budget) < Decimal("0.00"):
         raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
+    target = _load_target_obj(args.target)
     if not args.local:
-        cfg = load_client_config()
-        if not cfg.control_plane or not cfg.cas_url:
-            raise ValueError("Remote execution (--no-local) requires control_plane and cas_url")
-        raise NotImplementedError("Remote CLI transport requires dispatch_client connection setup")
+        with _open_remote_runtime(args, stderr) as (rstore, rex):
+            kw = _parse_call_kwargs(args, rstore)
+            with use_executor(rex):
+                result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
+            _emit_run_result(result, rstore, args.out, stdout)
+        return 0
     store = _open_local_store(args.cas_dir)
     if args.clean:
         lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
@@ -158,7 +244,6 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             repo_root=Path.cwd(), clean_required=True, image_revision=rev,
             interactive=False, stderr=stderr,
         )
-    target = _load_target_obj(args.target)
     ex = LocalInProcExecutor(
         store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
         models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
@@ -167,8 +252,13 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     kw = _parse_call_kwargs(args, store)
     with use_executor(ex):
         result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
-    if args.out:
-        out_dir = Path(args.out)
+    _emit_run_result(result, store, args.out, stdout)
+    return 0
+
+
+def _emit_run_result(result: Any, store: Store, out_arg: str | None, stdout: TextIO) -> None:
+    if out_arg:
+        out_dir = Path(out_arg)
         out_dir.mkdir(parents=True, exist_ok=True)
         for slot, h in collect_output_handles(result):
             ref = h.ref or (
@@ -178,19 +268,33 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             stdout.write(f"Copied output -> {store.export_output(ref, dest)}\n")
     else:
         stdout.write(f"OK: {result!r}\n")
-    return 0
 
 
-def _cmd_plan(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
+def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
-    store = _open_local_store(args.cas_dir)
     target, budget = _load_target_obj(args.target), Decimal(args.budget)
     stdout.write(
         f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; "
         "policy: idle free local > idle free LAN > cheapest cloud):\n"
     )
-    if isinstance(target, Stage):
+    if not isinstance(target, Stage):
+        stdout.write(f"  workflow {getattr(target, 'name', args.target)} (dynamic DAG)\n")
+        return 0
+    if not args.local:
+        with _open_remote_runtime(args, stderr) as (rstore, rex):
+            kw = _parse_call_kwargs(args, rstore)
+            hit = rex.lookup(target, (), kw)
+            res = target.resolve_resources(target.bind_arguments(**kw))
+            try:
+                chosen = select_target(
+                    res, rex._fleet_targets(), budget_usd=budget, prefer_nodes=args.prefer
+                )
+                tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
+            except Exception as exc:
+                tgt = f"UNAVAILABLE ({exc})"
+    else:
+        store = _open_local_store(args.cas_dir)
         kw = _parse_call_kwargs(args, store)
         hit = LocalInProcExecutor(store, dirty=not args.clean).lookup(target, (), kw)
         res = target.resolve_resources(target.bind_arguments(**kw))
@@ -202,12 +306,10 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
             tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
         except Exception as exc:
             tgt = f"UNAVAILABLE ({exc})"
-        stdout.write(
-            f"  {target.op:<32} {'HIT' if hit is not None else 'MISS':<8} "
-            f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
-        )
-    else:
-        stdout.write(f"  workflow {getattr(target, 'name', args.target)} (dynamic DAG)\n")
+    stdout.write(
+        f"  {target.op:<32} {'HIT' if hit is not None else 'MISS':<8} "
+        f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
+    )
     return 0
 
 
@@ -350,7 +452,16 @@ def build_parser() -> argparse.ArgumentParser:
         io_p.add_argument(n, action="append", default=[])
     mode_p.add_argument("--local", action=argparse.BooleanOptionalAction, default=True)
     _flags(mode_p, "--dirty", "--clean")
-    _opts(mode_p, ("--budget", "0.00"))
+    _opts(
+        mode_p,
+        ("--budget", "0.00"),
+        ("--addr", None),
+        ("--cas-url", None),
+        ("--credential", None),
+        ("--platform", None),
+        ("--env-lock", None),
+        ("--models-lock", None),
+    )
     mode_p.add_argument("--prefer", action="append", default=[])
 
     parser = argparse.ArgumentParser(prog="work", description="Typed workflow & Action Cache CLI")
@@ -359,7 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = _add_sub(sub, "run", _cmd_run, [cas_p, io_p, mode_p])
     p_run.add_argument("target")
     _flags(p_run, "--explain-miss", "--pdb")
-    _opts(p_run, ("--out", None), ("--env-lock", None), ("--models-lock", None))
+    _opts(p_run, ("--out", None))
 
     _add_sub(sub, "plan", _cmd_plan, [cas_p, io_p, mode_p]).add_argument("target")
     c_sub = sub.add_parser("cache").add_subparsers(dest="cache_cmd", required=True)

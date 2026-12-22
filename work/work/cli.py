@@ -1,9 +1,8 @@
-"""Unified `work` CLI (run, plan, cache explain, debug, lineage, asset, env, models, smoke)."""
+"""Push-only `work` CLI (run, plan, exec-spec, cache, debug, lineage, asset, env, models, smoke)."""
 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import ctypes
 import importlib
 import json
@@ -13,12 +12,18 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, TextIO, get_origin
 
+from .cloudrun import (
+    CloudRunPushExecutor,
+    compute_task_timeout_s,
+    execute_run_spec,
+)
 from .config import (
+    CloudRunTargetSpec,
     EnvSpec,
     PlatformConfig,
     hash_lockfiles,
@@ -30,7 +35,6 @@ from .config import (
 )
 from .cost import DEFAULT_LINK_PROFILES, LinkProfile, StageEstimate, decide_fetch_vs_recompute
 from .executor import (
-    DispatchPlaneExecutor,
     LocalInProcExecutor,
     TargetSpec,
     ensure_clean_or_warn,
@@ -47,11 +51,20 @@ from .stage import (
     collect_output_handles,
     use_executor,
 )
-from .store import LocalStore, RemoteStore, Store
-from .types import ActionRecord, ArtifactRef, Dir, File, validate_digest
+from .store import LocalStore, Store
+from .types import (
+    ActionRecord,
+    ArtifactRef,
+    BudgetExceededError,
+    Dir,
+    File,
+    NoQualifiedTargetError,
+    validate_digest,
+)
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
 _MAP_BRACKET_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
+_ZERO = Decimal("0.00")
 
 
 def _load_target_obj(spec: str) -> Any:
@@ -70,6 +83,13 @@ def _load_target_obj(spec: str) -> Any:
             if isinstance(obj, kind):
                 return obj
     raise LookupError(f"No @workflow or @stage found in module {spec!r}")
+
+
+def _canonical_target_ref(spec: str, obj: Any) -> str:
+    if ":" in spec:
+        return spec
+    fn = obj.fn if isinstance(obj, Stage | Workflow) else obj
+    return f"{fn.__module__}:{fn.__qualname__}"
 
 
 def _split_kv(item: str) -> tuple[str, str]:
@@ -115,31 +135,41 @@ def _ref_from_uri(uri: str, store: Store) -> tuple[ArtifactRef, str]:
     raise ValueError(f"Expected explicit ref:// or cas:// URI, got {uri!r}")
 
 
-def _resolve_input_arg(raw: str, store: Store) -> File[None] | Dir[None]:
+def _resolve_input_arg(
+    raw: str, store: Store, *, stage_local_paths: bool = True
+) -> File[None] | Dir[None]:
     if raw.startswith(("ref://", "cas://")):
         ref, name = _ref_from_uri(raw, store)
         return Dir(ref, filename=name) if ref.kind == "manifest" else File(ref, filename=name)
     p = Path(raw)
     if p.is_dir():
+        if not stage_local_paths:
+            return Dir.from_path(p)
         return Dir(store.put_dir(p), p.name or "dir", None, p)
     if p.is_file():
+        if not stage_local_paths:
+            return File.from_path(p)
         return File(store.put_file(p), p.name, None, p)
     raise FileNotFoundError(f"Input path does not exist: {raw}")
 
 
 def _parse_call_kwargs(
-    args: argparse.Namespace, store: Store, target: Any = None
+    args: argparse.Namespace,
+    store: Store,
+    target: Any = None,
+    *,
+    stage_local_paths: bool = True,
 ) -> dict[str, Any]:
     hints: dict[str, Any] = {}
     if target is not None:
-        fn = target.fn if isinstance(target, (Stage, Workflow)) else target
+        fn = target.fn if isinstance(target, Stage | Workflow) else target
         hints = _safe_hints(fn)
 
     seq_inputs: dict[str, list[File[None] | Dir[None]]] = {}
     map_inputs: dict[str, dict[str, File[None] | Dir[None]]] = {}
     for item in args.input:
         k, v = _split_kv(item)
-        handle = _resolve_input_arg(v, store)
+        handle = _resolve_input_arg(v, store, stage_local_paths=stage_local_paths)
         if (mapped := _split_mapping_key(k)) is not None:
             param, subkey = mapped
             if param in seq_inputs:
@@ -280,64 +310,41 @@ def _load_platform_for_cli(platform_arg: str | None) -> PlatformConfig:
     )
 
 
-def _connect_remote_clients(addr: str, cas_url: str, cred_path: Path) -> tuple[Any, Any, str]:
-    dc_mod: Any = importlib.import_module("dispatch_client")
-    cas_mod: Any = importlib.import_module("dispatch_client.cas")
-    cred = cas_mod.Credential.load(cred_path)
-    return dc_mod.DispatchClient(addr), cas_mod.CasClient(cas_url, cred), str(cred.pubkey_hex)
+def _resolve_exec_target_arg(args: argparse.Namespace) -> str:
+    exec_target = str(getattr(args, "exec_target", "auto") or "auto").strip()
+    local_flag = getattr(args, "local", None)
+    if local_flag is True:
+        if exec_target not in ("auto", "local"):
+            raise ValueError(f"Cannot combine --local with --target {exec_target!r}")
+        return "local"
+    return exec_target
 
 
-@contextlib.contextmanager
-def _open_remote_runtime(
-    args: argparse.Namespace, stderr: TextIO
-) -> Iterator[tuple[RemoteStore, DispatchPlaneExecutor]]:
+def _make_cloudrun_executor(
+    cr_target: CloudRunTargetSpec,
+    platform: PlatformConfig,
+    args: argparse.Namespace,
+    *,
+    local_store: LocalStore | None,
+    stderr: TextIO,
+) -> CloudRunPushExecutor:
     cfg = load_client_config()
-    addr = str(args.addr or os.environ.get("DISPATCH_ADDR") or cfg.control_plane).strip()
-    cas_url = str(args.cas_url or os.environ.get("DISPATCH_CAS_URL") or cfg.cas_url).strip()
-    cred_raw = args.credential or os.environ.get("DISPATCH_CREDENTIAL") or (
-        str(cfg.credential) if cfg.credential is not None else ""
+    env_lock_path = Path(args.env_lock) if getattr(args, "env_lock", None) else Path(
+        "env.lock.json"
     )
-    if not addr or not cas_url or not cred_raw:
-        raise ValueError(
-            "Remote execution (--no-local) requires --addr/control_plane, "
-            "--cas-url/cas_url, and --credential/credential"
-        )
-    cred_path = Path(str(cred_raw)).expanduser()
-    plane_client, cas_client, pubkey_hex = _connect_remote_clients(addr, cas_url, cred_path)
-    try:
-        staging = Path(args.cas_dir) if args.cas_dir else cfg.local_cas_dir
-        store = RemoteStore(
-            cas_client,
-            plane_client,
-            identity_hex=cfg.identity_hex or pubkey_hex,
-            local_staging_dir=staging,
-        )
-        platform = _load_platform_for_cli(getattr(args, "platform", None))
-        env_lock_path = Path(args.env_lock) if getattr(args, "env_lock", None) else Path(
-            "env.lock.json"
-        )
-        cost_est_raw = getattr(args, "cost_estimate", None)
-        ex = DispatchPlaneExecutor(
-            store,
-            plane_client,
-            platform,
-            env_lock=load_env_lock(env_lock_path) if env_lock_path.is_file() else None,
-            models_lock=_load_models_lock_for_cli(args),
-            repo_root=Path.cwd(),
-            clean=bool(args.clean),
-            dirty=True if args.dirty else (False if args.clean else None),
-            budget_usd=Decimal(args.budget),
-            prefer_nodes=list(args.prefer),
-            explain_miss=bool(getattr(args, "explain_miss", False)),
-            lane=getattr(args, "lane", None),
-            cost_estimate_usd=Decimal(str(cost_est_raw)) if cost_est_raw else None,
-            stderr=stderr,
-        )
-        yield store, ex
-    finally:
-        close = getattr(plane_client, "close", None)
-        if callable(close):
-            close()
+    return CloudRunPushExecutor(
+        cr_target,
+        platform,
+        env_lock=load_env_lock(env_lock_path) if env_lock_path.is_file() else None,
+        models_lock=_load_models_lock_for_cli(args),
+        repo_root=Path.cwd(),
+        identity_hex=cfg.identity_hex or "local",
+        clean=bool(args.clean),
+        dirty=True if args.dirty else (False if args.clean else None),
+        budget_usd=Decimal(args.budget),
+        local_store=local_store,
+        stderr=stderr,
+    )
 
 
 def render_lineage(target: str, store: Store, *, max_depth: int = 16) -> str:
@@ -376,22 +383,70 @@ def render_lineage(target: str, store: Store, *, max_depth: int = 16) -> str:
     return "\n".join(lines)
 
 
+def _select_cloudrun_or_local(
+    exec_target: str,
+    target_obj: Any,
+    kw: Mapping[str, Any],
+    platform: PlatformConfig,
+    budget: Decimal,
+) -> CloudRunTargetSpec | None:
+    """Return `None` for local execution or a `CloudRunTargetSpec` for Cloud Run push."""
+    if exec_target == "local":
+        return None
+    if exec_target != "auto":
+        return platform.target_for(exec_target)
+    if not platform.targets or not isinstance(target_obj, Stage):
+        return None
+    local_spec = _probe_local_target()
+    candidates = [
+        local_spec,
+        *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
+    ]
+    res = target_obj.resolve_resources(target_obj.bind_arguments(**kw))
+    chosen = select_target(res, candidates, budget_usd=budget)
+    if chosen.tier == "local":
+        return None
+    return platform.target_for(chosen.node)
+
+
 def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
-    if Decimal(args.budget) < Decimal("0.00"):
+    budget = Decimal(args.budget)
+    if budget < _ZERO:
         raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
-    target = _load_target_obj(args.target)
-    if not args.local:
-        with _open_remote_runtime(args, stderr) as (rstore, rex):
-            kw = _parse_call_kwargs(args, rstore, target)
-            with use_executor(rex):
-                result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
-            _emit_run_result(result, rstore, args.out, stdout)
-        return 0
+    exec_target = _resolve_exec_target_arg(args)
+    platform = _load_platform_for_cli(getattr(args, "platform", None))
+    target = _load_target_obj(args.spec)
+
+    # Defer local disk CAS staging until we know whether we are running locally or pushing to GCS.
     with _open_local_store(
         args.cas_dir, getattr(args, "backing_cas_dir", None), async_backing=True
     ) as store:
+        kw = _parse_call_kwargs(
+            args, store, target, stage_local_paths=(exec_target == "local")
+        )
+        cr_target = _select_cloudrun_or_local(exec_target, target, kw, platform, budget)
+        if cr_target is not None:
+            cr_ex = _make_cloudrun_executor(
+                cr_target, platform, args, local_store=store, stderr=stderr
+            )
+            outcome = cr_ex.execute_target(
+                _canonical_target_ref(args.spec, target),
+                target,
+                kw,
+                out_dir=Path(args.out) if args.out else None,
+                budget_usd=budget,
+            )
+            if outcome.exported_paths:
+                for p in outcome.exported_paths:
+                    stdout.write(f"Copied output -> {p}\n")
+            else:
+                tag = "HIT" if outcome.cached else f"execution={outcome.execution_name}"
+                n_out = len(outcome.result.outputs)
+                stdout.write(f"OK ({cr_target.name}; {tag}; outputs={n_out})\n")
+            return 0
+
         if args.clean:
             lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
             rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
@@ -405,7 +460,6 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             models_root=_resolve_models_root(args),
             stderr=stderr,
         )
-        kw = _parse_call_kwargs(args, store, target)
         with use_executor(ex):
             result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
         _emit_run_result(result, store, args.out, stdout)
@@ -429,40 +483,84 @@ def _emit_run_result(result: Any, store: Store, out_arg: str | None, stdout: Tex
 def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
-    target, budget = _load_target_obj(args.target), Decimal(args.budget)
+    budget = Decimal(args.budget)
+    if budget < _ZERO:
+        raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
+    exec_target = _resolve_exec_target_arg(args)
+    platform = _load_platform_for_cli(getattr(args, "platform", None))
+    target = _load_target_obj(args.spec)
     stdout.write(
         f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; "
-        "policy: idle free local > idle free LAN > cheapest cloud):\n"
+        "policy: local > cheapest declared cloudrun target):\n"
     )
+
     if not isinstance(target, Stage):
-        stdout.write(f"  workflow {getattr(target, 'name', args.target)} (dynamic DAG)\n")
+        if exec_target not in ("auto", "local"):
+            cr_target = platform.target_for(exec_target)
+            timeout_s = compute_task_timeout_s(cr_target, budget)
+            est = TargetSpec.from_cloudrun_target(cr_target).estimated_cost_usd()
+            stdout.write(
+                f"  workflow {getattr(target, 'name', args.spec)} (dynamic DAG) -> "
+                f"{cr_target.name} (~${est:.2f}; ${cr_target.cost_usd_per_hour}/hr; "
+                f"timeout<={timeout_s}s)\n"
+            )
+            return 0
+        stdout.write(f"  workflow {getattr(target, 'name', args.spec)} (dynamic DAG)\n")
         return 0
-    miss_reasons: list[str] = []
-    rec: ActionRecord | None = None
-    chosen: TargetSpec | None = None
-    link: LinkProfile = DEFAULT_LINK_PROFILES["local"]
-    if not args.local:
-        with _open_remote_runtime(args, stderr) as (rstore, rex):
-            kw = _parse_call_kwargs(args, rstore, target)
-            prep = rex._prepare(target, (), kw)
-            rec = rex._check_hit(prep)
-            res = target.resolve_resources(target.bind_arguments(**kw))
-            try:
-                chosen = select_target(
-                    res, rex._candidate_targets(target.lane),
-                    budget_usd=budget, prefer_nodes=args.prefer,
-                )
-                tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
-            except Exception as exc:
-                tgt = f"UNAVAILABLE ({exc})"
-            link = DEFAULT_LINK_PROFILES[
-                "wan" if (chosen is not None and chosen.tier == "cloud") else "lan"
-            ]
-            if rec is None and args.explain_miss:
-                miss_reasons = _plan_miss_reasons(rstore, target.op, prep.components)
+
+    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
+    kw = _parse_call_kwargs(
+        args, store, target, stage_local_paths=(exec_target == "local")
+    )
+    res = target.resolve_resources(target.bind_arguments(**kw))
+
+    if exec_target == "local":
+        candidates = [_probe_local_target()]
+    elif exec_target == "auto":
+        candidates = [
+            _probe_local_target(),
+            *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
+        ]
     else:
-        store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
-        kw = _parse_call_kwargs(args, store, target)
+        candidates = [TargetSpec.from_cloudrun_target(platform.target_for(exec_target))]
+
+    chosen: TargetSpec | None = None
+    budget_failed: BudgetExceededError | None = None
+    try:
+        chosen = select_target(res, candidates, budget_usd=budget)
+        if chosen.tier == "cloud":
+            cr_t = platform.target_for(chosen.node)
+            timeout_s = compute_task_timeout_s(cr_t, budget)
+            tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f}; timeout<={timeout_s}s)"
+        else:
+            tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
+    except BudgetExceededError as exc:
+        budget_failed = exc
+        tgt = f"UNAVAILABLE ({exc})"
+    except NoQualifiedTargetError as exc:
+        tgt = f"UNAVAILABLE ({exc})"
+
+    rec: ActionRecord | None = None
+    miss_reasons: list[str] = []
+    link: LinkProfile = DEFAULT_LINK_PROFILES["local"]
+
+    if budget_failed is not None:
+        stdout.write(
+            f"  {target.op:<32} {'BLOCKED':<34} "
+            f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
+        )
+        raise budget_failed
+
+    if chosen is not None and chosen.tier == "cloud":
+        cr_target = platform.target_for(chosen.node)
+        cr_ex = _make_cloudrun_executor(
+            cr_target, platform, args, local_store=store, stderr=stderr
+        )
+        rec, comps = cr_ex.check_stage_cache(target, (), kw)
+        link = DEFAULT_LINK_PROFILES["cloud_same_region"]
+        if rec is None and args.explain_miss:
+            miss_reasons = _plan_miss_reasons(store, target.op, comps)
+    else:
         lex = LocalInProcExecutor(
             store, dirty=not args.clean,
             models_lock=_load_models_lock_for_cli(args),
@@ -470,19 +568,12 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         )
         prep = lex._prepare(target, (), kw)
         rec = lex._check_hit(prep)
-        res = target.resolve_resources(target.bind_arguments(**kw))
-        try:
-            chosen = select_target(
-                res, [_probe_local_target()], budget_usd=budget, prefer_nodes=args.prefer,
-            )
-            tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
-        except Exception as exc:
-            tgt = f"UNAVAILABLE ({exc})"
         link = DEFAULT_LINK_PROFILES[
             "cloud_same_region" if store.backing_dir is not None else "local"
         ]
         if rec is None and args.explain_miss:
             miss_reasons = _plan_miss_reasons(store, target.op, prep.components)
+
     cache_note = _format_plan_cache_note(rec, chosen, link)
     stdout.write(
         f"  {target.op:<32} {cache_note:<34} "
@@ -493,12 +584,36 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     return 0
 
 
+def _cmd_exec_spec(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    raw_spec = args.spec_path or os.environ.get("WORK_RUN_SPEC", "")
+    if not str(raw_spec).strip():
+        raise ValueError("exec-spec requires a spec_path argument or WORK_RUN_SPEC env var")
+    cfg = load_client_config()
+    cas_raw = args.cas_dir or os.environ.get("CAS_CACHE_DIR") or str(cfg.local_cas_dir)
+    backing_raw = args.backing_cas_dir or os.environ.get("WORK_BACKING_CAS_DIR") or ""
+    app_src_raw = args.app_src or os.environ.get("APP_SRC") or ""
+    res = execute_run_spec(
+        Path(str(raw_spec)),
+        cas_dir=Path(cas_raw),
+        backing_dir=Path(backing_raw) if backing_raw.strip() else None,
+        app_src=Path(app_src_raw) if app_src_raw.strip() else None,
+        scratch_src=Path(args.scratch_src) if args.scratch_src else None,
+        models_lock_path=Path(args.models_lock) if args.models_lock else None,
+        models_root=_resolve_models_root(args),
+        stderr=stderr,
+    )
+    stdout.write(
+        f"EXEC-SPEC OK run_id={res.run_id} outputs={len(res.outputs)}\n"
+    )
+    return 0
+
+
 def _format_plan_cache_note(
     rec: ActionRecord | None, chosen: TargetSpec | None, link: LinkProfile
 ) -> str:
     if rec is None:
         return "MISS"
-    cost_hr = chosen.cost_usd_per_hour if chosen is not None else Decimal("0.00")
+    cost_hr = chosen.cost_usd_per_hour if chosen is not None else _ZERO
     est = StageEstimate.from_action_record(rec, cost_usd_per_hour=cost_hr)
     dec = decide_fetch_vs_recompute(est, link)
     if rec.provenance.wall_s > 0.0 and dec.action == "recompute":
@@ -649,14 +764,14 @@ def _cmd_models_sync(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) 
 def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     t0 = time.monotonic()
     store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
-    target = _load_target_obj(args.target)
+    target = _load_target_obj(args.spec)
     kw = _parse_call_kwargs(args, store, target)
     with use_executor(LocalInProcExecutor(store, dirty=True, stderr=stderr)):
         result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
     for _, h in collect_output_handles(result):
         if h.ref is not None and not store.has_blob(h.ref.digest):
             raise RuntimeError(f"Smoke output missing from CAS: {h.ref.digest}")
-    stdout.write(f"SMOKE PASS {args.target} in {time.monotonic() - t0:.2f}s\n")
+    stdout.write(f"SMOKE PASS {args.spec} in {time.monotonic() - t0:.2f}s\n")
     return 0
 
 
@@ -683,32 +798,38 @@ def build_parser() -> argparse.ArgumentParser:
     _opts(cas_p, ("--cas-dir", None), ("--backing-cas-dir", None))
     for n in ("--input", "--param"):
         io_p.add_argument(n, action="append", default=[])
-    mode_p.add_argument("--local", action=argparse.BooleanOptionalAction, default=True)
+    mode_p.add_argument("--target", dest="exec_target", default="auto")
+    mode_p.add_argument("--local", action="store_true", default=False)
     _flags(mode_p, "--dirty", "--clean", "--explain-miss")
     _opts(
         mode_p,
         ("--budget", "0.00"),
-        ("--addr", None),
-        ("--cas-url", None),
-        ("--credential", None),
         ("--platform", None),
         ("--env-lock", None),
         ("--models-lock", None),
         ("--models-root", None),
-        ("--lane", None),
-        ("--cost-estimate", None),
     )
-    mode_p.add_argument("--prefer", action="append", default=[])
 
     parser = argparse.ArgumentParser(prog="work", description="Typed workflow & Action Cache CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_run = _add_sub(sub, "run", _cmd_run, [cas_p, io_p, mode_p])
-    p_run.add_argument("target")
+    p_run.add_argument("spec")
     _flags(p_run, "--pdb")
     _opts(p_run, ("--out", None))
 
-    _add_sub(sub, "plan", _cmd_plan, [cas_p, io_p, mode_p]).add_argument("target")
+    _add_sub(sub, "plan", _cmd_plan, [cas_p, io_p, mode_p]).add_argument("spec")
+
+    p_exec = _add_sub(sub, "exec-spec", _cmd_exec_spec, [cas_p])
+    p_exec.add_argument("spec_path", nargs="?", default=None)
+    _opts(
+        p_exec,
+        ("--app-src", None),
+        ("--scratch-src", None),
+        ("--models-lock", None),
+        ("--models-root", None),
+    )
+
     c_sub = sub.add_parser("cache").add_subparsers(dest="cache_cmd", required=True)
     _add_sub(c_sub, "explain", _cmd_cache_explain, [cas_p]).add_argument("stage")
 
@@ -747,8 +868,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_msync.add_argument("names", nargs="*")
 
     p_smoke = _add_sub(sub, "smoke", _cmd_smoke, [cas_p, io_p])
-    p_smoke.add_argument("target")
-    p_smoke.add_argument("--local", action=argparse.BooleanOptionalAction, default=True)
+    p_smoke.add_argument("spec")
+    p_smoke.add_argument("--local", action="store_true", default=True)
     return parser
 
 

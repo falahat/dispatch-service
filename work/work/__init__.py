@@ -1,11 +1,31 @@
-"""`work` — typed workflow, Action Cache, and heterogeneous dispatch SDK."""
+"""`work` — typed workflow, Action Cache, and push-only heterogeneous compute SDK."""
 
 from __future__ import annotations
 
 from . import io
+from .cloudrun import (
+    CloudRunJobTransport,
+    CloudRunPushExecutor,
+    CloudRunRunOutcome,
+    ExecutionStatus,
+    GcloudCliTransport,
+    GcloudRunJobTransport,
+    GcsCasClient,
+    GcsTransport,
+    GoogleCloudStorageTransport,
+    OutputArtifact,
+    RunResult,
+    RunSpec,
+    compute_task_timeout_s,
+    default_gcs_transport,
+    execute_run_spec,
+    extract_dirty_overlay,
+    pack_git_dirty_bundle,
+    validate_target_ref,
+)
 from .config import (
-    BurstLaneSpec,
     ClientConfig,
+    CloudRunTargetSpec,
     DirtyConfig,
     EnvLock,
     EnvLockEntry,
@@ -29,7 +49,6 @@ from .cost import (
     decide_upload_vs_skip,
 )
 from .executor import (
-    DispatchPlaneExecutor,
     LocalInProcExecutor,
     TargetSpec,
     check_git_state,
@@ -73,7 +92,6 @@ from .store import (
     CasClientProtocol,
     LocalStore,
     PlaneClientProtocol,
-    RemoteStore,
     Store,
     safe_link_or_copy,
     safe_rmtree,
@@ -106,21 +124,27 @@ from .worker import CompletionEvent, CompletionWorker
 
 __all__ = [
     "AckDisposition", "AckResult", "ActionRecord", "ArtifactRef", "BatchSize",
-    "BudgetExceededError", "BundleLimitError", "BurstLaneSpec", "CacheHit", "CasClientProtocol",
-    "CasMissError", "ClientConfig", "CompletionEvent", "CompletionWorker", "CostDecision",
-    "DEFAULT_LINK_PROFILES", "Dir", "DirtyConfig", "DirtyTreeError", "DispatchPlaneExecutor",
-    "EnvLock", "EnvLockEntry", "EnvSpec", "Executor", "File", "IntegrityError", "LinkProfile",
-    "LocalInProcExecutor", "LocalStore", "Model", "ModelLockEntry", "ModelRef",
-    "NoQualifiedTargetError", "NotMaterializedError", "PlaneClientProtocol", "PlatformConfig",
-    "Provenance", "RemoteStore", "Resources", "Stage", "StageEstimate", "Store", "SubmittedJob",
-    "TargetSpec", "WorkError", "Workflow", "active_executor", "canonical_json",
-    "canonicalize_param", "check_ancestor_inits", "check_git_state", "check_registered_layout",
-    "check_stage_layout", "collect_stage_files", "compute_action_key", "compute_env_compat_key",
+    "BudgetExceededError", "BundleLimitError", "CacheHit", "CasClientProtocol",
+    "CasMissError", "ClientConfig", "CloudRunJobTransport", "CloudRunPushExecutor",
+    "CloudRunRunOutcome", "CloudRunTargetSpec", "CompletionEvent", "CompletionWorker",
+    "CostDecision", "DEFAULT_LINK_PROFILES", "Dir", "DirtyConfig", "DirtyTreeError",
+    "EnvLock", "EnvLockEntry", "EnvSpec", "ExecutionStatus", "Executor", "File",
+    "GcloudCliTransport", "GcloudRunJobTransport", "GcsCasClient", "GcsTransport",
+    "GoogleCloudStorageTransport", "IntegrityError", "LinkProfile", "LocalInProcExecutor",
+    "LocalStore", "Model", "ModelLockEntry", "ModelRef", "NoQualifiedTargetError",
+    "NotMaterializedError", "OutputArtifact", "PlaneClientProtocol", "PlatformConfig",
+    "Provenance", "Resources", "RunResult", "RunSpec", "Stage", "StageEstimate", "Store",
+    "SubmittedJob", "TargetSpec", "WorkError", "Workflow", "active_executor",
+    "canonical_json", "canonicalize_param", "check_ancestor_inits", "check_git_state",
+    "check_registered_layout", "check_stage_layout", "collect_stage_files",
+    "compute_action_key", "compute_env_compat_key", "compute_task_timeout_s",
     "decide_fetch_vs_recompute", "decide_stay_vs_move", "decide_upload_vs_skip",
-    "ensure_clean_or_warn", "explain_key_diff", "hash_lockfiles", "hash_manifest_dir",
-    "hash_python_file", "hash_uv_lock_slice", "io", "load_client_config", "load_env_lock",
-    "load_models_lock", "load_platform_config", "normalize_op", "output_dir", "pack_dirty_bundle",
-    "parse_gpu_spec", "resolve_model_ref", "safe_link_or_copy", "safe_rmtree", "select_target",
-    "stage", "stage_code_digest", "sync_models", "transitive_module_paths", "use_executor",
-    "use_output_dir", "workflow", "write_env_lock",
+    "default_gcs_transport", "ensure_clean_or_warn", "execute_run_spec", "explain_key_diff",
+    "extract_dirty_overlay", "hash_lockfiles", "hash_manifest_dir", "hash_python_file",
+    "hash_uv_lock_slice", "io", "load_client_config", "load_env_lock", "load_models_lock",
+    "load_platform_config", "normalize_op", "output_dir", "pack_dirty_bundle",
+    "pack_git_dirty_bundle", "parse_gpu_spec", "resolve_model_ref", "safe_link_or_copy",
+    "safe_rmtree", "select_target", "stage", "stage_code_digest", "sync_models",
+    "transitive_module_paths", "use_executor", "use_output_dir", "validate_target_ref",
+    "workflow", "write_env_lock",
 ]

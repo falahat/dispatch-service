@@ -1,0 +1,428 @@
+"""Content-addressed GCS CAS + AC client and injectable transports (SDK + `gcloud`/WSL)."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Protocol
+
+from .hashing import canonical_json, sha256_bytes, sha256_file
+from .io import check_manifest_relpath, walk_regular_files
+from .store import (
+    LocalStore,
+    _entry_target,
+    _unlink_force,
+    _validate_manifest,
+    safe_rmtree,
+)
+from .types import ActionRecord, ArtifactRef, CasMissError, IntegrityError, validate_digest
+
+_OCTET = "application/octet-stream"
+_MANIFEST_MT = "application/vnd.dispatch.manifest+json"
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_WIN_DRIVE_RE = re.compile(r"^(?P<drive>[A-Za-z]):[\\/](?P<rest>.*)$")
+
+
+def validate_run_id(run_id: str) -> str:
+    if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    return run_id
+
+
+def validate_identity(identity_hex: str) -> str:
+    ident = identity_hex or "local"
+    if not _IDENT_RE.match(ident):
+        raise ValueError(f"Invalid identity_hex: {identity_hex!r}")
+    return ident
+
+
+def _win_to_wsl_path(path: Path | str) -> str:
+    """Convert an absolute Windows drive path (`C:\\a\\b`) to a WSL `/mnt/c/a/b` path."""
+    raw = str(path)
+    m = _WIN_DRIVE_RE.match(raw) or _WIN_DRIVE_RE.match(os.path.abspath(raw))
+    if m is None:
+        raise ValueError(f"Cannot convert non-drive Windows path to WSL path: {path!r}")
+    drive = m.group("drive").lower()
+    rest = m.group("rest").replace("\\", "/").lstrip("/")
+    return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+
+
+def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
+    """Return `(command_prefix, uses_wsl)` for `gcloud`, supporting Windows WSL fallback."""
+    if (native := shutil.which("gcloud")) is not None:
+        return (native,), False
+    if os.name == "nt" and (wsl := shutil.which("wsl")) is not None:
+        for cand in ("/snap/bin/gcloud", "/usr/bin/gcloud"):
+            if subprocess.run([wsl, "-e", "test", "-x", cand], capture_output=True).returncode == 0:
+                return (wsl, "-e", cand), True
+        probe = subprocess.run([wsl, "-e", "which", "gcloud"], capture_output=True, text=True)
+        if probe.returncode == 0 and (found := probe.stdout.strip()).startswith("/"):
+            return (wsl, "-e", found), True
+    raise FileNotFoundError(
+        "gcloud CLI not found on PATH (and no WSL gcloud found on Windows). "
+        "Install Google Cloud SDK or google-cloud-storage."
+    )
+
+
+def is_gcs_not_found(stderr: str) -> bool:
+    low = stderr.lower()
+    return any(
+        tok in low
+        for tok in ("matched no objects", "404", "notfound", "not found", "does not exist")
+    )
+
+
+def _is_precondition_failed(stderr: str) -> bool:
+    low = stderr.lower()
+    return any(
+        tok in low
+        for tok in ("412", "preconditionfailed", "precondition failed", "pre-conditions")
+    )
+
+
+class GcsTransport(Protocol):
+    """Injectable transport boundary for GCS CAS/AC reads and writes."""
+
+    def exists(self, bucket: str, object_path: str) -> bool: ...
+    def read_bytes(self, bucket: str, object_path: str) -> bytes | None: ...
+    def write_bytes(
+        self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+    ) -> bool: ...
+    def upload_file(
+        self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+    ) -> bool: ...
+    def download_file(self, bucket: str, object_path: str, dest: Path) -> None: ...
+
+
+class GoogleCloudStorageTransport:
+    """Native `google-cloud-storage` Python transport (used when installed)."""
+
+    def __init__(self, client: Any | None = None) -> None:
+        gcs_mod: Any = importlib.import_module("google.cloud.storage")
+        exc_mod: Any = importlib.import_module("google.api_core.exceptions")
+        self._client: Any = client if client is not None else gcs_mod.Client()
+        self._not_found: type[Exception] = exc_mod.NotFound
+        self._precond: type[Exception] = exc_mod.PreconditionFailed
+
+    def _blob(self, bucket: str, object_path: str) -> Any:
+        return self._client.bucket(bucket).blob(object_path)
+
+    def exists(self, bucket: str, object_path: str) -> bool:
+        return bool(self._blob(bucket, object_path).exists())
+
+    def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+        try:
+            return bytes(self._blob(bucket, object_path).download_as_bytes())
+        except self._not_found:
+            return None
+
+    def write_bytes(
+        self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+    ) -> bool:
+        try:
+            self._blob(bucket, object_path).upload_from_string(
+                data, if_generation_match=(0 if if_not_exists else None)
+            )
+            return True
+        except self._precond:
+            return False
+
+    def upload_file(
+        self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+    ) -> bool:
+        try:
+            self._blob(bucket, object_path).upload_from_filename(
+                str(Path(src)), if_generation_match=(0 if if_not_exists else None)
+            )
+            return True
+        except self._precond:
+            return False
+
+    def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+        dest_p = Path(dest)
+        dest_p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._blob(bucket, object_path).download_to_filename(str(dest_p))
+        except self._not_found as exc:
+            raise CasMissError(f"gs://{bucket}/{object_path}") from exc
+
+
+class GcloudCliTransport:
+    """Zero-dependency `gcloud storage` transport with Windows WSL fallback."""
+
+    def __init__(
+        self, *, gcloud_prefix: Sequence[str] | None = None, uses_wsl: bool | None = None
+    ) -> None:
+        self._prefix = tuple(gcloud_prefix) if gcloud_prefix is not None else None
+        self._uses_wsl = uses_wsl
+
+    def _cmd_base(self) -> tuple[tuple[str, ...], bool]:
+        if self._prefix is None or self._uses_wsl is None:
+            self._prefix, self._uses_wsl = resolve_gcloud_command()
+        return self._prefix, self._uses_wsl
+
+    def _uri(self, bucket: str, object_path: str) -> str:
+        clean = object_path.lstrip("/")
+        if not bucket or not clean or ".." in clean.split("/"):
+            raise ValueError(f"Invalid GCS URI parts: bucket={bucket!r}, object={object_path!r}")
+        return f"gs://{bucket}/{clean}"
+
+    def exists(self, bucket: str, object_path: str) -> bool:
+        prefix, _ = self._cmd_base()
+        proc = subprocess.run(
+            [*prefix, "storage", "ls", "--", self._uri(bucket, object_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0:
+            return True
+        if is_gcs_not_found(proc.stderr):
+            return False
+        raise RuntimeError(f"gcloud storage ls failed ({proc.returncode}): {proc.stderr.strip()}")
+
+    def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+        prefix, _ = self._cmd_base()
+        proc = subprocess.run(
+            [*prefix, "storage", "cat", "--", self._uri(bucket, object_path)],
+            capture_output=True, check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+        err = proc.stderr.decode("utf-8", errors="replace")
+        if is_gcs_not_found(err):
+            return None
+        raise RuntimeError(f"gcloud storage cat failed ({proc.returncode}): {err.strip()}")
+
+    def write_bytes(
+        self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+    ) -> bool:
+        with tempfile.TemporaryDirectory(prefix="work_gcs_put_") as td:
+            tmp = Path(td) / "payload.bin"
+            tmp.write_bytes(data)
+            return self.upload_file(tmp, bucket, object_path, if_not_exists=if_not_exists)
+
+    def upload_file(
+        self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+    ) -> bool:
+        prefix, uses_wsl = self._cmd_base()
+        local = _win_to_wsl_path(Path(src).resolve()) if uses_wsl else str(Path(src).resolve())
+        cmd = [*prefix, "storage", "cp"]
+        if if_not_exists:
+            cmd.append("--if-generation-match=0")
+        cmd.extend(["--", local, self._uri(bucket, object_path)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            return True
+        if if_not_exists and _is_precondition_failed(proc.stderr):
+            return False
+        raise RuntimeError(
+            f"gcloud storage cp upload failed ({proc.returncode}): {proc.stderr.strip()}"
+        )
+
+    def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+        prefix, uses_wsl = self._cmd_base()
+        dest_p = Path(dest).resolve()
+        dest_p.parent.mkdir(parents=True, exist_ok=True)
+        local = _win_to_wsl_path(dest_p) if uses_wsl else str(dest_p)
+        uri = self._uri(bucket, object_path)
+        proc = subprocess.run(
+            [*prefix, "storage", "cp", "--", uri, local],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0:
+            return
+        if is_gcs_not_found(proc.stderr):
+            raise CasMissError(uri)
+        raise RuntimeError(
+            f"gcloud storage cp download failed ({proc.returncode}): {proc.stderr.strip()}"
+        )
+
+
+def default_gcs_transport() -> GcsTransport:
+    """Prefer native `google-cloud-storage` when installed; fall back cleanly to `gcloud` CLI."""
+    try:
+        return GoogleCloudStorageTransport()
+    except ImportError:
+        return GcloudCliTransport()
+
+
+class GcsCasClient:
+    """Content-addressed GCS CAS + AC client matching `LocalStore(backing_dir=...)` layout."""
+
+    def __init__(
+        self, bucket: str, cas_prefix: str = "staging/cas", *, transport: GcsTransport | None = None
+    ) -> None:
+        self.bucket = bucket
+        self.cas_prefix = cas_prefix.strip("/")
+        self.transport = transport if transport is not None else default_gcs_transport()
+
+    def blob_object(self, digest: str) -> str:
+        h = validate_digest(digest)
+        return f"{self.cas_prefix}/blobs/sha256/{h[:2]}/{h}"
+
+    def ac_object(self, action_key: str, *, dirty: bool, identity_hex: str) -> str:
+        key_hex, ident = validate_digest(action_key), validate_identity(identity_hex)
+        if dirty:
+            return f"{self.cas_prefix}/ac/dirty/{ident}/{key_hex}.json"
+        return f"{self.cas_prefix}/ac/clean/{key_hex}.json"
+
+    def run_object(self, run_id: str, relname: str) -> str:
+        return f"{self.cas_prefix}/runs/{validate_run_id(run_id)}/{check_manifest_relpath(relname)}"
+
+    def has_blob(self, digest: str) -> bool:
+        return self.transport.exists(self.bucket, self.blob_object(digest))
+
+    def put_bytes(self, data: bytes, *, media_type: str = _OCTET) -> ArtifactRef:
+        digest = sha256_bytes(data)
+        obj = self.blob_object(digest)
+        if not self.transport.exists(self.bucket, obj):
+            self.transport.write_bytes(self.bucket, obj, data, if_not_exists=True)
+        return ArtifactRef(digest, len(data), "blob", media_type)
+
+    def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef:
+        p = Path(src)
+        digest, size = sha256_file(p), p.stat().st_size
+        obj = self.blob_object(digest)
+        if not self.transport.exists(self.bucket, obj):
+            self.transport.upload_file(p, self.bucket, obj, if_not_exists=True)
+        return ArtifactRef(digest, size, "blob", media_type)
+
+    def put_dir(self, src: Path) -> ArtifactRef:
+        if not (p := Path(src)).is_dir():
+            raise NotADirectoryError(f"put_dir requires a directory: {src}")
+        entries = [
+            {"path": rel, "address": (r := self.put_file(fp)).digest, "size": r.size_bytes}
+            for rel, fp in walk_regular_files(p)
+        ]
+        manifest = {"kind": "manifest/v0", "entries": sorted(entries, key=lambda e: str(e["path"]))}
+        _validate_manifest(manifest)
+        ref = self.put_bytes(canonical_json(manifest).encode("utf-8"), media_type=_MANIFEST_MT)
+        return ArtifactRef(ref.digest, ref.size_bytes, "manifest", _MANIFEST_MT)
+
+    def upload_from_local_store(self, ref: ArtifactRef, local_store: LocalStore) -> ArtifactRef:
+        """Ensure `ref` (and manifest child blobs) exist in GCS CAS from `local_store`."""
+        if ref.kind == "manifest":
+            if self.has_blob(ref.digest):
+                return ref
+            raw_manifest = local_store.get_bytes(ref.digest)
+            for item in _validate_manifest(json.loads(raw_manifest.decode("utf-8"))):
+                b_digest = str(item["address"])
+                if not self.has_blob(b_digest):
+                    up = self.put_file(local_store._require_blob(b_digest))
+                    if up.digest != b_digest:
+                        raise IntegrityError(
+                            f"Local CAS blob corrupted before GCS upload: expected {b_digest}"
+                        )
+            self.put_bytes(raw_manifest, media_type=_MANIFEST_MT)
+            return ref
+        if not self.has_blob(ref.digest):
+            up = self.put_file(local_store._require_blob(ref.digest), media_type=ref.media_type)
+            if up.digest != ref.digest:
+                raise IntegrityError(
+                    f"Local CAS blob corrupted before GCS upload: expected {ref.digest}"
+                )
+        return ref
+
+    def get_bytes(self, digest: str) -> bytes:
+        data = self.transport.read_bytes(self.bucket, self.blob_object(digest))
+        if data is None:
+            raise CasMissError(digest)
+        if sha256_bytes(data) != digest:
+            raise IntegrityError(f"GCS CAS blob corrupted for {digest}")
+        return data
+
+    def download_blob(self, ref: ArtifactRef, dest: Path) -> Path:
+        dest_p = Path(dest)
+        dest_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest_p.with_name(f".{dest_p.name}.dl.{os.getpid()}.{uuid.uuid4().hex}")
+        try:
+            self.transport.download_file(self.bucket, self.blob_object(ref.digest), tmp)
+            h, size = hashlib.sha256(), 0
+            with tmp.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+                    size += len(chunk)
+            if "sha256:" + h.hexdigest() != ref.digest:
+                raise IntegrityError(f"Downloaded GCS blob checksum mismatch for {ref.digest}")
+            if size != ref.size_bytes:
+                raise IntegrityError(
+                    f"Downloaded GCS blob size mismatch for {ref.digest}: "
+                    f"expected {ref.size_bytes}, got {size}"
+                )
+            os.replace(tmp, dest_p)
+            return dest_p
+        except BaseException:
+            _unlink_force(tmp)
+            raise
+
+    def download_dir(self, ref: ArtifactRef, dest: Path) -> Path:
+        entries = _validate_manifest(json.loads(self.get_bytes(ref.digest).decode("utf-8")))
+        dest_p = Path(dest)
+        dest_p.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".gcs_mat_", dir=dest_p.parent))
+        try:
+            for item in entries:
+                self.download_blob(
+                    ArtifactRef(str(item["address"]), int(item["size"]), "blob"),
+                    _entry_target(staging, str(item["path"])),
+                )
+            safe_rmtree(dest_p)
+            os.replace(staging, dest_p)
+            return dest_p
+        except BaseException:
+            safe_rmtree(staging)
+            raise
+
+    def export_output(self, ref: ArtifactRef, dest: Path) -> Path:
+        if ref.kind == "manifest":
+            return self.download_dir(ref, dest)
+        return self.download_blob(ref, dest)
+
+    def ac_get(
+        self, action_key: str, *, dirty: bool = False, identity_hex: str = "local"
+    ) -> ActionRecord | None:
+        for is_dirty in ([True, False] if dirty else [False]):
+            obj = self.ac_object(action_key, dirty=is_dirty, identity_hex=identity_hex)
+            if (raw_bytes := self.transport.read_bytes(self.bucket, obj)) is None:
+                continue
+            try:
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise IntegrityError(f"Malformed GCS AC JSON at {obj}: {exc}") from exc
+            if not isinstance(raw, Mapping) or raw.get("kind") != "action_record/v0":
+                raise IntegrityError(f"Invalid GCS ActionRecord schema at {obj}")
+            rec = ActionRecord.from_dict(raw)
+            if rec.action_key != action_key:
+                raise IntegrityError(
+                    f"GCS AC key mismatch: expected {action_key}, got {rec.action_key}"
+                )
+            return rec
+        return None
+
+    def ac_put(
+        self, record: ActionRecord, *, dirty: bool = False, identity_hex: str = "local"
+    ) -> None:
+        obj = self.ac_object(record.action_key, dirty=dirty, identity_hex=identity_hex)
+        payload = canonical_json(record.to_dict()).encode("utf-8")
+        self.transport.write_bytes(self.bucket, obj, payload, if_not_exists=not dirty)
+
+    def write_json(self, object_path: str, payload: Mapping[str, Any]) -> None:
+        data = (json.dumps(dict(payload), indent=2, sort_keys=True) + "\n").encode("utf-8")
+        self.transport.write_bytes(self.bucket, object_path, data, if_not_exists=False)
+
+    def read_json(self, object_path: str) -> dict[str, Any] | None:
+        if (raw := self.transport.read_bytes(self.bucket, object_path)) is None:
+            return None
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise IntegrityError(f"Expected JSON object at {object_path}")
+        return parsed

@@ -106,8 +106,13 @@ def check_registered_layout() -> list[str]:
 
 
 def _record_symbol(reg: dict[str, list[str]], fn: Callable[..., Any]) -> None:
-    src = inspect.getsourcefile(fn) or getattr(fn, "__module__", "<unknown>")
-    names = reg.setdefault(Path(src).as_posix() if src != "<unknown>" else src, [])
+    raw_src = inspect.getsourcefile(fn)
+    src = (
+        Path(raw_src).as_posix()
+        if raw_src is not None
+        else str(getattr(fn, "__module__", "<unknown>"))
+    )
+    names = reg.setdefault(src, [])
     if fn.__qualname__ not in names:
         names.append(fn.__qualname__)
 

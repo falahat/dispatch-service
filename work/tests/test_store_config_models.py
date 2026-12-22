@@ -80,14 +80,14 @@ def test_local_store_verify_on_read_and_never_hardlink_export(tmp_path: Path) ->
 def test_platform_config_and_env_lock_never_mutates_platform_toml(tmp_path: Path) -> None:
     client_toml = tmp_path / "client.toml"
     client_toml.write_text(
-        'control_plane = "https://bigboi.ts.net:7443"\n'
-        'cas_url = "https://bigboi.ts.net:8443"\n'
         'registry = "us-east4-docker.pkg.dev/demo/work"\n'
+        'identity_hex = "dev01"\n'
         f'local_cas_dir = "{(tmp_path / "cas").as_posix()}"\n',
         encoding="utf-8",
     )
     cc = load_client_config(client_toml)
-    assert cc.control_plane == "https://bigboi.ts.net:7443"
+    assert cc.registry == "us-east4-docker.pkg.dev/demo/work"
+    assert cc.identity_hex == "dev01"
     assert cc.local_cas_dir == tmp_path / "cas"
 
     platform_toml = tmp_path / "platform.toml"

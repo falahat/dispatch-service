@@ -1,0 +1,945 @@
+"""Direct push-only Cloud Run Jobs executor, fail-closed timeout, and `work exec-spec`."""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from typing import Any, Literal, Protocol, TextIO, TypeVar, cast
+
+from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
+from .executor import LocalInProcExecutor, check_git_state, ensure_clean_or_warn
+from .gcs import (
+    GcloudCliTransport,
+    GcsCasClient,
+    GcsTransport,
+    GoogleCloudStorageTransport,
+    _win_to_wsl_path,
+    default_gcs_transport,
+    is_gcs_not_found,
+    resolve_gcloud_command,
+    validate_identity,
+    validate_run_id,
+)
+from .hashing import compute_action_key, sha256_bytes, sha256_file, stage_code_digest
+from .io import check_manifest_relpath
+from .models import ModelLockEntry, hash_manifest_dir, load_models_lock, resolve_model_ref
+from .overlay import extract_dirty_overlay, pack_git_dirty_bundle
+from .stage import (
+    Stage,
+    Workflow,
+    _coerce_value,
+    _safe_hints,
+    collect_output_handles,
+    extract_stage_inputs,
+    reconstruct_stage_output,
+    serialize_stage_output,
+    transform_models_in_args,
+    use_executor,
+)
+from .store import LocalStore, Store, _entry_target, _write_atomic_bytes, safe_rmtree
+from .types import (
+    ActionRecord,
+    ArtifactRef,
+    BudgetExceededError,
+    CacheHit,
+    CasMissError,
+    Dir,
+    File,
+    IntegrityError,
+    ModelRef,
+    Provenance,
+    SubmittedJob,
+    validate_filename,
+)
+
+__all__ = [
+    "CloudRunJobTransport",
+    "CloudRunPushExecutor",
+    "CloudRunRunOutcome",
+    "ExecutionStatus",
+    "GcloudCliTransport",
+    "GcloudRunJobTransport",
+    "GcsCasClient",
+    "GcsTransport",
+    "GoogleCloudStorageTransport",
+    "OutputArtifact",
+    "RunResult",
+    "RunSpec",
+    "_win_to_wsl_path",
+    "compute_task_timeout_s",
+    "default_gcs_transport",
+    "execute_run_spec",
+    "extract_dirty_overlay",
+    "pack_git_dirty_bundle",
+    "validate_target_ref",
+]
+
+R = TypeVar("R")
+_ZERO = Decimal("0.00")
+_TARGET_REF_RE = re.compile(
+    r"^(?P<mod>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):(?P<attr>[A-Za-z_][A-Za-z0-9_]*)$"
+)
+_ENV_SAFE_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+
+
+def validate_target_ref(target_ref: str) -> tuple[str, str]:
+    """Validate strict `module.path:attr` target reference (no shell or dunder escapes)."""
+    if not isinstance(target_ref, str) or not (m := _TARGET_REF_RE.match(target_ref)):
+        raise ValueError(
+            f"Invalid work target ref {target_ref!r}; expected strict 'package.module:attr'"
+        )
+    mod_name, attr = m.group("mod"), m.group("attr")
+    if attr.startswith("__") or any(seg.startswith("__") for seg in mod_name.split(".")):
+        raise ValueError(f"Dunder target ref not allowed: {target_ref!r}")
+    return mod_name, attr
+
+
+def compute_task_timeout_s(target: CloudRunTargetSpec, budget_usd: Decimal) -> int:
+    """Fail-closed conversion from USD budget cap to hard Cloud Run `--task-timeout` seconds."""
+    if target.cost_usd_per_hour <= _ZERO:
+        raise ValueError(
+            f"Cloud Run target {target.name!r} must declare cost_usd_per_hour > 0 "
+            f"(got {target.cost_usd_per_hour})"
+        )
+    if budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd <= _ZERO:
+        raise BudgetExceededError(
+            f"Cloud Run target {target.name!r} requires --budget > 0.00 (got ${budget_usd})"
+        )
+    raw_timeout_s = int((budget_usd * Decimal(3600)) // target.cost_usd_per_hour)
+    if raw_timeout_s < 60:
+        raise BudgetExceededError(
+            f"Budget ${budget_usd:.2f} buys only {raw_timeout_s}s on {target.name!r} "
+            f"(${target.cost_usd_per_hour}/hr), below minimum 60s"
+        )
+    return min(target.max_timeout_s, max(60, raw_timeout_s))
+
+
+@dataclass(frozen=True)
+class ExecutionStatus:
+    state: Literal["running", "succeeded", "failed", "cancelled"]
+    message: str = ""
+
+
+class CloudRunJobTransport(Protocol):
+    """Injectable transport boundary for executing and monitoring Cloud Run Jobs."""
+
+    def start_execution(
+        self, target: CloudRunTargetSpec, *, env_vars: Mapping[str, str], task_timeout_s: int
+    ) -> str: ...
+    def poll_execution(
+        self, target: CloudRunTargetSpec, execution_name: str
+    ) -> ExecutionStatus: ...
+    def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None: ...
+
+
+class GcloudRunJobTransport:
+    """Direct `gcloud run jobs execute` transport (zero Bigboi, zero pull-runners)."""
+
+    def __init__(self, *, gcloud_prefix: Sequence[str] | None = None) -> None:
+        self._prefix = tuple(gcloud_prefix) if gcloud_prefix is not None else None
+
+    def _cmd_base(self) -> tuple[str, ...]:
+        if self._prefix is None:
+            self._prefix, _ = resolve_gcloud_command()
+        return self._prefix
+
+    def start_execution(
+        self, target: CloudRunTargetSpec, *, env_vars: Mapping[str, str], task_timeout_s: int
+    ) -> str:
+        if task_timeout_s < 60:
+            raise ValueError(f"task_timeout_s must be >= 60, got {task_timeout_s}")
+        env_pairs: list[str] = []
+        for k, v in sorted(env_vars.items()):
+            if not _ENV_SAFE_RE.match(k) or not _ENV_SAFE_RE.match(v):
+                raise ValueError(f"Unsafe Cloud Run env var: {k!r}={v!r}")
+            env_pairs.append(f"{k}={v}")
+        cmd = [
+            *self._cmd_base(), "run", "jobs", "execute", target.job,
+            "--project", target.project, "--region", target.region,
+            f"--task-timeout={task_timeout_s}s", "--async", "--format=json",
+        ]
+        if env_pairs:
+            cmd.append(f"--update-env-vars={','.join(env_pairs)}")
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gcloud run jobs execute failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        payload = json.loads(proc.stdout)
+        raw_name = str(
+            (payload.get("metadata") or {}).get("name") or payload.get("name") or ""
+        ).strip()
+        return validate_run_id(raw_name.rsplit("/", 1)[-1])
+
+    def poll_execution(self, target: CloudRunTargetSpec, execution_name: str) -> ExecutionStatus:
+        validate_run_id(execution_name)
+        proc = subprocess.run(
+            [
+                *self._cmd_base(), "run", "jobs", "executions", "describe", execution_name,
+                "--project", target.project, "--region", target.region, "--format=json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gcloud run jobs executions describe failed ({proc.returncode}): "
+                f"{proc.stderr.strip()}"
+            )
+        status = (json.loads(proc.stdout) or {}).get("status") or {}
+        if int(status.get("cancelledCount") or 0) > 0:
+            return ExecutionStatus("cancelled", "cancelled")
+        for cond in status.get("conditions") or ():
+            if isinstance(cond, Mapping) and str(cond.get("type", "")) == "Completed":
+                c_stat, msg = str(cond.get("status", "")), str(cond.get("message", ""))
+                if c_stat == "True":
+                    return ExecutionStatus("succeeded", msg)
+                if c_stat == "False":
+                    if "cancel" in msg.lower():
+                        return ExecutionStatus("cancelled", msg)
+                    return ExecutionStatus("failed", msg or "Cloud Run execution failed")
+        if status.get("completionTime"):
+            ok = (
+                int(status.get("succeededCount") or 0) > 0
+                and int(status.get("failedCount") or 0) == 0
+            )
+            return ExecutionStatus("succeeded") if ok else ExecutionStatus("failed", "incomplete")
+        return ExecutionStatus("running")
+
+    def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+        validate_run_id(execution_name)
+        proc = subprocess.run(
+            [
+                *self._cmd_base(), "run", "jobs", "executions", "cancel", execution_name,
+                "--project", target.project, "--region", target.region, "--quiet",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0 and not is_gcs_not_found(proc.stderr):
+            raise RuntimeError(
+                f"gcloud run jobs executions cancel failed ({proc.returncode}): "
+                f"{proc.stderr.strip()}"
+            )
+
+
+def _encode_spec_input(
+    val: Any, cas_client: GcsCasClient, *, local_store: LocalStore | None = None
+) -> Any:
+    if isinstance(val, File | Dir):
+        is_file = isinstance(val, File)
+        if val.ref is not None and cas_client.has_blob(val.ref.digest):
+            ref = val.ref
+        elif val._local_path is not None:
+            ref = cas_client.put_file(val.path) if is_file else cas_client.put_dir(val.path)
+        elif val.ref is not None and local_store is not None:
+            ref = cas_client.upload_from_local_store(val.ref, local_store)
+        elif val.ref is not None:
+            raise CasMissError(val.ref.digest)
+        else:
+            raise ValueError(f"Input handle {val.filename!r} has neither local path nor CAS ref")
+        return {
+            "__handle__": "file" if is_file else "dir",
+            "ref": ref.to_dict(),
+            "filename": validate_filename(val.filename),
+        }
+    if isinstance(val, list | tuple):
+        return {
+            "__seq__": [_encode_spec_input(x, cas_client, local_store=local_store) for x in val],
+            "is_tuple": isinstance(val, tuple),
+        }
+    if isinstance(val, Mapping):
+        return {
+            "__map__": {
+                str(k): _encode_spec_input(v, cas_client, local_store=local_store)
+                for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            }
+        }
+    raise TypeError(f"Unsupported input container in RunSpec: {type(val).__name__}")
+
+
+def _decode_spec_input(node: Any) -> Any:
+    if not isinstance(node, Mapping):
+        raise ValueError(f"Malformed RunSpec input node: {node!r}")
+    if "__handle__" in node:
+        ref, fname = ArtifactRef.from_dict(node["ref"]), validate_filename(str(node["filename"]))
+        if node["__handle__"] == "dir":
+            return Dir(ref, filename=fname)
+        if node["__handle__"] == "file":
+            return File(ref, filename=fname)
+        raise ValueError(f"Unknown handle kind in RunSpec: {node['__handle']!r}")
+    if "__seq__" in node:
+        items = [_decode_spec_input(x) for x in list(node["__seq__"])]
+        return tuple(items) if bool(node.get("is_tuple", False)) else items
+    if "__map__" in node:
+        return {str(k): _decode_spec_input(v) for k, v in dict(node["__map__"]).items()}
+    raise ValueError(f"Unrecognized RunSpec input node: {node!r}")
+
+
+def _encode_spec_param(val: Any) -> Any:
+    if val is None or isinstance(val, bool | int | str):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"Non-finite float not allowed in RunSpec params: {val!r}")
+        return val
+    if isinstance(val, Decimal):
+        if val.is_nan() or val.is_infinite():
+            raise ValueError(f"Non-finite Decimal not allowed in RunSpec params: {val!r}")
+        return format(val.normalize(), "f")
+    if isinstance(val, Enum):
+        return _encode_spec_param(val.value)
+    if isinstance(val, Path):
+        return val.as_posix()
+    if isinstance(val, ModelRef):
+        return {"__model__": val.name}
+    if isinstance(val, list | tuple):
+        return [_encode_spec_param(v) for v in val]
+    if isinstance(val, Mapping):
+        return {
+            str(k): _encode_spec_param(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {
+            f.name: _encode_spec_param(getattr(val, f.name))
+            for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
+        }
+    raise TypeError(f"Unsupported type for RunSpec param: {type(val).__name__}")
+
+
+def _hydrate_spec_param(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        if len(val) == 1 and "__model__" in val:
+            return ModelRef(name=str(val["__model__"]))
+        return {str(k): _hydrate_spec_param(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_hydrate_spec_param(v) for v in val]
+    return val
+
+
+def _contains_handle(val: Any) -> bool:
+    if isinstance(val, File | Dir):
+        return True
+    if isinstance(val, list | tuple):
+        return any(_contains_handle(x) for x in val)
+    return isinstance(val, Mapping) and any(_contains_handle(v) for v in val.values())
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """Canonical `WORK_RUN_SPEC` handoff payload written to GCS for `work exec-spec`."""
+
+    run_id: str
+    target_ref: str
+    inputs: dict[str, Any]
+    params: dict[str, Any]
+    dirty: bool
+    dirty_bundle_ref: ArtifactRef | None = None
+    dirty_deleted_paths: tuple[str, ...] = ()
+    env_compat_key: str = "local"
+    identity_hex: str = "local"
+    result_relpath: str = ""
+    target_name: str = "cloudrun"
+
+    def __post_init__(self) -> None:
+        validate_run_id(self.run_id)
+        validate_target_ref(self.target_ref)
+        validate_identity(self.identity_hex)
+        if not self.result_relpath:
+            object.__setattr__(self, "result_relpath", f"runs/{self.run_id}/result.json")
+        check_manifest_relpath(self.result_relpath)
+        if not self.dirty and (self.dirty_bundle_ref is not None or self.dirty_deleted_paths):
+            raise ValueError("Clean RunSpec cannot carry dirty_bundle_ref or dirty_deleted_paths")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "work_run_spec/v0",
+            "run_id": self.run_id,
+            "target_ref": self.target_ref,
+            "inputs": self.inputs,
+            "params": self.params,
+            "dirty": self.dirty,
+            "dirty_bundle_ref": (
+                self.dirty_bundle_ref.to_dict() if self.dirty_bundle_ref is not None else None
+            ),
+            "dirty_deleted_paths": list(self.dirty_deleted_paths),
+            "env_compat_key": self.env_compat_key,
+            "identity_hex": self.identity_hex,
+            "result_relpath": self.result_relpath,
+            "target_name": self.target_name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RunSpec:
+        if data.get("kind") != "work_run_spec/v0":
+            raise IntegrityError(f"Unsupported RunSpec kind: {data.get('kind')!r}")
+        b_raw = data.get("dirty_bundle_ref")
+        return cls(
+            run_id=str(data["run_id"]),
+            target_ref=str(data["target_ref"]),
+            inputs=dict(data.get("inputs", {})),
+            params=dict(data.get("params", {})),
+            dirty=bool(data.get("dirty", False)),
+            dirty_bundle_ref=ArtifactRef.from_dict(b_raw) if isinstance(b_raw, Mapping) else None,
+            dirty_deleted_paths=tuple(str(p) for p in data.get("dirty_deleted_paths", ())),
+            env_compat_key=str(data.get("env_compat_key", "local")),
+            identity_hex=str(data.get("identity_hex", "local")),
+            result_relpath=str(data.get("result_relpath", "")),
+            target_name=str(data.get("target_name", "cloudrun")),
+        )
+
+
+@dataclass(frozen=True)
+class OutputArtifact:
+    slot: str
+    filename: str
+    ref: ArtifactRef
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"slot": self.slot, "filename": self.filename, "ref": self.ref.to_dict()}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> OutputArtifact:
+        return cls(
+            str(data["slot"]),
+            validate_filename(str(data["filename"])),
+            ArtifactRef.from_dict(data["ref"]),
+        )
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Canonical result file written atomically by `work exec-spec` after `store.flush()`."""
+
+    run_id: str
+    status: Literal["succeeded", "failed"]
+    outputs: tuple[OutputArtifact, ...] = ()
+    stage_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    stage_meta: dict[str, Any] = field(default_factory=dict)
+    provenance: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "work_run_result/v0",
+            "run_id": self.run_id,
+            "status": self.status,
+            "outputs": [o.to_dict() for o in self.outputs],
+            "stage_outputs": self.stage_outputs,
+            "stage_meta": self.stage_meta,
+            "provenance": self.provenance,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RunResult:
+        if data.get("kind") != "work_run_result/v0":
+            raise IntegrityError(f"Unsupported RunResult kind: {data.get('kind')!r}")
+        status: Literal["succeeded", "failed"] = (
+            "succeeded" if str(data.get("status", "failed")) == "succeeded" else "failed"
+        )
+        return cls(
+            run_id=str(data["run_id"]),
+            status=status,
+            outputs=tuple(OutputArtifact.from_dict(o) for o in data.get("outputs", ())),
+            stage_outputs={str(k): dict(v) for k, v in dict(data.get("stage_outputs", {})).items()},
+            stage_meta=dict(data.get("stage_meta", {})),
+            provenance=dict(data.get("provenance", {})),
+            error=str(data.get("error", "")),
+        )
+
+
+@dataclass(frozen=True)
+class CloudRunRunOutcome:
+    run_id: str
+    target_name: str
+    execution_name: str
+    cached: bool
+    task_timeout_s: int
+    result: RunResult
+    exported_paths: tuple[Path, ...] = ()
+    wall_s: float = 0.0
+
+
+def _load_target_from_ref(target_ref: str) -> Stage[Any, Any] | Workflow[Any, Any]:
+    mod_name, attr = validate_target_ref(target_ref)
+    obj = getattr(importlib.import_module(mod_name), attr)
+    if not isinstance(obj, Stage | Workflow):
+        raise TypeError(f"{target_ref!r} is not a work @stage or @workflow")
+    return obj
+
+
+def _evict_modules_under(root: Path, root_pkg: str) -> None:
+    resolved = root.resolve()
+    for name, mod in list(sys.modules.items()):
+        if name == root_pkg or name.startswith(f"{root_pkg}."):
+            del sys.modules[name]
+            continue
+        if isinstance(mod_file := getattr(mod, "__file__", None), str):
+            try:
+                Path(mod_file).resolve().relative_to(resolved)
+                del sys.modules[name]
+            except ValueError:
+                pass
+
+
+def execute_run_spec(
+    spec_path: Path,
+    *,
+    cas_dir: Path,
+    backing_dir: Path | None = None,
+    app_src: Path | None = None,
+    scratch_src: Path | None = None,
+    models_lock_path: Path | None = None,
+    models_root: Path | None = None,
+    stderr: TextIO | None = None,
+) -> RunResult:
+    """Container-side `work exec-spec`: hydrate inputs, apply dirty overlay, run & publish."""
+    spec_p = Path(spec_path).resolve()
+    spec = RunSpec.from_dict(json.loads(spec_p.read_text(encoding="utf-8")))
+    depth = len(Path(spec.result_relpath).parts)
+    eff_backing = (
+        Path(backing_dir).resolve()
+        if backing_dir is not None
+        else (
+            spec_p.parents[depth - 1]
+            if depth >= 2 and len(spec_p.parents) >= depth
+            else spec_p.parent
+        )
+    )
+    result_dest = _entry_target(eff_backing, spec.result_relpath)
+    base_src = Path(app_src).resolve() if app_src is not None else Path.cwd().resolve()
+    overlay_created: Path | None = None
+    old_sys_path, old_cwd = list(sys.path), Path.cwd()
+
+    with LocalStore(
+        Path(cas_dir), backing_dir=eff_backing, identity_hex=spec.identity_hex, async_backing=True
+    ) as store:
+        try:
+            eff_src = base_src
+            if spec.dirty_bundle_ref is not None or spec.dirty_deleted_paths:
+                b_bytes = (
+                    store.get_bytes(spec.dirty_bundle_ref.digest)
+                    if spec.dirty_bundle_ref is not None
+                    else None
+                )
+                ov_dir = (
+                    Path(scratch_src)
+                    if scratch_src is not None
+                    else (Path(cas_dir).resolve().parent / f"src_{spec.run_id}")
+                )
+                eff_src = extract_dirty_overlay(
+                    base_src, ov_dir, bundle_bytes=b_bytes, deleted_paths=spec.dirty_deleted_paths
+                )
+                overlay_created = eff_src if scratch_src is None else None
+                sys.path[:] = [
+                    str(eff_src),
+                    *[p for p in old_sys_path if Path(p or ".").resolve() != base_src],
+                ]
+                root_pkg = validate_target_ref(spec.target_ref)[0].split(".", 1)[0]
+                _evict_modules_under(base_src, root_pkg)
+            elif str(eff_src) not in sys.path:
+                sys.path.insert(0, str(eff_src))
+
+            target_obj = _load_target_from_ref(spec.target_ref)
+            hints = _safe_hints(target_obj.fn)
+            call_kwargs: dict[str, Any] = {k: _decode_spec_input(n) for k, n in spec.inputs.items()}
+            for k, v in spec.params.items():
+                hydrated = _hydrate_spec_param(v)
+                call_kwargs[k] = (
+                    hydrated
+                    if isinstance(hydrated, ModelRef)
+                    else (
+                        _coerce_value(hints[k], hydrated, strict=True)
+                        if k in hints
+                        else hydrated
+                    )
+                )
+
+            ml_path = models_lock_path or (
+                (eff_src / "models.lock.json") if (eff_src / "models.lock.json").is_file() else None
+            )
+            models_lock = load_models_lock(ml_path) if (ml_path and ml_path.is_file()) else {}
+
+            ex = LocalInProcExecutor(
+                store,
+                env_compat_key=spec.env_compat_key,
+                project_roots=[eff_src],
+                models_lock=models_lock,
+                models_root=models_root,
+                dirty=spec.dirty,
+                runner_node=spec.target_name,
+                stderr=stderr or sys.stderr,
+            )
+            with use_executor(ex):
+                raw_out = (
+                    target_obj.run(**call_kwargs)
+                    if isinstance(target_obj, Stage)
+                    else target_obj(**call_kwargs)
+                )
+
+            out_artifacts = tuple(
+                OutputArtifact(
+                    slot=slot,
+                    filename=h.filename,
+                    ref=(
+                        h.ref
+                        or (
+                            store.put_file(h.path)
+                            if isinstance(h, File)
+                            else store.put_dir(h.path)
+                        )
+                    ),
+                )
+                for slot, h in collect_output_handles(raw_out)
+            )
+            stage_outputs, stage_meta = serialize_stage_output(raw_out, store)
+            prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+
+            # Flush ALL async backing uploads (blobs before AC) BEFORE publishing result.json!
+            store.flush()
+            res = RunResult(
+                run_id=spec.run_id, status="succeeded", outputs=out_artifacts,
+                stage_outputs=stage_outputs, stage_meta=stage_meta, provenance=prov_dict,
+            )
+            _write_atomic_bytes(
+                result_dest, (json.dumps(res.to_dict(), indent=2, sort_keys=True) + "\n").encode()
+            )
+            return res
+        except BaseException as exc:
+            try:
+                store.flush()
+            except Exception:
+                pass
+            failed = RunResult(
+                run_id=spec.run_id, status="failed", error=f"{type(exc).__name__}: {exc}"
+            )
+            try:
+                _write_atomic_bytes(
+                    result_dest,
+                    (json.dumps(failed.to_dict(), indent=2, sort_keys=True) + "\n").encode(),
+                )
+            except OSError:
+                pass
+            raise
+        finally:
+            sys.path[:] = old_sys_path
+            try:
+                os.chdir(old_cwd)
+            except OSError:
+                pass
+            if overlay_created is not None:
+                safe_rmtree(overlay_created)
+
+
+class _DigestOnlyStore:
+    """Stateless hashing adapter reusing `extract_stage_inputs` without disk copies."""
+
+    def put_file(self, src: Path, *, media_type: str = "application/octet-stream") -> ArtifactRef:
+        p = Path(src)
+        return ArtifactRef(sha256_file(p), p.stat().st_size, "blob", media_type)
+
+    def put_dir(self, src: Path) -> ArtifactRef:
+        return ArtifactRef(
+            hash_manifest_dir(Path(src)), 0, "manifest", "application/vnd.dispatch.manifest+json"
+        )
+
+
+class _GcsReadMaterializer:
+    def __init__(self, cas_client: GcsCasClient) -> None:
+        self._cas = cas_client
+
+    def get_bytes(self, digest: str) -> bytes:
+        return self._cas.get_bytes(digest)
+
+    def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path:
+        return self._cas.download_blob(ref, dest)
+
+    def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path:
+        return self._cas.download_dir(ref, dest)
+
+
+class CloudRunPushExecutor:
+    """Pure push-only Cloud Run Jobs executor (zero Bigboi, zero pull-runners)."""
+
+    def __init__(
+        self,
+        target: CloudRunTargetSpec,
+        platform: PlatformConfig,
+        *,
+        env_lock: EnvLock | None = None,
+        models_lock: Mapping[str, ModelLockEntry] | None = None,
+        repo_root: Path | None = None,
+        identity_hex: str = "local",
+        clean: bool = False,
+        dirty: bool | None = None,
+        interactive: bool = True,
+        budget_usd: Decimal | None = None,
+        cas_client: GcsCasClient | None = None,
+        job_transport: CloudRunJobTransport | None = None,
+        local_store: LocalStore | None = None,
+        poll_interval_s: float = 5.0,
+        stderr: TextIO | None = None,
+    ) -> None:
+        self.target, self.platform = target, platform
+        self.env_lock = env_lock or EnvLock()
+        self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
+        self.identity_hex = validate_identity(identity_hex)
+        self.clean, self._explicit_dirty, self.interactive = clean, dirty, interactive
+        self.budget_usd = budget_usd if budget_usd is not None else platform.default_max_cost_usd
+        self.cas_client = (
+            cas_client if cas_client is not None else GcsCasClient(target.bucket, target.cas_prefix)
+        )
+        self.job_transport: CloudRunJobTransport = (
+            job_transport if job_transport is not None else GcloudRunJobTransport()
+        )
+        self.local_store = local_store
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.stderr = stderr or sys.stderr
+        self.last_provenance: Provenance | None = None
+
+    def _resolve_env_and_dirty(
+        self, env_name: str | None
+    ) -> tuple[str, bool, str, tuple[str, ...], str]:
+        env_spec = self.platform.env_for(env_name)
+        lock = self.env_lock.get(env_spec.name)
+        image_rev = lock.image_revision if lock is not None else ""
+        env_compat = (
+            lock.env_compat_key
+            if lock is not None
+            else sha256_bytes(f"{env_spec.base_abi}:{env_spec.cache_epoch}".encode())
+        )
+        if not self.clean and self._explicit_dirty is not None:
+            _, head_sha = check_git_state(self.repo_root)
+            is_dirty = self._explicit_dirty
+        else:
+            is_dirty, head_sha = ensure_clean_or_warn(
+                repo_root=self.repo_root, clean_required=self.clean, image_revision=image_rev,
+                interactive=self.interactive, identity_hex=self.identity_hex, stderr=self.stderr,
+            )
+            if not is_dirty and image_rev and head_sha and head_sha != image_rev:
+                is_dirty = True
+        return env_compat, is_dirty, head_sha, env_spec.code_roots, image_rev
+
+    def check_stage_cache(
+        self, stage: Stage[Any, Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[ActionRecord | None, dict[str, Any]]:
+        """Stateless GCS AC cache probe for `work plan` and zero-spend cache hits."""
+        env_compat, is_dirty, _, _, _ = self._resolve_env_and_dirty(stage.env)
+        bound = stage.bind_arguments(*args, **kwargs)
+        resolved, models = transform_models_in_args(
+            bound, lambda ref: resolve_model_ref(ref, self.models_lock, models_root=None)
+        )
+        cas_in, params, _ = extract_stage_inputs(
+            resolved, stage.batch_size_params(), cast(Store, _DigestOnlyStore())
+        )
+        code_d, code_f = stage_code_digest(
+            stage.fn, data_files=stage.data_files,
+            dynamic_modules=stage.dynamic_modules, project_roots=[self.repo_root],
+        )
+        ak, comps = compute_action_key(
+            op=stage.op, env_compat_key=env_compat, stage_code_digest=code_d,
+            semantic_params=params,
+            input_digests={s: str(d["address"]) for s, d in cas_in.items()},
+            model_digests={m.name: (m.digest or f"unpinned:{m.name}") for m in models},
+            code_files=code_f,
+        )
+        rec = self.cas_client.ac_get(ak, dirty=is_dirty, identity_hex=self.identity_hex)
+        if rec is None or not all(
+            self.cas_client.has_blob(str(e["address"])) for e in rec.outputs.values()
+        ):
+            return None, comps
+        return rec, comps
+
+    def lookup(
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> R | None:
+        rec, _ = self.check_stage_cache(stage, args, kwargs)
+        if rec is None:
+            return None
+        self.last_provenance = dataclasses.replace(rec.provenance, cached=True)
+        return cast(
+            R,
+            reconstruct_stage_output(
+                stage.return_type,
+                rec.outputs,
+                rec.meta,
+                store=_GcsReadMaterializer(self.cas_client),
+            ),
+        )
+
+    def _export_result_outputs(self, result: RunResult, out_dir: Path) -> tuple[Path, ...]:
+        dest_root = Path(out_dir)
+        dest_root.mkdir(parents=True, exist_ok=True)
+        return tuple(
+            self.cas_client.export_output(
+                item.ref, dest_root / (item.filename if item.ref.kind == "blob" else item.slot)
+            )
+            for item in result.outputs
+        )
+
+    def execute_target(
+        self,
+        target_ref: str,
+        target_obj: Stage[Any, Any] | Workflow[Any, Any],
+        call_kwargs: Mapping[str, Any],
+        *,
+        out_dir: Path | None = None,
+        budget_usd: Decimal | None = None,
+        cancel_event: threading.Event | None = None,
+        on_execution_started: Callable[[str], None] | None = None,
+    ) -> CloudRunRunOutcome:
+        """Push a `@stage` or `@workflow` directly to Cloud Run Jobs with fail-closed timeout."""
+        validate_target_ref(target_ref)
+        eff_budget = budget_usd if budget_usd is not None else self.budget_usd
+        env_name = target_obj.env if isinstance(target_obj, Stage) else None
+        env_compat, is_dirty, _, code_roots, image_rev = self._resolve_env_and_dirty(env_name)
+
+        if isinstance(target_obj, Stage):
+            rec, _ = self.check_stage_cache(target_obj, (), dict(call_kwargs))
+            if rec is not None:
+                prov = dataclasses.replace(rec.provenance, cached=True)
+                self.last_provenance = prov
+                val = reconstruct_stage_output(
+                    target_obj.return_type, rec.outputs, rec.meta,
+                    store=_GcsReadMaterializer(self.cas_client),
+                )
+                hit_res = RunResult(
+                    run_id="cache-hit", status="succeeded",
+                    outputs=tuple(
+                        OutputArtifact(slot=s, filename=h.filename, ref=h.ref)
+                        for s, h in collect_output_handles(val) if h.ref is not None
+                    ),
+                    stage_outputs=rec.outputs, stage_meta=rec.meta, provenance=prov.to_dict(),
+                )
+                exported = self._export_result_outputs(hit_res, out_dir) if out_dir else ()
+                return CloudRunRunOutcome(
+                    "cache-hit", self.target.name, "", True, 0, hit_res, exported, 0.0
+                )
+
+        task_timeout_s = compute_task_timeout_s(self.target, eff_budget)
+
+        spec_inputs: dict[str, Any] = {}
+        spec_params: dict[str, Any] = {}
+        for k, v in call_kwargs.items():
+            if _contains_handle(v):
+                spec_inputs[k] = _encode_spec_input(
+                    v, self.cas_client, local_store=self.local_store
+                )
+            else:
+                spec_params[k] = _encode_spec_param(v)
+
+        dirty_bundle_ref, dirty_deleted = (
+            pack_git_dirty_bundle(
+                self.repo_root, cas_client=self.cas_client, code_roots=code_roots,
+                respect_gitignore=self.platform.dirty.respect_gitignore,
+                max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
+                base_revision=image_rev,
+            )
+            if is_dirty else (None, ())
+        )
+
+        run_id = uuid.uuid4().hex
+        spec_relpath, result_relpath = f"runs/{run_id}/request.json", f"runs/{run_id}/result.json"
+        spec = RunSpec(
+            run_id=run_id, target_ref=target_ref, inputs=spec_inputs, params=spec_params,
+            dirty=is_dirty, dirty_bundle_ref=dirty_bundle_ref, dirty_deleted_paths=dirty_deleted,
+            env_compat_key=env_compat, identity_hex=self.identity_hex,
+            result_relpath=result_relpath, target_name=self.target.name,
+        )
+        self.cas_client.write_json(f"{self.target.cas_prefix}/{spec_relpath}", spec.to_dict())
+
+        container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
+        t0 = time.monotonic()
+        exec_name = self.job_transport.start_execution(
+            self.target, env_vars={"WORK_RUN_SPEC": container_spec}, task_timeout_s=task_timeout_s
+        )
+        if on_execution_started is not None:
+            on_execution_started(exec_name)
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                self.job_transport.cancel_execution(self.target, exec_name)
+                raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
+            status = self.job_transport.poll_execution(self.target, exec_name)
+            if status.state == "succeeded":
+                break
+            if status.state == "cancelled":
+                raise RuntimeError(f"Cloud Run execution {exec_name} cancelled: {status.message}")
+            if status.state == "failed":
+                err_detail = status.message
+                res_obj = f"{self.target.cas_prefix}/{result_relpath}"
+                if (raw_r := self.cas_client.read_json(res_obj)) is not None:
+                    if parsed_err := RunResult.from_dict(raw_r).error:
+                        err_detail = parsed_err
+                raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
+            if self.poll_interval_s > 0.0:
+                if cancel_event is not None:
+                    cancel_event.wait(self.poll_interval_s)
+                else:
+                    time.sleep(self.poll_interval_s)
+
+        wall_s = round(time.monotonic() - t0, 4)
+        raw_result = self.cas_client.read_json(f"{self.target.cas_prefix}/{result_relpath}")
+        if raw_result is None:
+            raise RuntimeError(
+                f"Cloud Run execution {exec_name} succeeded but missing result at {result_relpath}"
+            )
+        run_res = RunResult.from_dict(raw_result)
+        if run_res.run_id != run_id:
+            raise IntegrityError(f"Result run_id mismatch: expected {run_id}, got {run_res.run_id}")
+        if run_res.status != "succeeded":
+            raise RuntimeError(f"Cloud Run execution {exec_name} reported failure: {run_res.error}")
+        if run_res.provenance:
+            self.last_provenance = Provenance.from_dict(run_res.provenance)
+        exported = self._export_result_outputs(run_res, out_dir) if out_dir is not None else ()
+        return CloudRunRunOutcome(
+            run_id, self.target.name, exec_name, False, task_timeout_s, run_res, exported, wall_s
+        )
+
+    def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
+        bound = stage.bind_arguments(*args, **kwargs)
+        ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
+        outcome = self.execute_target(ref, stage, bound)
+        return cast(
+            R,
+            reconstruct_stage_output(
+                stage.return_type, outcome.result.stage_outputs, outcome.result.stage_meta,
+                store=_GcsReadMaterializer(self.cas_client),
+            ),
+        )
+
+    def submit(
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any], *,
+        job_key: str, budget_usd: Decimal | None = None, cost_estimate_usd: Decimal | None = None,
+    ) -> CacheHit[R] | SubmittedJob[R]:
+        bound = stage.bind_arguments(*args, **kwargs)
+        outcome = self.execute_target(
+            f"{stage.fn.__module__}:{stage.fn.__qualname__}", stage, bound, budget_usd=budget_usd
+        )
+        val = cast(
+            R,
+            reconstruct_stage_output(
+                stage.return_type, outcome.result.stage_outputs, outcome.result.stage_meta,
+                store=_GcsReadMaterializer(self.cas_client),
+            ),
+        )
+        prov = self.last_provenance or Provenance(
+            outcome.run_id, stage.op, "cloudrun", "",
+            cached=outcome.cached, runner_node=self.target.name, wall_s=outcome.wall_s,
+        )
+        return CacheHit(value=val, provenance=prov)

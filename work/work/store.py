@@ -1,4 +1,4 @@
-"""Rule-of-Two Port #1: Local and Remote Content-Addressable Storage & Action Cache."""
+"""Content-Addressable Storage & Action Cache (`LocalStore` with optional tiered `backing_dir`)."""
 
 from __future__ import annotations
 
@@ -170,16 +170,6 @@ def _validate_manifest(raw: Any) -> list[dict[str, Any]]:
         check_manifest_relpath(item["path"])
         validate_digest(item["address"])
     return list(raw["entries"])
-
-
-@contextmanager
-def _map_404(digest: str) -> Iterator[None]:
-    try:
-        yield
-    except Exception as exc:
-        if getattr(exc, "status", None) == 404:
-            raise CasMissError(digest) from exc
-        raise
 
 
 class CasClientProtocol(Protocol):
@@ -659,122 +649,3 @@ class LocalStore(_IndexedStoreMixin):
         self._index.ac_delete(action_key)
         if dirty and (bp := self._backing_ac_path(action_key, dirty=True)) is not None:
             self._enqueue_backing(_unlink_force, bp)
-
-
-class RemoteStore(_IndexedStoreMixin):
-    """Remote CAS proxy + advisory `/ac/` + plane `refs` store."""
-
-    def __init__(
-        self, cas_client: CasClientProtocol, plane_client: PlaneClientProtocol, *,
-        identity_hex: str, local_staging_dir: Path,
-    ) -> None:
-        self.cas_client, self.plane_client = cas_client, plane_client
-        self.identity_hex, self.local_staging_dir = identity_hex, Path(local_staging_dir)
-        self.local_staging_dir.mkdir(parents=True, exist_ok=True)
-        self._index = _SqliteAcIndex(self.local_staging_dir / "remote_meta.sqlite3")
-        self._invalidated: set[tuple[str, str]] = set()
-
-    def has_blob(self, digest: str) -> bool:
-        return self.cas_client.head(digest) is not None
-
-    def blob_size(self, digest: str) -> int:
-        if (size := self.cas_client.head(digest)) is None:
-            raise CasMissError(digest)
-        return size
-
-    def put_bytes(self, data: bytes, *, media_type: str = _OCTET) -> ArtifactRef:
-        return ArtifactRef(self.cas_client.put(data), len(data), "blob", media_type)
-
-    def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef:
-        p = Path(src)
-        return ArtifactRef(self.cas_client.put_file(p), p.stat().st_size, "blob", media_type)
-
-    def put_dir(self, src: Path) -> ArtifactRef:
-        digest = self.cas_client.put_folder(src)
-        return ArtifactRef(digest, self.blob_size(digest), "manifest", _MANIFEST_MT)
-
-    def get_bytes(self, digest: str) -> bytes:
-        with _map_404(digest):
-            return self.cas_client.get(digest)
-
-    def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path:
-        dest_path = Path(dest)
-        with _map_404(ref.digest):
-            written = self.cas_client.get_to_file(ref.digest, dest_path)
-        if written != ref.size_bytes:
-            _unlink_force(dest_path)
-            raise IntegrityError(
-                f"Blob size mismatch for {ref.digest}: expected {ref.size_bytes}, got {written}"
-            )
-        return dest_path
-
-    def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path:
-        dest_path = Path(dest)
-        safe_rmtree(dest_path)
-        with _map_404(ref.digest):
-            self.cas_client.get_folder(ref.digest, dest_path)
-        return dest_path
-
-    def export_output(self, ref: ArtifactRef, dest: Path) -> Path:
-        return (
-            self.materialize_blob(ref, dest)
-            if ref.kind == "blob" else self.materialize_dir(ref, dest)
-        )
-
-    def ac_invalidate(self, action_key: str, *, dirty: bool = False) -> None:
-        self._invalidated.add((action_key, "clean"))
-        self._invalidated.add((action_key, f"dirty:{self.identity_hex}"))
-        self._index.ac_delete(action_key)
-
-    def ac_get(self, action_key: str, *, dirty: bool = False) -> ActionRecord | None:
-        key_hex = validate_digest(action_key)
-        probes: list[tuple[str, str, str | None]] = (
-            [(f"dirty:{self.identity_hex}", "dirty", self.identity_hex), ("clean", "clean", None)]
-            if dirty else [("clean", "clean", None)]
-        )
-        for cache_ns, wire_ns, ident in probes:
-            if (action_key, cache_ns) in self._invalidated:
-                continue
-            raw = self.cas_client.ac_get(key_hex, namespace=wire_ns, identity=ident)
-            if raw is not None:
-                rec = ActionRecord.from_dict(raw)
-                self._index.ac_put(rec, cache_ns)
-                return rec
-        return None
-
-    def ac_put(
-        self, record: ActionRecord, *, dirty: bool = False,
-        components: Mapping[str, Any] | None = None,
-    ) -> None:
-        key_hex = validate_digest(record.action_key)
-        ns = f"dirty:{self.identity_hex}" if dirty else "clean"
-        self._invalidated.discard((record.action_key, ns))
-        try:
-            self.cas_client.ac_put(
-                key_hex, record.to_dict(),
-                namespace="dirty" if dirty else "clean",
-                identity=self.identity_hex if dirty else None,
-            )
-        except Exception as exc:
-            is_409 = getattr(exc, "status", None) == 409
-            if dirty or not (is_409 or type(exc).__name__ == "CasConflictError"):
-                raise
-        self._index.ac_put(record, ns, components)
-
-    def ref_put(self, uri: str, digest: str, *, media_type: str = "") -> dict[str, Any]:
-        return self.plane_client.ref_put(normalize_ref_uri(uri), digest, media_type=media_type)
-
-    def ref_get(self, uri: str) -> dict[str, Any] | None:
-        try:
-            return self.plane_client.ref_get(normalize_ref_uri(uri))
-        except Exception as exc:
-            if getattr(exc, "code", None) == "gone":
-                return None
-            raise
-
-    def ref_ls(self, prefix: str = "") -> list[dict[str, Any]]:
-        return self.plane_client.ref_ls(prefix[6:] if prefix.startswith("ref://") else prefix)
-
-    def ref_rm(self, uri: str) -> bool:
-        self.plane_client.ref_rm(normalize_ref_uri(uri))
-        return True

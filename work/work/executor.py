@@ -1,4 +1,4 @@
-"""Rule-of-Two Port #2: `LocalInProcExecutor` and `DispatchPlaneExecutor`."""
+"""Local execution (`LocalInProcExecutor`), target selection, and git dirty helpers."""
 
 from __future__ import annotations
 
@@ -10,45 +10,37 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Generic, Literal, TextIO, TypeVar, cast
 
-from .config import EnvLock, PlatformConfig
+from .config import CloudRunTargetSpec
 from .hashing import (
     canonical_json,
     collect_stage_files,
     compute_action_key,
     explain_key_diff,
-    sha256_bytes,
     stage_code_digest,
 )
 from .models import ModelLockEntry, resolve_model_ref
 from .stage import (
-    RESERVED_STAGE_PARAMS,
-    PathKey,
     Stage,
-    extract_handles_with_paths,
     extract_stage_inputs,
-    get_at_path,
     materialize_stage_inputs,
     reconstruct_stage_output,
-    replace_digest_in_value,
     serialize_stage_output,
     transform_models_in_args,
     use_output_dir,
 )
-from .store import LocalStore, PlaneClientProtocol, RemoteStore, Store, safe_rmtree
+from .store import LocalStore, Store, safe_rmtree
 from .types import (
     ActionRecord,
     ArtifactRef,
     BudgetExceededError,
     BundleLimitError,
     CacheHit,
-    CasMissError,
     DirtyTreeError,
     EgressPolicy,
     NoQualifiedTargetError,
@@ -61,7 +53,6 @@ R = TypeVar("R")
 _S = TypeVar("_S", bound=Store)
 _ZERO = Decimal("0.00")
 _YELLOW, _RESET = "\x1b[1;33m", "\x1b[0m"
-_MAX_AC_PRODUCERS = 256
 
 
 @dataclass(frozen=True)
@@ -81,6 +72,20 @@ class TargetSpec:
             return _ZERO
         cost = self.cost_usd_per_hour * Decimal(self.estimated_wall_s) / Decimal(3600)
         return cost.quantize(Decimal("0.01"))
+
+    @classmethod
+    def from_cloudrun_target(cls, spec: CloudRunTargetSpec) -> TargetSpec:
+        return cls(
+            node=spec.name,
+            lane=spec.name,
+            tier="cloud",
+            vram_mb=spec.vram_mb,
+            ram_mb=spec.ram_mb,
+            egress=spec.egress,
+            cost_usd_per_hour=spec.cost_usd_per_hour,
+            idle=True,
+            estimated_wall_s=spec.est_wall_s,
+        )
 
 
 def select_target(
@@ -229,10 +234,6 @@ class _PreparedCall:
     components: dict[str, Any]
 
 
-def _make_path_extractor(path: PathKey) -> Callable[[Any], Any]:
-    return lambda fresh: get_at_path(fresh, path)
-
-
 class _BaseExecutor(Generic[_S]):
     store: _S
     models_lock: Mapping[str, ModelLockEntry]
@@ -347,6 +348,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         models_root: Path | None = None, dirty: bool = True,
         explain_miss: bool = False, pdb_on_error: bool = False, pdb_enter: bool = False,
         batch_scale: float | Decimal | None = None, bust_ops: set[str] | None = None,
+        runner_node: str = "local",
         stderr: TextIO | None = None,
     ) -> None:
         self.store, self.env_compat_key = store, env_compat_key
@@ -356,6 +358,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.dirty, self.explain_miss = dirty, explain_miss
         self.pdb_on_error, self.pdb_enter = pdb_on_error, pdb_enter
         self.batch_scale, self.bust_ops = batch_scale, set(bust_ops or ())
+        self.runner_node = runner_node or "local"
         self.stderr, self.last_provenance = stderr or sys.stderr, None
         self.run_count_by_op: dict[str, int] = {}
 
@@ -416,7 +419,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             outputs, meta = serialize_stage_output(raw, self.store)
             prov = Provenance(
                 prep.action_key, stage.op, self.env_compat_key, prep.code_digest,
-                dirty=self.dirty, wall_s=round(time.monotonic() - t0, 4),
+                dirty=self.dirty, runner_node=self.runner_node,
+                wall_s=round(time.monotonic() - t0, 4),
             )
             self._put_action_record(stage, prep, inv.digest, outputs, meta, prov)
             self.last_provenance = prov
@@ -435,298 +439,3 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
     ) -> CacheHit[R] | SubmittedJob[R]:
         val, prov = self._run_with_prov(stage, args, kwargs)
         return CacheHit(value=val, provenance=prov)
-
-
-class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
-    """Remote dispatch executor with capability routing, dirty bundles, and cas_miss recovery."""
-
-    def __init__(
-        self, store: RemoteStore, plane_client: PlaneClientProtocol, platform: PlatformConfig, *,
-        env_lock: EnvLock | None = None, models_lock: Mapping[str, ModelLockEntry] | None = None,
-        repo_root: Path | None = None, targets: Sequence[TargetSpec] = (),
-        lane_egress: Mapping[str, EgressPolicy] | None = None,
-        default_egress: EgressPolicy = "none", clean: bool = False, dirty: bool | None = None,
-        interactive: bool = True, budget_usd: Decimal | None = None,
-        prefer_nodes: Sequence[str] = (), explain_miss: bool = False,
-        lane: str | None = None, cost_estimate_usd: Decimal | None = None,
-        stderr: TextIO | None = None,
-    ) -> None:
-        if cost_estimate_usd is not None and cost_estimate_usd < _ZERO:
-            raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
-        self.store, self.plane_client, self.platform = store, plane_client, platform
-        self.env_lock = env_lock or EnvLock()
-        self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
-        self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
-        self.targets, self.default_egress = tuple(targets), default_egress
-        self.lane_egress: Mapping[str, EgressPolicy] = lane_egress or {}
-        self.clean, self._explicit_dirty, self.interactive = clean, dirty, interactive
-        self.budget_usd = budget_usd if budget_usd is not None else platform.default_max_cost_usd
-        self.prefer_nodes, self.explain_miss = tuple(prefer_nodes), explain_miss
-        self.lane, self.cost_estimate_usd = lane, cost_estimate_usd
-        self.stderr, self.last_provenance = stderr or sys.stderr, None
-        self._bypass_ac: set[str] = set()
-        self._ac_producers: OrderedDict[
-            str, tuple[str, Callable[[], Any], Callable[[Any], Any]]
-        ] = OrderedDict()
-
-    def _prepare(
-        self, stage: Stage[Any, Any], args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> _PreparedCall:
-        env_spec = self.platform.env_for(stage.env)
-        lock = self.env_lock.get(env_spec.name)
-        env_compat = (
-            lock.env_compat_key if lock is not None
-            else sha256_bytes(f"{env_spec.base_abi}:{env_spec.cache_epoch}".encode())
-        )
-        if not self.clean and self._explicit_dirty is not None:
-            _, head_sha = check_git_state(self.repo_root)
-            is_dirty = self._explicit_dirty
-        else:
-            is_dirty, head_sha = ensure_clean_or_warn(
-                repo_root=self.repo_root, clean_required=self.clean,
-                image_revision=lock.image_revision if lock is not None else "",
-                interactive=self.interactive, identity_hex=self.store.identity_hex,
-                stderr=self.stderr,
-            )
-        return self._build_prep(
-            stage, args, kwargs, env_compat_key=env_compat, is_dirty=is_dirty,
-            head_sha=head_sha, project_roots=[self.repo_root], models_root=None,
-        )
-
-    def _check_hit(self, prep: _PreparedCall) -> ActionRecord | None:
-        return None if prep.action_key in self._bypass_ac else self.store.ac_get(
-            prep.action_key, dirty=prep.is_dirty
-        )
-
-    def _fleet_targets(self) -> list[TargetSpec]:
-        if self.targets:
-            return list(self.targets)
-        derived: list[TargetSpec] = []
-        online_lanes: set[str] = set()
-        for r in self.plane_client.fleet():
-            if not r.get("online", True) or any(
-                r.get(k) for k in ("quarantined", "draining", "held")
-            ):
-                continue
-            rj = r.get("running_jobs")
-            idle = int(rj) == 0 if rj is not None else (not bool(r.get("current_job_id")))
-            vram = int(r.get("vram_free_mb", 0) or 0)
-            if isinstance(gpus := r.get("gpus"), list):
-                gpu_mb = [int(g.get("free_mb", 0) or 0) for g in gpus if isinstance(g, dict)]
-                vram = max([vram, *gpu_mb])
-            ram, r_eg = int(r.get("ram_free_mb", 0) or 0), r.get("egress")
-            node = str(r.get("node", "worker"))
-            for lane in r.get("lanes") or ["default"]:
-                ls = str(lane)
-                online_lanes.add(ls)
-                d_eg = self.lane_egress.get(ls, self.default_egress)
-                eg: EgressPolicy = "allowed" if r_eg == "allowed" else d_eg
-                derived.append(TargetSpec(node, ls, "lan", vram, ram, eg, idle=idle))
-        for b in self.platform.burst_lanes.values():
-            derived.append(
-                TargetSpec(
-                    node=b.node,
-                    lane=b.lane,
-                    tier=b.tier,
-                    vram_mb=b.vram_mb,
-                    ram_mb=b.ram_mb,
-                    egress=b.egress,
-                    cost_usd_per_hour=b.cost_usd_per_hour,
-                    idle=b.lane not in online_lanes,
-                    estimated_wall_s=max(1, int(round(b.est_wall_s))),
-                )
-            )
-        return derived
-
-    def _candidate_targets(self, stage_lane: str | None = None) -> list[TargetSpec]:
-        all_targets = self._fleet_targets()
-        forced = self.lane or stage_lane
-        return [t for t in all_targets if t.lane == forced] if forced else all_targets
-
-    def _register_ac_producers(
-        self, cached_val: Any, action_key: str, recompute_fn: Callable[[], Any]
-    ) -> None:
-        for path, handle in extract_handles_with_paths(cached_val):
-            if handle.ref is None:
-                continue
-            d = handle.ref.digest
-            if d in self._ac_producers:
-                self._ac_producers.move_to_end(d)
-            self._ac_producers[d] = (action_key, recompute_fn, _make_path_extractor(path))
-            while len(self._ac_producers) > _MAX_AC_PRODUCERS:
-                self._ac_producers.popitem(last=False)
-
-    def _effective_submit_budget(self, budget_usd: Decimal | None) -> Decimal:
-        if budget_usd is not None and budget_usd < _ZERO:
-            raise ValueError(f"budget_usd must be >= 0.00, got {budget_usd}")
-        if budget_usd is None:
-            return self.budget_usd
-        if budget_usd > _ZERO and self.budget_usd > _ZERO:
-            return min(budget_usd, self.budget_usd)
-        return budget_usd
-
-    def _enqueue_job(
-        self, stage: Stage[Any, Any], prep: _PreparedCall, *,
-        job_key: str, budget_usd: Decimal, cost_estimate_usd: Decimal | None,
-    ) -> tuple[str, bool, TargetSpec, str]:
-        env_spec = self.platform.env_for(stage.env)
-        resources = dataclasses.replace(
-            stage.resolve_resources(prep.resolved_args), egress=env_spec.egress
-        )
-        target = select_target(
-            resources,
-            self._candidate_targets(stage.lane),
-            budget_usd=budget_usd,
-            prefer_nodes=self.prefer_nodes,
-        )
-        explicit_cost = (
-            cost_estimate_usd if cost_estimate_usd is not None else self.cost_estimate_usd
-        )
-        if explicit_cost is not None:
-            cost = explicit_cost
-        elif target.cost_usd_per_hour > _ZERO:
-            burst = self.platform.burst_lanes.get(target.lane)
-            min_cost = burst.min_cost_estimate_usd if burst is not None else Decimal("0.01")
-            cost = max(target.estimated_cost_usd(), min_cost)
-        else:
-            cost = _ZERO
-        if cost > budget_usd:
-            raise BudgetExceededError(f"Cost ${cost:.2f} exceeds budget ${budget_usd:.2f}")
-
-        wire_in, wire_params = dict(prep.cas_inputs), dict(prep.semantic_params)
-        if conflicts := (set(wire_in) | set(wire_params)) & RESERVED_STAGE_PARAMS:
-            raise ValueError(
-                f"Stage {stage.op} uses reserved wire field(s): {', '.join(sorted(conflicts))}"
-            )
-        if prep.is_dirty:
-            bundle = pack_dirty_bundle(
-                stage, repo_root=self.repo_root, store=self.store,
-                respect_gitignore=self.platform.dirty.respect_gitignore,
-                max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
-            )
-            wire_in["work_code"] = {
-                "address": bundle.digest, "kind": "manifest", "size": bundle.size_bytes
-            }
-            wire_params["_work_dirty"] = True
-
-        inv_ref = self._put_invocation(stage, wire_params, wire_in, prep.model_mounts)
-        policy: dict[str, Any] = {"min_ram_mb": resources.min_ram_mb}
-        if resources.gpu == "required":
-            policy["gpu"] = {"memory_mb": resources.min_vram_mb, "mode": resources.mode}
-        if self.prefer_nodes:
-            policy["prefer_nodes"] = list(self.prefer_nodes)
-        job_spec: dict[str, Any] = {
-            "job_key": job_key, "lane": self.lane or stage.lane or target.lane,
-            "invocation_address": inv_ref.digest, "policy": policy,
-        }
-        if cost > _ZERO:
-            job_spec["cost_estimate_usd"] = f"{cost:.2f}"
-
-        res = self.plane_client.enqueue([job_spec])[0]
-        job_id = str(res["job_id"])
-        self._record_invocation(stage, prep, job_id, wire_in, inv_ref.digest, job_key=job_key)
-        return job_id, bool(res.get("created", True)), target, inv_ref.digest
-
-    def submit(
-        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any], *,
-        job_key: str, budget_usd: Decimal | None = None,
-        cost_estimate_usd: Decimal | None = None,
-    ) -> CacheHit[R] | SubmittedJob[R]:
-        budget, prep = self._effective_submit_budget(budget_usd), self._prepare(stage, args, kwargs)
-        if (hit := self._lookup_with_prov(stage, prep)) is not None:
-            self.last_provenance = hit[1]
-            return CacheHit(value=hit[0], provenance=hit[1])
-        job_id, created, target, _ = self._enqueue_job(
-            stage, prep, job_key=job_key, budget_usd=budget, cost_estimate_usd=cost_estimate_usd
-        )
-        return SubmittedJob(
-            job_id, job_key, prep.action_key, stage.op,
-            created=created, lane=stage.lane or target.lane,
-        )
-
-    def _is_cas_miss_view(self, view: Mapping[str, Any]) -> bool:
-        if str(view.get("state", "")) != "FAILED":
-            return False
-        if str(view.get("reason", "")) in ("input_evicted", "cas_miss"):
-            return True
-        tl = view.get("timeline")
-        return isinstance(tl, list) and any(
-            isinstance(e, Mapping) and str(e.get("reason", "")) in ("input_evicted", "cas_miss")
-            for e in tl
-        )
-
-    def _wait_for_job(self, job_id: str) -> dict[str, Any]:
-        """Wait until runner finishes (including PERSISTING on wait_for_executor=true planes)."""
-        logs_fn = getattr(self.plane_client, "logs", None)
-        job_fn = getattr(self.plane_client, "job", None)
-        if callable(logs_fn) and callable(job_fn):
-            after = 0
-            while True:
-                page = logs_fn(job_id, after=after, wait=True)
-                after = int(page.get("next_offset", after))
-                if page.get("done"):
-                    break
-            return dict(job_fn(job_id))
-        return dict(self.plane_client.wait(job_id))
-
-    def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
-        prep = self._prepare(stage, args, kwargs)
-        if (hit := self._lookup_with_prov(stage, prep)) is not None:
-            cached_val, prov = hit
-            self.last_provenance = prov
-
-            def _recompute() -> R:
-                self.store.ac_invalidate(prep.action_key, dirty=prep.is_dirty)
-                self._bypass_ac.add(prep.action_key)
-                try:
-                    return self.run(stage, args, kwargs)
-                finally:
-                    self._bypass_ac.discard(prep.action_key)
-
-            self._register_ac_producers(cached_val, prep.action_key, _recompute)
-            return cached_val
-
-        job_key = f"{stage.op}:{prep.action_key[7:23]}:{uuid.uuid4().hex[:8]}"
-        job_id, _, _, inv_addr = self._enqueue_job(
-            stage, prep, job_key=job_key, budget_usd=self.budget_usd, cost_estimate_usd=None
-        )
-        view = self._wait_for_job(job_id)
-
-        if self._is_cas_miss_view(view):
-            rec_args, rec_kwargs, recovered, recomputed = list(args), dict(kwargs), False, {}
-            for desc in prep.cas_inputs.values():
-                if (digest := str(desc["address"])) in self._ac_producers:
-                    src_key, recompute_fn, slot_ext = self._ac_producers.pop(digest)
-                    if src_key not in recomputed:
-                        self.store.ac_invalidate(src_key, dirty=prep.is_dirty)
-                        recomputed[src_key] = recompute_fn()
-                    fresh = slot_ext(recomputed[src_key])
-                    rec_args = [replace_digest_in_value(a, digest, fresh) for a in rec_args]
-                    rec_kwargs = {
-                        k: replace_digest_in_value(v, digest, fresh) for k, v in rec_kwargs.items()
-                    }
-                    recovered = True
-            if recovered:
-                return self.run(stage, tuple(rec_args), rec_kwargs)
-            first_in = next(iter(prep.cas_inputs.values()), None)
-            raise CasMissError(str(first_in["address"]) if first_in is not None else inv_addr)
-
-        if (state := str(view.get("state", ""))) not in ("SUCCEEDED", "PERSISTING"):
-            raise RuntimeError(
-                f"Remote stage {stage.op} ({job_id}) failed: {state} ({view.get('reason', '')})"
-            )
-        ar = view.get("action_result") or {}
-        outputs, meta = dict(ar.get("outputs", {})), dict(ar.get("meta", {}))
-        runner_info, metrics = ar.get("runner") or {}, ar.get("metrics") or {}
-        prov = Provenance(
-            prep.action_key, stage.op, prep.env_compat_key, prep.code_digest,
-            dirty=prep.is_dirty, runner_node=str(runner_info.get("node", "remote")),
-            runner_version=str(runner_info.get("version", "")),
-            wall_s=float(metrics.get("wall_s", 0.0)), git_sha=prep.head_sha,
-        )
-        val: R = reconstruct_stage_output(stage.return_type, outputs, meta, store=self.store)
-        self._put_action_record(stage, prep, inv_addr, outputs, meta, prov)
-        if state == "PERSISTING":
-            self.plane_client.ack(job_id, "persisted")
-        self.last_provenance = prov
-        return val

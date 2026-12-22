@@ -253,12 +253,13 @@ def test_cli_clean_dirty_conflict_manifest_ref_and_debug_quoting(tmp_path: Path)
         assert rc == 0, err
         assert (out_dir / "count.txt").read_text(encoding="utf-8") == "2"
 
-        # --no-local without configured remote plane fails clearly.
+        # Unknown --target fails clearly.
         rc, _, err = _run_cli(
             [
                 "run",
                 "cli_dir_demo.dir_stage:count_dir",
-                "--no-local",
+                "--target",
+                "does-not-exist",
                 "--input",
                 "views=ref://demo/views",
                 "--cas-dir",
@@ -266,6 +267,7 @@ def test_cli_clean_dirty_conflict_manifest_ref_and_debug_quoting(tmp_path: Path)
             ]
         )
         assert rc != 0
+        assert "Unknown target" in err
     finally:
         sys.path.remove(str(tmp_path))
         for name in list(sys.modules):
@@ -291,135 +293,6 @@ def test_cli_clean_dirty_conflict_manifest_ref_and_debug_quoting(tmp_path: Path)
     assert rc == 0
     assert "'j_1; echo pwned'" in out
     assert "'img;id'" in out
-
-
-def test_cli_remote_plan_and_run_via_dispatch_plane(tmp_path: Path, monkeypatch: Any) -> None:
-    from test_remote_and_worker import FakeCasClient, FakePlaneClient
-
-    _write_cli_demo_pkg(tmp_path)
-    src_file = tmp_path / "in.txt"
-    src_file.write_text("remote-hi", encoding="utf-8")
-    cred_file = tmp_path / "cred.json"
-    cred_file.write_text("{}", encoding="utf-8")
-    plat = tmp_path / "platform.toml"
-    plat.write_text(
-        '[project]\nname = "demo"\ndefault_env = "pose"\n'
-        '[envs.pose]\nimage = "pose/deps"\nbase_abi = "cu130"\ncache_epoch = 1\n',
-        encoding="utf-8",
-    )
-
-    cas = FakeCasClient()
-    plane = FakePlaneClient(cas)
-    plane.fleet_runners = [
-        {
-            "node": "bigboi",
-            "lanes": ["gpu"],
-            "online": True,
-            "running_jobs": 0,
-            "vram_free_mb": 8192,
-            "ram_free_mb": 32768,
-        }
-    ]
-    out_digest = cas.put(b"REMOTE-HI:V1")
-    plane.wait_handler = lambda _jid, _job: {
-        "state": "PERSISTING",
-        "action_result": {
-            "kind": "action_result/v0",
-            "outputs": {
-                "out": {
-                    "address": out_digest,
-                    "size": len(b"REMOTE-HI:V1"),
-                    "kind": "blob",
-                    "filename": "prepared.txt",
-                }
-            },
-            "metrics": {"wall_s": 1},
-            "runner": {"node": "bigboi", "version": "0.11"},
-        },
-    }
-    monkeypatch.setattr(cli, "_connect_remote_clients", lambda _a, _c, _p: (plane, cas, "ab" * 32))
-
-    sys.path.insert(0, str(tmp_path))
-    try:
-        rc, out, err = _run_cli(
-            [
-                "plan",
-                "cli_demo.step1:prepare",
-                "--no-local",
-                "--dirty",
-                "--addr",
-                "127.0.0.1:7700",
-                "--cas-url",
-                "http://127.0.0.1:8080",
-                "--credential",
-                str(cred_file),
-                "--platform",
-                str(plat),
-                "--cas-dir",
-                str(tmp_path / "stage"),
-                "--input",
-                f"raw={src_file}",
-            ]
-        )
-        assert rc == 0, err
-        assert "MISS" in out and "bigboi" in out
-
-        out_dir = tmp_path / "remote_out"
-        rc, out, err = _run_cli(
-            [
-                "run",
-                "cli_demo.step1:prepare",
-                "--no-local",
-                "--dirty",
-                "--addr",
-                "127.0.0.1:7700",
-                "--cas-url",
-                "http://127.0.0.1:8080",
-                "--credential",
-                str(cred_file),
-                "--platform",
-                str(plat),
-                "--cas-dir",
-                str(tmp_path / "stage"),
-                "--input",
-                f"raw={src_file}",
-                "--out",
-                str(out_dir),
-            ]
-        )
-        assert rc == 0, err
-        assert (out_dir / "prepared.txt").read_text(encoding="utf-8") == "REMOTE-HI:V1"
-        assert len(plane.enqueued) == 1
-        assert len(plane.acks) == 1
-
-        # Second remote plan sees HIT in /ac/dirty/!
-        rc, out, err = _run_cli(
-            [
-                "plan",
-                "cli_demo.step1:prepare",
-                "--no-local",
-                "--dirty",
-                "--addr",
-                "127.0.0.1:7700",
-                "--cas-url",
-                "http://127.0.0.1:8080",
-                "--credential",
-                str(cred_file),
-                "--platform",
-                str(plat),
-                "--cas-dir",
-                str(tmp_path / "stage"),
-                "--input",
-                f"raw={src_file}",
-            ]
-        )
-        assert rc == 0, err
-        assert "HIT" in out
-    finally:
-        sys.path.remove(str(tmp_path))
-        for name in list(sys.modules):
-            if name == "cli_demo" or name.startswith("cli_demo."):
-                del sys.modules[name]
 
 
 def test_cli_backing_cas_dir_models_root_and_plan_explain_miss(

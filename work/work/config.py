@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import time
 import tomllib
 import uuid
@@ -19,14 +20,47 @@ from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
 
+_TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_GCP_IDENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+
+
+def _validate_gcp_ident(field_name: str, value: str) -> str:
+    if not isinstance(value, str) or not _GCP_IDENT_RE.match(value):
+        raise ValueError(f"Invalid Cloud Run target {field_name}: {value!r}")
+    return value
+
+
+def _validate_cas_prefix(prefix: str) -> str:
+    cleaned = prefix.strip().strip("/")
+    if (
+        not cleaned
+        or "\\" in cleaned
+        or "//" in cleaned
+        or any(ord(c) < 0x20 for c in cleaned)
+        or any(seg in (".", "..") for seg in cleaned.split("/"))
+    ):
+        raise ValueError(f"Invalid Cloud Run cas_prefix: {prefix!r}")
+    return cleaned
+
+
+def _validate_mount_path(mount: str) -> str:
+    cleaned = mount.strip().rstrip("/") or "/"
+    if (
+        not cleaned.startswith("/")
+        or "\\" in cleaned
+        or "//" in cleaned
+        or any(ord(c) < 0x20 for c in cleaned)
+        or any(seg in (".", "..") for seg in cleaned.split("/"))
+        or cleaned == "/"
+    ):
+        raise ValueError(f"Invalid Cloud Run gcs_cas_mount: {mount!r}")
+    return cleaned
+
 
 @dataclass(frozen=True)
 class ClientConfig:
-    control_plane: str = ""
-    cas_url: str = ""
     registry: str = ""
     local_cas_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "work-cas")
-    credential: Path | None = None
     identity_hex: str = ""
 
     @property
@@ -53,26 +87,43 @@ class DirtyConfig:
 
 
 @dataclass(frozen=True)
-class BurstLaneSpec:
-    lane: str
-    node: str = ""
-    tier: TargetTier = "cloud"
+class CloudRunTargetSpec:
+    name: str
+    project: str
+    region: str
+    job: str
+    bucket: str
+    kind: Literal["cloudrun"] = "cloudrun"
+    cas_prefix: str = "staging/cas"
     vram_mb: int = 0
     ram_mb: int = 0
     egress: EgressPolicy = "none"
     cost_usd_per_hour: Decimal = Decimal("0.00")
-    est_wall_s: float = 300.0
-    min_cost_estimate_usd: Decimal = Decimal("0.01")
+    max_timeout_s: int = 10800
+    est_wall_s: int = 300
+    gcs_cas_mount: str = "/gcs/cas"
 
     def __post_init__(self) -> None:
-        if not self.lane.strip():
-            raise ValueError("BurstLaneSpec.lane must be non-empty")
-        if not self.node:
-            object.__setattr__(self, "node", self.lane)
-        if self.vram_mb < 0 or self.ram_mb < 0 or self.est_wall_s < 0.0:
-            raise ValueError(f"Negative bounds in BurstLaneSpec: {self}")
-        if self.cost_usd_per_hour < Decimal("0") or self.min_cost_estimate_usd < Decimal("0"):
-            raise ValueError(f"Negative cost in BurstLaneSpec: {self}")
+        if not _TARGET_NAME_RE.match(self.name) or self.name in ("auto", "local"):
+            raise ValueError(f"Invalid target name: {self.name!r}")
+        if self.kind != "cloudrun":
+            raise ValueError(f"Unsupported target kind for {self.name!r}: {self.kind!r}")
+        _validate_gcp_ident("project", self.project)
+        _validate_gcp_ident("region", self.region)
+        _validate_gcp_ident("job", self.job)
+        _validate_gcp_ident("bucket", self.bucket)
+        object.__setattr__(self, "cas_prefix", _validate_cas_prefix(self.cas_prefix))
+        object.__setattr__(self, "gcs_cas_mount", _validate_mount_path(self.gcs_cas_mount))
+        if self.vram_mb < 0 or self.ram_mb < 0:
+            raise ValueError(f"Negative hardware bounds in CloudRunTargetSpec: {self}")
+        if self.cost_usd_per_hour.is_nan() or self.cost_usd_per_hour.is_infinite():
+            raise ValueError(f"Non-finite cost_usd_per_hour in CloudRunTargetSpec: {self}")
+        if self.cost_usd_per_hour < Decimal("0"):
+            raise ValueError(f"Negative cost_usd_per_hour in CloudRunTargetSpec: {self}")
+        if self.max_timeout_s < 60:
+            raise ValueError(f"max_timeout_s must be >= 60, got {self.max_timeout_s}")
+        if self.est_wall_s < 1:
+            raise ValueError(f"est_wall_s must be >= 1, got {self.est_wall_s}")
 
 
 @dataclass(frozen=True)
@@ -84,13 +135,20 @@ class PlatformConfig:
     stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     dirty: DirtyConfig = field(default_factory=DirtyConfig)
     jit_cache_prefix: str = "jit-cache"
-    burst_lanes: dict[str, BurstLaneSpec] = field(default_factory=dict)
+    targets: dict[str, CloudRunTargetSpec] = field(default_factory=dict)
 
     def env_for(self, name: str | None = None) -> EnvSpec:
         key = name or self.default_env
         if key not in self.envs:
             raise KeyError(f"Unknown env {key!r} in platform.toml (known: {sorted(self.envs)})")
         return self.envs[key]
+
+    def target_for(self, name: str) -> CloudRunTargetSpec:
+        if name not in self.targets:
+            raise KeyError(
+                f"Unknown target {name!r} in platform.toml (known: {sorted(self.targets)})"
+            )
+        return self.targets[name]
 
 
 @dataclass(frozen=True)
@@ -133,18 +191,23 @@ def load_client_config(path: Path | None = None) -> ClientConfig:
     if not cfg_path.is_file():
         return ClientConfig()
     raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    cas_raw, cred_raw = raw.get("local_cas_dir"), raw.get("credential")
+    cas_raw = raw.get("local_cas_dir")
     return ClientConfig(
-        str(raw.get("control_plane", "")), str(raw.get("cas_url", "")),
-        str(raw.get("registry", "")),
-        Path(str(cas_raw)).expanduser() if cas_raw else (Path.home() / ".cache" / "work-cas"),
-        Path(str(cred_raw)).expanduser() if cred_raw else None,
-        str(raw.get("identity_hex", "")),
+        registry=str(raw.get("registry", "")),
+        local_cas_dir=(
+            Path(str(cas_raw)).expanduser() if cas_raw else (Path.home() / ".cache" / "work-cas")
+        ),
+        identity_hex=str(raw.get("identity_hex", "")),
     )
 
 
 def load_platform_config(path: Path) -> PlatformConfig:
     raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    if "burst" in raw:
+        raise ValueError(
+            "Legacy [burst.*] pull-lane configuration has been removed; "
+            "declare push targets under [targets.<name>] with kind = 'cloudrun'."
+        )
     proj, dirty_raw = raw.get("project", {}), raw.get("dirty", {})
     envs = {
         str(k): EnvSpec(
@@ -162,23 +225,29 @@ def load_platform_config(path: Path) -> PlatformConfig:
     )
     if dirty.max_dirty_bundle_mb < 1:
         raise ValueError("dirty.max_dirty_bundle_mb must be >= 1")
-    burst_lanes: dict[str, BurstLaneSpec] = {}
-    for k, b in raw.get("burst", {}).items():
-        if not isinstance(b, dict):
-            continue
-        lane_name = str(b.get("lane", k))
-        t_raw = str(b.get("tier", "cloud"))
-        tier: TargetTier = "local" if t_raw == "local" else ("lan" if t_raw == "lan" else "cloud")
-        burst_lanes[lane_name] = BurstLaneSpec(
-            lane=lane_name,
-            node=str(b.get("node", lane_name)),
-            tier=tier,
-            vram_mb=int(b.get("vram_mb", 0)),
-            ram_mb=int(b.get("ram_mb", 0)),
-            egress="allowed" if str(b.get("egress", "none")) == "allowed" else "none",
-            cost_usd_per_hour=Decimal(str(b.get("cost_usd_per_hour", "0.00"))),
-            est_wall_s=float(b.get("est_wall_s", 300.0)),
-            min_cost_estimate_usd=Decimal(str(b.get("min_cost_estimate_usd", "0.01"))),
+    targets: dict[str, CloudRunTargetSpec] = {}
+    for k, t in raw.get("targets", {}).items():
+        if not isinstance(t, dict):
+            raise ValueError(f"[targets.{k}] must be a TOML table")
+        kind = str(t.get("kind", ""))
+        if kind != "cloudrun":
+            raise ValueError(f"[targets.{k}] has unsupported kind={kind!r}; expected 'cloudrun'")
+        name = str(k)
+        targets[name] = CloudRunTargetSpec(
+            name=name,
+            kind="cloudrun",
+            project=str(t.get("project", "")),
+            region=str(t.get("region", "")),
+            job=str(t.get("job", "")),
+            bucket=str(t.get("bucket", "")),
+            cas_prefix=str(t.get("cas_prefix", "staging/cas")),
+            vram_mb=int(t.get("vram_mb", 0)),
+            ram_mb=int(t.get("ram_mb", 0)),
+            egress="allowed" if str(t.get("egress", "none")) == "allowed" else "none",
+            cost_usd_per_hour=Decimal(str(t.get("cost_usd_per_hour", "0.00"))),
+            max_timeout_s=int(t.get("max_timeout_s", 10800)),
+            est_wall_s=int(t.get("est_wall_s", 300)),
+            gcs_cas_mount=str(t.get("gcs_cas_mount", "/gcs/cas")),
         )
     return PlatformConfig(
         str(proj.get("name", Path(path).parent.name)),
@@ -188,7 +257,7 @@ def load_platform_config(path: Path) -> PlatformConfig:
         {str(k): dict(v) for k, v in raw.get("stages", {}).items()},
         dirty,
         str(raw.get("cache", {}).get("jit_cache_prefix", "jit-cache")),
-        burst_lanes,
+        targets,
     )
 
 
@@ -205,26 +274,24 @@ def hash_uv_lock_slice(uv_lock_path: Path | None, group: str = "") -> str:
     if uv_lock_path is None or not Path(uv_lock_path).is_file():
         return sha256_bytes(f"no-uv-lock:{group}".encode())
     raw = tomllib.loads(Path(uv_lock_path).read_text(encoding="utf-8"))
-    pkgs = sorted(
-        (
-            {
-                "name": str(pkg.get("name", "")),
-                "version": str(pkg.get("version", "")),
-                "wheels": sorted(
-                    (
-                        {"url": w.get("url", ""), "hash": w.get("hash", "")}
-                        for w in pkg.get("wheels", [])
-                        if isinstance(w, dict)
-                        and any(t in str(w.get("url", "")).lower() for t in ("linux", "none-any"))
-                    ),
-                    key=lambda i: (i["url"], i["hash"]),
+    pkgs: list[dict[str, Any]] = [
+        {
+            "name": str(pkg.get("name", "")),
+            "version": str(pkg.get("version", "")),
+            "wheels": sorted(
+                (
+                    {"url": str(w.get("url", "")), "hash": str(w.get("hash", ""))}
+                    for w in pkg.get("wheels", [])
+                    if isinstance(w, dict)
+                    and any(t in str(w.get("url", "")).lower() for t in ("linux", "none-any"))
                 ),
-            }
-            for pkg in raw.get("package", [])
-            if isinstance(pkg, dict)
-        ),
-        key=lambda i: (i["name"], i["version"]),
-    )
+                key=lambda i: (i["url"], i["hash"]),
+            ),
+        }
+        for pkg in raw.get("package", [])
+        if isinstance(pkg, dict)
+    ]
+    pkgs.sort(key=lambda i: (str(i["name"]), str(i["version"])))
     return sha256_bytes(canonical_json({"group": group, "packages": pkgs}).encode("utf-8"))
 
 

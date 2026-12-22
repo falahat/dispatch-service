@@ -18,8 +18,8 @@ dependencies = []
 dispatchctl = "dispatch_client.cli:main"
 
 [project.optional-dependencies]
-cas = ["pynacl>=1.5"]
-test = ["pytest>=7", "pynacl>=1.5"]
+cas = ["pynacl>=1.6.2"]
+test = ["pytest>=7", "pynacl>=1.6.2"]
 
 [tool.setuptools]
 packages = ["dispatch_client"]

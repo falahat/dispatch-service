@@ -8,6 +8,7 @@ import os
 import time
 import tomllib
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -102,6 +103,7 @@ class EnvLockEntry:
     cache_epoch: int = 1
     image_revision: str = ""
     updated_ts: int = 0
+    image_ref: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -114,7 +116,7 @@ class EnvLockEntry:
             env_name, str(d["image_digest"]), str(d["env_compat_key"]),
             str(d.get("base_abi", "")), str(d.get("uv_lock_slice_hash", "")),
             int(d.get("cache_epoch", 1)), str(d.get("image_revision", "")),
-            int(d.get("updated_ts", 0)),
+            int(d.get("updated_ts", 0)), str(d.get("image_ref", "")),
         )
 
 
@@ -226,6 +228,21 @@ def hash_uv_lock_slice(uv_lock_path: Path | None, group: str = "") -> str:
     return sha256_bytes(canonical_json({"group": group, "packages": pkgs}).encode("utf-8"))
 
 
+def hash_lockfiles(paths: Sequence[Path], group: str = "") -> str:
+    """Deterministically hash one or more pip/text lockfiles (order- & CRLF-independent)."""
+    if not paths:
+        raise ValueError("hash_lockfiles requires at least one lockfile path")
+    entries: list[dict[str, str]] = []
+    for raw_p in paths:
+        p = Path(raw_p)
+        if not p.is_file():
+            raise FileNotFoundError(f"Lockfile not found: {p}")
+        norm = p.read_bytes().replace(b"\r\n", b"\n")
+        entries.append({"name": p.name, "sha256": sha256_bytes(norm)})
+    entries.sort(key=lambda e: (e["name"], e["sha256"]))
+    return sha256_bytes(canonical_json({"group": group, "lockfiles": entries}).encode("utf-8"))
+
+
 def load_env_lock(path: Path) -> EnvLock:
     if not (lock_path := Path(path)).is_file():
         return EnvLock()
@@ -249,14 +266,23 @@ def write_env_lock(
     uv_lock_slice_hash: str,
     cache_epoch: int = 1,
     image_revision: str = "",
+    image_ref: str | None = None,
 ) -> EnvLock:
     """Atomically write/update `env.lock.json` without touching `platform.toml`."""
     validate_digest(image_digest)
     updated = dict(load_env_lock(lock_path).envs)
+    existing = updated.get(env_name)
+    if image_ref is not None:
+        resolved_ref = image_ref
+    elif existing is not None and existing.image_ref:
+        resolved_ref = f"{existing.image_ref.split('@', 1)[0]}@{image_digest}"
+    else:
+        resolved_ref = ""
     updated[env_name] = EnvLockEntry(
         env_name, image_digest,
         compute_env_compat_key(base_abi, uv_lock_slice_hash, cache_epoch),
-        base_abi, uv_lock_slice_hash, cache_epoch, image_revision, int(time.time() * 1000),
+        base_abi, uv_lock_slice_hash, cache_epoch, image_revision,
+        int(time.time() * 1000), resolved_ref,
     )
     payload = {"kind": "env_lock/v0", "envs": {k: updated[k].to_dict() for k in sorted(updated)}}
     dest = Path(lock_path)

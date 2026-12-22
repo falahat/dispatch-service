@@ -32,9 +32,11 @@ func (r *Runner) Run(ctx context.Context) error {
 func (r *Runner) run(ctx context.Context) error {
 	// Boot gate: the compute must be ready and serving the expected op before
 	// this runner joins the fleet (INVOKE.md).
-	if _, err := r.invoke.WaitReady(ctx); err != nil {
+	readyHealth, err := r.invoke.WaitReady(ctx)
+	if err != nil {
 		return fmt.Errorf("runner: compute not ready: %w", err)
 	}
+	r.applyHealth(readyHealth)
 
 	work, _, err := r.dial(ctx)
 	if err != nil {
@@ -57,6 +59,16 @@ func (r *Runner) run(ctx context.Context) error {
 	go r.heartbeatLoop(hbCtx, hb, hello)
 
 	r.log.Info("runner up", "node", r.cfg.Node, "lanes", r.cfg.Lanes)
+	idleLimit := time.Duration(r.cfg.IdleExitS) * time.Second
+	idleSince := time.Now()
+	idleExpired := func() bool {
+		if idleLimit <= 0 || time.Since(idleSince) < idleLimit {
+			return false
+		}
+		r.log.Info("runner idle exit", "idle_s", r.cfg.IdleExitS)
+		return true
+	}
+
 	computeDown := false
 	leaseRetry := firstLeaseRetry
 	for {
@@ -67,7 +79,15 @@ func (r *Runner) run(ctx context.Context) error {
 			r.log.Info("draining; exiting")
 			return nil
 		}
+		if idleExpired() {
+			return nil
+		}
 		if wait := r.throttleWait(); wait > 0 {
+			if idleLimit > 0 {
+				if rem := idleLimit - time.Since(idleSince); rem < wait {
+					wait = max(time.Duration(0), rem)
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return nil
@@ -82,10 +102,16 @@ func (r *Runner) run(ctx context.Context) error {
 				r.log.Warn("compute not ready; taking no work until it is")
 			}
 			computeDown = true
+			sleep := time.Second
+			if idleLimit > 0 {
+				if rem := idleLimit - time.Since(idleSince); rem < sleep {
+					sleep = max(time.Duration(0), rem)
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(time.Second):
+			case <-time.After(sleep):
 			}
 			continue
 		}
@@ -94,18 +120,44 @@ func (r *Runner) run(ctx context.Context) error {
 			computeDown = false
 		}
 
-		grant, err := r.lease(ctx, work)
+		waitS := r.cfg.LeaseWaitS
+		var maxPause time.Duration
+		if idleLimit > 0 {
+			rem := idleLimit - time.Since(idleSince)
+			if rem <= 0 {
+				r.log.Info("runner idle exit", "idle_s", r.cfg.IdleExitS)
+				return nil
+			}
+			maxPause = rem
+			waitS = min(waitS, max(1, int(rem/time.Second)))
+		}
+		grant, err := r.lease(ctx, work, waitS, maxPause)
 		if err != nil {
 			if ctx.Err() != nil {
+				return nil
+			}
+			if idleExpired() {
 				return nil
 			}
 			r.log.Warn("lease error; reconnecting", "err", err, "after", leaseRetry)
 			work.close()
 			for {
+				if idleExpired() {
+					return nil
+				}
+				sleep := leaseRetry
+				if idleLimit > 0 {
+					if rem := idleLimit - time.Since(idleSince); rem < sleep {
+						sleep = max(time.Duration(0), rem)
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return nil
-				case <-time.After(leaseRetry):
+				case <-time.After(sleep):
+				}
+				if idleExpired() {
+					return nil
 				}
 				leaseRetry = min(2*leaseRetry, maxLeaseRetry)
 				if work, _, err = r.dial(ctx); err == nil {
@@ -116,9 +168,14 @@ func (r *Runner) run(ctx context.Context) error {
 		}
 		leaseRetry = firstLeaseRetry
 		if grant == nil {
+			if idleExpired() {
+				return nil
+			}
 			continue // empty long-poll; loop again
 		}
+		idleSince = time.Now()
 		r.processJob(ctx, work, grant)
+		idleSince = time.Now()
 	}
 }
 
@@ -176,11 +233,11 @@ func (r *Runner) reconnect(ctx context.Context, dc *dispatcherConn) error {
 }
 
 // lease long-polls for a job. A nil grant with nil error means "no work".
-func (r *Runner) lease(ctx context.Context, dc *dispatcherConn) (*wire.Grant, error) {
+func (r *Runner) lease(ctx context.Context, dc *dispatcherConn, waitS int, maxPause time.Duration) (*wire.Grant, error) {
 	gpus := r.offerGPUs(ctx) // before the wait starts: a slow reading must not use up the long-poll's time
 	ramFree := readRAMFreeMB()
-	wait := time.Duration(r.cfg.LeaseWaitS+15) * time.Second
-	env, err := dc.call(wire.TypeLease, wire.Lease{Lanes: r.cfg.Lanes, WaitS: r.cfg.LeaseWaitS, GPUs: gpus, RAMFreeMB: ramFree}, wait)
+	wait := time.Duration(waitS+15) * time.Second
+	env, err := dc.call(wire.TypeLease, wire.Lease{Lanes: r.cfg.Lanes, WaitS: waitS, GPUs: gpus, RAMFreeMB: ramFree}, wait)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +259,7 @@ func (r *Runner) lease(ctx context.Context, dc *dispatcherConn) (*wire.Grant, er
 		if empty.Reason == "drained" {
 			r.setDraining()
 		}
-		waitToLeaseAgain(ctx, empty)
+		waitToLeaseAgain(ctx, empty, maxPause)
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("lease: unexpected reply %s", env.Type)
@@ -217,11 +274,14 @@ const maxRetryAfter = time.Minute
 // dispatcher answers at once, without waiting for work, while the runner's lanes are in
 // backpressure or it is over its rate cap, so asking again at once would spin: every ask
 // is a frame through the PEP, which verifies it and stores its nonce.
-func waitToLeaseAgain(ctx context.Context, empty wire.Empty) {
+func waitToLeaseAgain(ctx context.Context, empty wire.Empty, maxPause time.Duration) {
 	if empty.RetryAfterS == nil || *empty.RetryAfterS <= 0 {
 		return
 	}
 	wait := time.Duration(min(*empty.RetryAfterS, int(maxRetryAfter/time.Second))) * time.Second
+	if maxPause > 0 && wait > maxPause {
+		wait = maxPause
+	}
 	select {
 	case <-ctx.Done():
 	case <-time.After(wait):

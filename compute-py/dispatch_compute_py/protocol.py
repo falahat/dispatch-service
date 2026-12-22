@@ -145,6 +145,20 @@ def _validate_output_target(name: Any, target: Any) -> None:
     raise FatalError(f"invalid output target for {name!r}: {target!r}")
 
 
+def _safe_join_model(workdir: str | Path, rel: str) -> Path:
+    """Resolve a declared model mount under ``workdir`` allowing RO symlinks to ``MODELS_ROOT``."""
+    parts = _clean_rel_segments(rel, "model path")
+    root = Path(workdir).resolve()
+    lexical = root.joinpath(*parts)
+    resolved = lexical.resolve()
+    allowed: list[Path] = [root]
+    if models_root := os.environ.get("MODELS_ROOT", "").strip():
+        allowed.append(Path(models_root).resolve())
+    if not any(resolved == base or base in resolved.parents for base in allowed):
+        raise BadInputError(f"model path escapes workdir and MODELS_ROOT: {rel!r}")
+    return lexical
+
+
 @dataclass(frozen=True)
 class InvokeRequest:
     """Validated ``POST /invoke`` request payload."""
@@ -219,7 +233,7 @@ class InvokeRequest:
     def resolve_model(self, name: str) -> Path:
         if name not in self.models:
             raise BadInputError(f"undeclared model: {name!r}")
-        return safe_join(self.workdir, self.models[name])
+        return _safe_join_model(self.workdir, self.models[name])
 
     @classmethod
     def from_dict(cls, raw: Any) -> InvokeRequest:
@@ -252,7 +266,7 @@ class InvokeRequest:
         for model_name, model_rel in models.items():
             if not model_name:
                 raise BadInputError("model name must not be empty")
-            safe_join(workdir, model_rel)
+            _safe_join_model(workdir, model_rel)
 
         deadline_raw = raw.get("deadline_ts")
         if deadline_raw is None:

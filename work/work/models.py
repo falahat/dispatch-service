@@ -122,9 +122,16 @@ def _default_fetch(entry: ModelLockEntry, dest: Path) -> None:
         finally:
             safe_rmtree(stage_dir)
     elif src.startswith(("gcs://", "gs://")):
-        gs_uri = "gs://" + src.split("://", 1)[1]
-        flags = ["-r"] if entry.kind == "manifest" else []
-        subprocess.run(["gcloud", "storage", "cp", *flags, "--", gs_uri, str(dest)], check=True)
+        gs_uri = "gs://" + src.split("://", 1)[1].rstrip("/")
+        if entry.kind == "manifest":
+            # Remove empty staging dir so `gcloud storage cp -r` creates `dest` directly
+            # instead of nesting `<dest>/<basename>/...`.
+            safe_rmtree(dest)
+            subprocess.run(
+                ["gcloud", "storage", "cp", "-r", "--", gs_uri, str(dest)], check=True
+            )
+        else:
+            subprocess.run(["gcloud", "storage", "cp", "--", gs_uri, str(dest)], check=True)
     elif src.startswith(("http://", "https://", "gh://")):
         if entry.kind == "manifest":
             raise ValueError(f"Single-file URL cannot fetch manifest model {entry.name!r}")
@@ -148,6 +155,25 @@ def _swap_dir_safe(tmp_dir: Path, target: Path) -> None:
     else:
         if backup is not None:
             safe_rmtree(backup)
+
+
+def _resolve_manifest_root(tmp: Path, entry: ModelLockEntry) -> Path | None:
+    if not tmp.is_dir():
+        return None
+    if hash_manifest_dir(tmp) == entry.digest:
+        return tmp
+    # Defense-in-depth: if a fetcher (e.g. `gcloud storage cp -r` into an existing dir)
+    # nested the model under a single subdirectory matching source/mount basename, hoist it.
+    children = list(tmp.iterdir())
+    if len(children) == 1 and children[0].is_dir():
+        src_base = Path(entry.source.rstrip("/")).name
+        mnt_base = Path(entry.mount_path.rstrip("/")).name
+        if (
+            children[0].name in (src_base, mnt_base)
+            and hash_manifest_dir(children[0]) == entry.digest
+        ):
+            return children[0]
+    return None
 
 
 def sync_models(
@@ -178,9 +204,10 @@ def sync_models(
             tmp.mkdir(parents=True, exist_ok=True)
             try:
                 fetch_fn(entry, tmp)
-                if not tmp.is_dir() or hash_manifest_dir(tmp) != entry.digest:
+                verified_root = _resolve_manifest_root(tmp, entry)
+                if verified_root is None:
                     raise IntegrityError(f"Model {name!r} manifest verification failed")
-                _swap_dir_safe(tmp, target)
+                _swap_dir_safe(verified_root, target)
                 synced[name] = target
             finally:
                 safe_rmtree(tmp)

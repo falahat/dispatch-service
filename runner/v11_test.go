@@ -1,12 +1,15 @@
 package runner_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -524,5 +527,261 @@ func TestDirtyFlagWorkCodeAndInvalidMeta(t *testing.T) {
 	}
 	if !dirtyMap[dirtyID] {
 		t.Error("work_code job had Dirty=false")
+	}
+}
+
+func writeFakeNvidiaSMI(t *testing.T, gpuLine, appsLine string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(dir, "fake-smi.cmd")
+		script := "@echo off\r\n" +
+			"echo %* | findstr /C:\"query-gpu\" >nul\r\n" +
+			"if %ERRORLEVEL%==0 (\r\n" +
+			"  echo " + gpuLine + "\r\n" +
+			"  exit /b 0\r\n" +
+			")\r\n"
+		if appsLine != "" {
+			script += "echo " + appsLine + "\r\n"
+		}
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := filepath.Join(dir, "fake-smi.sh")
+	script := "#!/bin/sh\ncase \"$1\" in\n  --query-gpu=*) echo '" + gpuLine + "' ;;\n"
+	if appsLine != "" {
+		script += "  *) echo '" + appsLine + "' ;;\n"
+	} else {
+		script += "  *) ;;\n"
+	}
+	script += "esac\n"
+	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestHTTPModeRunnerWithGPUsLeasesGPUJob proves an HTTP compute-pair runner
+// (no Command) configured with GPUs="all" probes nvidia-smi, folds
+// vram_reclaimable_mb from /healthz into Lease.GPUs, and leases + completes a
+// policy.gpu job.
+func TestHTTPModeRunnerWithGPUsLeasesGPUJob(t *testing.T) {
+	srv := startDispatcher(t)
+	cas := newStubCAS()
+	casSrv := httptest.NewServer(cas.handler())
+	defer casSrv.Close()
+
+	// Report 9000 MiB physical free + 4000 MiB reclaimable = 13000 MiB usable free,
+	// enough to satisfy the 12000 MiB GPU job only when both nvidia-smi and
+	// /healthz reclaimable VRAM are wired in HTTP mode.
+	fakeSMI := writeFakeNvidiaSMI(
+		t,
+		"0, GPU-aaaaaaaa-0000-0000-0000-000000000001, 24564, 9000",
+		"GPU-aaaaaaaa-0000-0000-0000-000000000001, python3",
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"ready": true, "op": "gpu_echo", "op_version": 1,
+			"gpu": "NVIDIA L4", "vram_free_mb": 9000, "vram_reclaimable_mb": 4000,
+		})
+	})
+	mux.HandleFunc("/invoke", func(w http.ResponseWriter, r *http.Request) {
+		var req runner.InvokeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		outFile := filepath.Join(req.Workdir, req.OutputsDir, "res.txt")
+		os.WriteFile(outFile, []byte("gpu-ok"), 0o644)
+		json.NewEncoder(w).Encode(map[string]any{
+			"outputs": map[string]string{"res": "outputs/res.txt"},
+			"metrics": map[string]int64{"gpu_ok": 1},
+		})
+	})
+	computeSrv := httptest.NewServer(mux)
+	defer computeSrv.Close()
+
+	invBytes, _ := json.Marshal(artifact.Invocation{
+		Kind: artifact.InvocationKind, Op: "gpu_echo", OpVersion: 1,
+		Params: json.RawMessage(`{}`), Inputs: map[string]artifact.Input{},
+	})
+	invAddr := cas.put(invBytes)
+
+	app := dialApp(t, srv.AppAddr())
+	env := app.call("e1", wire.TypeEnqueue, wire.Enqueue{Jobs: []wire.EnqueueJob{{
+		JobKey:            "http-gpu-k",
+		Lane:              "embed",
+		InvocationAddress: invAddr,
+		Policy: &wire.Policy{
+			GPU: &wire.GPUNeed{MemoryMB: 12000, Mode: wire.GPUShared},
+		},
+	}}})
+	er, _ := wire.DecodeBody[wire.EnqueueResult](env)
+	jobID := er.Results[0].JobID
+
+	rn := runner.New(runner.Config{
+		RunnerID:       "Rhttpgpu",
+		Node:           "cloud-l4",
+		Version:        "runner/test",
+		DispatcherAddr: srv.RunnerAddr(),
+		CASBaseURL:     casSrv.URL,
+		ComputeAddr:    strings.TrimPrefix(computeSrv.URL, "http://"),
+		WorkRoot:       t.TempDir(),
+		Lanes:          []string{"embed"},
+		Capacity:       1,
+		LeaseWaitS:     2,
+		GPUs:           "all",
+		NvidiaSMI:      fakeSMI,
+	}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go rn.Run(ctx)
+
+	waited := app.call("w1", "wait", map[string]string{"job_id": jobID})
+	view, err := wire.DecodeBody[wire.JobView](waited)
+	if err != nil || view.State != "PERSISTING" {
+		t.Fatalf("HTTP-mode GPU job did not reach PERSISTING: err=%v body=%s", err, waited.Body)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestIdleExitWhenNoJobsLeased proves an IdleExitS=1 runner with no work exits
+// cleanly (nil error) promptly without waiting for a 30s LeaseWaitS.
+func TestIdleExitWhenNoJobsLeased(t *testing.T) {
+	srv := startDispatcher(t)
+	computeSrv := httptest.NewServer(echoComputeHandler())
+	defer computeSrv.Close()
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	rn := runner.New(runner.Config{
+		RunnerID:       "Ridle0",
+		Node:           "burst-1",
+		Version:        "runner/test",
+		DispatcherAddr: srv.RunnerAddr(),
+		CASBaseURL:     "http://127.0.0.1:1",
+		ComputeAddr:    strings.TrimPrefix(computeSrv.URL, "http://"),
+		WorkRoot:       t.TempDir(),
+		Lanes:          []string{"embed"},
+		Capacity:       1,
+		LeaseWaitS:     30,
+		IdleExitS:      1,
+	}, nil, nil, logger)
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- rn.Run(context.Background()) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("idle exit returned error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("runner with IdleExitS=1 did not exit promptly")
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("runner exited too early (%s) for IdleExitS=1", elapsed)
+	}
+	if !strings.Contains(logBuf.String(), "runner idle exit") {
+		t.Fatalf("expected 'runner idle exit' in logs, got: %s", logBuf.String())
+	}
+}
+
+// TestIdleExitResetsAfterJobRuns proves running a job longer than IdleExitS
+// completes cleanly, resets the idle clock on completion, and then exits after
+// IdleExitS seconds of post-job empty leases.
+func TestIdleExitResetsAfterJobRuns(t *testing.T) {
+	srv := startDispatcher(t)
+	cas := newStubCAS()
+	casSrv := httptest.NewServer(cas.handler())
+	defer casSrv.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"ready": true, "op": "slow", "op_version": 1})
+	})
+	mux.HandleFunc("/invoke", func(w http.ResponseWriter, r *http.Request) {
+		var req runner.InvokeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		time.Sleep(1300 * time.Millisecond) // longer than IdleExitS=1
+		outFile := filepath.Join(req.Workdir, req.OutputsDir, "o.txt")
+		os.WriteFile(outFile, []byte("ok"), 0o644)
+		json.NewEncoder(w).Encode(map[string]any{
+			"outputs": map[string]string{"o": "outputs/o.txt"},
+			"metrics": map[string]int64{},
+		})
+	})
+	computeSrv := httptest.NewServer(mux)
+	defer computeSrv.Close()
+
+	invBytes, _ := json.Marshal(artifact.Invocation{
+		Kind: artifact.InvocationKind, Op: "slow", OpVersion: 1,
+		Params: json.RawMessage(`{}`), Inputs: map[string]artifact.Input{},
+	})
+	invAddr := cas.put(invBytes)
+
+	app := dialApp(t, srv.AppAddr())
+	env := app.call("e1", wire.TypeEnqueue, wire.Enqueue{Jobs: []wire.EnqueueJob{{
+		JobKey: "idle-reset-k", Lane: "embed", InvocationAddress: invAddr,
+	}}})
+	er, _ := wire.DecodeBody[wire.EnqueueResult](env)
+	jobID := er.Results[0].JobID
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	rn := runner.New(runner.Config{
+		RunnerID:       "Ridle1",
+		Node:           "burst-2",
+		Version:        "runner/test",
+		DispatcherAddr: srv.RunnerAddr(),
+		CASBaseURL:     casSrv.URL,
+		ComputeAddr:    strings.TrimPrefix(computeSrv.URL, "http://"),
+		WorkRoot:       t.TempDir(),
+		Lanes:          []string{"embed"},
+		Capacity:       1,
+		LeaseWaitS:     1,
+		IdleExitS:      1,
+	}, nil, nil, logger)
+
+	done := make(chan error, 1)
+	go func() { done <- rn.Run(context.Background()) }()
+
+	waited := app.call("w1", "wait", map[string]string{"job_id": jobID})
+	view, err := wire.DecodeBody[wire.JobView](waited)
+	if err != nil || view.State != "PERSISTING" {
+		t.Fatalf("job did not complete before idle exit: err=%v body=%s", err, waited.Body)
+	}
+	finishedAt := time.Now()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("post-job idle exit returned error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("runner did not exit after post-job idle timeout")
+	}
+	if sinceFinish := time.Since(finishedAt); sinceFinish < 700*time.Millisecond {
+		t.Fatalf("idle timer did not reset after job completion (exited %s after finish)", sinceFinish)
+	}
+	if !strings.Contains(logBuf.String(), "runner idle exit") {
+		t.Fatalf("expected 'runner idle exit' in logs, got: %s", logBuf.String())
 	}
 }

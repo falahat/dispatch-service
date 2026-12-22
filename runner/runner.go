@@ -24,11 +24,12 @@ type Config struct {
 	Lanes           []string // lanes this runner serves
 	Capacity        int      // concurrent slots (this build serves them sequentially per conn)
 	LeaseWaitS      int      // long-poll wait
+	IdleExitS       int      // exit cleanly after this many idle seconds with no jobs leased (0 = run forever)
 	MaxJobDurationS int      // max wall-clock for one job's compute (backstop; 0 = default). NOT the lease TTL.
 	NoDeadline      bool     // Explicitly permit unbounded execution; cancellation still applies.
 	Command         []string // Trusted local executor; absent selects the HTTP compute contract.
 	GPU             string   // optional GPU descriptor for the fleet view
-	GPUs            string   // GPUs the command executor offers: "all" or host indexes; "" offers none
+	GPUs            string   // GPUs this runner offers: "all" or host indexes; "" offers none
 	GPULock         string   // the machine's GPU lock file, shared with other schedulers (Linux, macOS)
 	GPUQueued       bool     // the command waits in the machine's own GPU queue before it uses its GPU
 	MPSPipe         string   // the machine's MPS pipe directory, for jobs in mps mode
@@ -122,15 +123,8 @@ func (r *Runner) currentStatus() (wire.HeartbeatStatus, string) {
 	return st, lease
 }
 
-// refreshGPU folds the paired compute's live GPU descriptor + free VRAM into the
-// heartbeat status. The runner container has NO GPU — its compute pair does — so the
-// compute's /healthz is the fleet's only VRAM/GPU truth. Best-effort: a probe failure
-// keeps the last-known values, so a transient blip never flickers the fleet row to CPU.
-func (r *Runner) refreshGPU(ctx context.Context) {
-	h, err := r.invoke.Healthz(ctx)
-	if err != nil {
-		return
-	}
+// applyHealth folds a compute /healthz reading into the runner's live GPU telemetry.
+func (r *Runner) applyHealth(h Health) {
 	r.mu.Lock()
 	if h.GPU != "" {
 		r.gpu = h.GPU
@@ -144,6 +138,18 @@ func (r *Runner) refreshGPU(ctx context.Context) {
 		r.vramFreeMB = &free
 	}
 	r.mu.Unlock()
+}
+
+// refreshGPU folds the paired compute's live GPU descriptor + free VRAM into the
+// heartbeat status. The runner container has NO GPU — its compute pair does — so the
+// compute's /healthz is the fleet's only VRAM/GPU truth. Best-effort: a probe failure
+// keeps the last-known values, so a transient blip never flickers the fleet row to CPU.
+func (r *Runner) refreshGPU(ctx context.Context) {
+	h, err := r.invoke.Healthz(ctx)
+	if err != nil {
+		return
+	}
+	r.applyHealth(h)
 }
 
 // New builds a runner. wrapper may be nil (direct/trusted mode); signer may be

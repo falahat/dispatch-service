@@ -110,11 +110,12 @@ func runCmd(args []string, log *slog.Logger) {
 	lanes := fs.String("lanes", env("LANES", ""), "comma-separated lanes")
 	fs.IntVar(&cfg.Capacity, "capacity", 1, "concurrent capacity")
 	fs.IntVar(&cfg.LeaseWaitS, "wait", 30, "lease long-poll seconds")
+	fs.IntVar(&cfg.IdleExitS, "idle-exit-s", envInt("IDLE_EXIT_S", 0), "exit cleanly after this many idle seconds with no jobs leased (0 = run forever)")
 	fs.IntVar(&cfg.MaxJobDurationS, "max-job-seconds", envInt("MAX_JOB_SECONDS", 0),
 		"max wall-clock seconds per job (0 => default 2h; a backstop, NOT the lease TTL)")
 	fs.BoolVar(&cfg.NoDeadline, "no-deadline", false, "run until completion or explicit cancellation")
 	fs.StringVar(&cfg.GPU, "gpu", env("GPU", ""), "GPU descriptor (optional)")
-	fs.StringVar(&cfg.GPUs, "gpus", env("GPUS", ""), `GPUs a command runner offers: "all" or host indexes such as 0,1 (default none)`)
+	fs.StringVar(&cfg.GPUs, "gpus", env("GPUS", ""), `GPUs this runner offers: "all" or host indexes such as 0,1 (default none)`)
 	fs.StringVar(&cfg.GPULock, "gpu-lock", env("GPU_LOCK", ""), "the machine's GPU lock file, held while a GPU job runs (tailworker contract)")
 	fs.BoolVar(&cfg.GPUQueued, "gpu-queued", false, "the command waits in the machine's own GPU queue before it uses its GPU")
 	fs.StringVar(&cfg.MPSPipe, "mps-pipe", env("MPS_PIPE", ""), "the machine's MPS pipe directory, for jobs in mps mode")
@@ -139,10 +140,14 @@ func runCmd(args []string, log *slog.Logger) {
 		cfg.Lanes = splitComma(*lanes)
 	}
 	if cfg.GPUs != "" {
-		if _, _, err := runner.ParseGPUDevices(cfg.GPUs); err != nil || len(cfg.Command) == 0 {
-			fmt.Fprintln(os.Stderr, "runner run: -gpus needs a command (runner run ... -- EXECUTABLE) and \"all\" or GPU indexes")
+		if _, _, err := runner.ParseGPUDevices(cfg.GPUs); err != nil {
+			fmt.Fprintln(os.Stderr, "runner run: -gpus must be \"all\" or comma-separated GPU indexes")
 			os.Exit(2)
 		}
+	}
+	if cfg.IdleExitS < 0 {
+		fmt.Fprintln(os.Stderr, "runner run: -idle-exit-s must be >= 0")
+		os.Exit(2)
 	}
 
 	// PEP mode when a credential is provided (Biscuit + PoP signer + frame

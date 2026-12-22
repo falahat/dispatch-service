@@ -558,3 +558,73 @@ def test_ancestor_init_layout_warning(tmp_path: Path) -> None:
     warnings_big = check_ancestor_inits({str(big_stage): ["s"]})
     assert len(warnings_big) == 1
     assert "20 executable lines" in warnings_big[0]
+
+
+def test_sync_models_gcs_manifest_nesting_and_default_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from work.models import hash_manifest_dir
+
+    src_model = tmp_path / "src_da3"
+    (src_model / "nested").mkdir(parents=True)
+    (src_model / "config.json").write_text('{"arch": "da3"}', encoding="utf-8")
+    (src_model / "nested" / "weights.safetensors").write_bytes(b"da3-weights")
+    expected_digest = hash_manifest_dir(src_model)
+
+    lock_path = tmp_path / "models.lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "da3": {
+                    "digest": expected_digest,
+                    "size_bytes": 42,
+                    "kind": "manifest",
+                    "mount_path": "weights/da3",
+                    "source": "gs://pose-bucket/weights/da3",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Simulate real `gcloud storage cp -r` semantics: if `dest` already exists as a dir,
+    #    gcloud nests `<dest>/da3/...`; if `dest` does NOT exist, gcloud creates `<dest>/...`.
+    def _fake_gcloud(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        assert cmd[:4] == ["gcloud", "storage", "cp", "-r"]
+        src_uri, dst = cmd[-2], Path(cmd[-1])
+        assert not dst.exists(), "empty staging dir must be removed before gcloud storage cp -r"
+        base = Path(src_uri.rstrip("/")).name
+        out_root = (dst / base) if dst.exists() else dst
+        (out_root / "nested").mkdir(parents=True, exist_ok=True)
+        (out_root / "config.json").write_text('{"arch": "da3"}', encoding="utf-8")
+        (out_root / "nested" / "weights.safetensors").write_bytes(b"da3-weights")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_gcloud)
+    res1 = sync_models(lock_path, tmp_path / "dest_gcloud")
+    assert (res1["da3"] / "nested" / "weights.safetensors").read_bytes() == b"da3-weights"
+    assert not (res1["da3"] / "da3").exists()
+
+    # 2. Defense-in-depth: even if a fetcher nests `<tmp>/da3/...` inside existing `tmp`,
+    #    sync_models hoists `<tmp>/da3` cleanly and verifies its manifest digest!
+    def _nesting_fetcher(entry: ModelLockEntry, dest: Path) -> None:
+        base = Path(entry.source.rstrip("/")).name
+        nested = dest / base
+        (nested / "nested").mkdir(parents=True, exist_ok=True)
+        (nested / "config.json").write_text('{"arch": "da3"}', encoding="utf-8")
+        (nested / "nested" / "weights.safetensors").write_bytes(b"da3-weights")
+
+    res2 = sync_models(lock_path, tmp_path / "dest_nested", fetcher=_nesting_fetcher)
+    assert (res2["da3"] / "config.json").read_text(encoding="utf-8") == '{"arch": "da3"}'
+    assert not (res2["da3"] / "da3").exists()
+
+    # 3. Corrupt nested directory MUST still fail with IntegrityError!
+    def _bad_nesting_fetcher(entry: ModelLockEntry, dest: Path) -> None:
+        nested = dest / "da3"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "config.json").write_text('{"arch": "tampered"}', encoding="utf-8")
+
+    with pytest.raises(IntegrityError):
+        sync_models(lock_path, tmp_path / "dest_bad", fetcher=_bad_nesting_fetcher)

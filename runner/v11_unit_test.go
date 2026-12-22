@@ -174,7 +174,7 @@ func TestCASCacheDirHitVerifyAndCopyFallback(t *testing.T) {
 	}
 }
 
-func TestMountModelsIsolatesHostDeduplicatesAndRemoveAllSafe(t *testing.T) {
+func TestMountModelsZeroCopyHardlinkSymlinkAndContainment(t *testing.T) {
 	modelsRoot := t.TempDir()
 	hostFile := filepath.Join(modelsRoot, "whisper", "weights.bin")
 	if err := os.MkdirAll(filepath.Dir(hostFile), 0o755); err != nil {
@@ -183,39 +183,134 @@ func TestMountModelsIsolatesHostDeduplicatesAndRemoveAllSafe(t *testing.T) {
 	if err := os.WriteFile(hostFile, []byte("host-weights"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	vadFile := filepath.Join(modelsRoot, "vad.onnx")
+	if err := os.WriteFile(vadFile, []byte("vad-weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	undeclFile := filepath.Join(modelsRoot, "secret", "undeclared.bin")
+	if err := os.MkdirAll(filepath.Dir(undeclFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(undeclFile, []byte("hidden"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	r := New(Config{ModelsRoot: modelsRoot}, nil, nil, nil)
-	workDir := t.TempDir()
 
-	// Duplicate entries in declared models must succeed cleanly without EEXIST.
-	mounted, err := r.mountModels(workDir, []string{"whisper/weights.bin", "whisper/weights.bin", "whisper"})
+	// 1. Same-FS mount uses zero-copy hardlinks, deduplicates overlapping entries,
+	// and never exposes undeclared models.
+	workDir := t.TempDir()
+	mounted, err := r.mountModels(workDir, []string{"whisper/weights.bin", "whisper/weights.bin", "whisper", "vad.onnx"})
 	if err != nil {
-		t.Fatalf("mountModels: %v", err)
+		t.Fatalf("same-FS mountModels: %v", err)
 	}
-	if mounted["whisper/weights.bin"] != "models/whisper/weights.bin" || mounted["whisper"] != "models/whisper" {
+	if mounted["whisper/weights.bin"] != "models/whisper/weights.bin" || mounted["whisper"] != "models/whisper" || mounted["vad.onnx"] != "models/vad.onnx" {
 		t.Fatalf("unexpected mounted map: %+v", mounted)
 	}
-
-	dstFile := filepath.Join(workDir, "models", "whisper", "weights.bin")
 	hostInfo, err := os.Stat(hostFile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	dstFile := filepath.Join(workDir, "models", "whisper", "weights.bin")
 	dstInfo, err := os.Stat(dstFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.SameFile(hostInfo, dstInfo) {
-		t.Fatal("mountModels must copy (never hardlink) host ModelsRoot so compute cannot poison host weights")
+	if !os.SameFile(hostInfo, dstInfo) {
+		t.Fatal("same-FS mountModels should hardlink (zero bytes copied) instead of copying")
 	}
-	if dstInfo.Mode().Perm()&0o444 != 0o444 {
-		t.Fatalf("mounted model mode %o must be readable across UIDs", dstInfo.Mode().Perm())
-	}
-	if runtime.GOOS != "windows" && dstInfo.Mode().Perm()&0o222 != 0 {
-		t.Fatalf("on Unix, mounted model mode %o should be read-only (0444)", dstInfo.Mode().Perm())
+	if _, err := os.Stat(filepath.Join(workDir, "models", "secret", "undeclared.bin")); err == nil {
+		t.Fatal("undeclared model leaked into workdir/models/")
 	}
 
-	// Verify removeAllSafe cleans up a tree containing 0444 read-only files cleanly.
+	// 2. Cross-FS mount (EXDEV / different filesystem) creates symlinks to validated
+	// targets inside ModelsRoot in O(1) without copying bytes.
+	origSameFS := sameFilesystemFunc
+	origLink := linkFile
+	origSymlink := symlinkFile
+	defer func() {
+		sameFilesystemFunc = origSameFS
+		linkFile = origLink
+		symlinkFile = origSymlink
+	}()
+	sameFilesystemFunc = func(string, string) bool { return false }
+	linkFile = func(string, string) error { return syscall.EXDEV }
+
+	var symlinks [][2]string
+	symlinkFile = func(oldname, newname string) error {
+		symlinks = append(symlinks, [2]string{oldname, newname})
+		// Attempt real symlink; if OS lacks privilege (e.g. non-DevMode Windows),
+		// simulate success by recording the call so we still verify zero-copy flow.
+		if err := os.Symlink(oldname, newname); err != nil {
+			if runtime.GOOS == "windows" {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+
+	rootReal, err := filepath.EvalSymlinks(modelsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossWork := t.TempDir()
+	crossMounted, err := r.mountModels(crossWork, []string{"whisper", "vad.onnx"})
+	if err != nil {
+		t.Fatalf("cross-FS mountModels: %v", err)
+	}
+	if crossMounted["whisper"] != "models/whisper" || crossMounted["vad.onnx"] != "models/vad.onnx" {
+		t.Fatalf("unexpected cross-FS mounted map: %+v", crossMounted)
+	}
+	if len(symlinks) != 2 {
+		t.Fatalf("expected 2 symlink calls (dir + file), got %d: %+v", len(symlinks), symlinks)
+	}
+	wantDirTarget := filepath.Join(rootReal, "whisper")
+	wantFileTarget := filepath.Join(rootReal, "vad.onnx")
+	if symlinks[0][0] != wantDirTarget || symlinks[0][1] != filepath.Join(crossWork, "models", "whisper") {
+		t.Fatalf("dir symlink = %+v, want target %s", symlinks[0], wantDirTarget)
+	}
+	if symlinks[1][0] != wantFileTarget || symlinks[1][1] != filepath.Join(crossWork, "models", "vad.onnx") {
+		t.Fatalf("file symlink = %+v, want target %s", symlinks[1], wantFileTarget)
+	}
+	// If real symlinks were created on this OS, verify removeAllSafe removes the
+	// workdir without touching or altering files in modelsRoot.
+	if err := removeAllSafe(crossWork); err != nil {
+		t.Fatalf("removeAllSafe(crossWork): %v", err)
+	}
+	if got, err := os.ReadFile(hostFile); err != nil || string(got) != "host-weights" {
+		t.Fatalf("modelsRoot file altered after cleanup: %q (%v)", got, err)
+	}
+
+	// Restore hooks for containment tests.
+	sameFilesystemFunc = origSameFS
+	linkFile = origLink
+	symlinkFile = origSymlink
+
+	// 3. Traversal and invalid paths are rejected as modelBadInput.
+	for _, bad := range []string{"../escape", ".", "whisper/..", "whisper//weights.bin", "/abs"} {
+		_, err := r.mountModels(t.TempDir(), []string{bad})
+		var badErr *modelBadInput
+		if !errors.As(err, &badErr) {
+			t.Errorf("model %q: got err %v, want *modelBadInput", bad, err)
+		}
+	}
+
+	// 4. Symlink inside modelsRoot escaping outside modelsRoot is rejected.
+	outsideFile := filepath.Join(t.TempDir(), "outside-secret.bin")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(modelsRoot, "escape_link")
+	if err := os.Symlink(outsideFile, escapeLink); err == nil {
+		_, err := r.mountModels(t.TempDir(), []string{"escape_link"})
+		var badErr *modelBadInput
+		if !errors.As(err, &badErr) {
+			t.Fatalf("escaping symlink inside modelsRoot: got %v, want *modelBadInput", err)
+		}
+	}
+
+	// 5. Verify removeAllSafe cleans up a tree containing 0444 read-only files cleanly.
 	roDir := filepath.Join(t.TempDir(), "attempt-ro")
 	if err := os.MkdirAll(filepath.Join(roDir, "sub"), 0o755); err != nil {
 		t.Fatal(err)

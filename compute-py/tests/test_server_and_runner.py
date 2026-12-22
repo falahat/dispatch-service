@@ -544,3 +544,53 @@ def test_probe_telemetry_rejects_bool_vram() -> None:
             return True
 
     assert _probe_telemetry(_BoolTelemetry(), None) == {}
+
+
+def test_resolve_model_allows_models_root_symlink_and_blocks_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _make_workdir(tmp_path, "model_sym")
+    models_root = tmp_path / "weights_ro"
+    model_dir = models_root / "da3"
+    model_dir.mkdir(parents=True)
+    (model_dir / "w.bin").write_bytes(b"ok")
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "s.bin").write_bytes(b"secret")
+
+    (work / "models").mkdir()
+    good_link = work / "models" / "da3"
+    bad_link = work / "models" / "evil"
+    try:
+        good_link.symlink_to(model_dir, target_is_directory=True)
+        bad_link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("OS disallows symlink creation without privileges")
+
+    monkeypatch.setenv("MODELS_ROOT", str(models_root))
+    req = InvokeRequest.from_dict(
+        {
+            "job_id": "j_m1",
+            "invocation": {"op": "demo", "params": {}},
+            "workdir": str(work),
+            "inputs": {},
+            "outputs_dir": "outputs",
+            "models": {"da3": "models/da3"},
+        }
+    )
+    resolved = req.resolve_model("da3")
+    assert resolved == work.resolve() / "models" / "da3"
+    assert (resolved / "w.bin").read_bytes() == b"ok"
+
+    # Symlink escaping both workdir and MODELS_ROOT MUST be rejected.
+    with pytest.raises(BadInputError, match="escapes"):
+        InvokeRequest.from_dict(
+            {
+                "job_id": "j_m2",
+                "invocation": {"op": "demo", "params": {}},
+                "workdir": str(work),
+                "inputs": {},
+                "outputs_dir": "outputs",
+                "models": {"evil": "models/evil"},
+            }
+        )

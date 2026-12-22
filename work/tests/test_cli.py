@@ -827,3 +827,232 @@ def test_cli_local_autoloads_models_lock_pose_inputs_and_probes_hw(
         for name in list(sys.modules):
             if name == "local_conv_demo" or name.startswith("local_conv_demo."):
                 del sys.modules[name]
+
+
+def test_cli_env_lock_preserves_image_ref_and_hashes_pip_lockfiles(tmp_path: Path) -> None:
+    from work import hash_lockfiles, load_env_lock
+
+    plat = tmp_path / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "pose"\ndefault_env = "pose"\n'
+        '[envs.pose]\n'
+        'image = "us-east4-docker.pkg.dev/demo/work/pose"\n'
+        'base_abi = "cu130"\n'
+        'uv_lock_group = "pose"\n'
+        'cache_epoch = 2\n',
+        encoding="utf-8",
+    )
+    lock_a = tmp_path / "geometry-linux.lock"
+    lock_b = tmp_path / "clip-linux.lock"
+    lock_a.write_bytes(b"numpy==2.1.0\r\ntorch==2.6.0\r\n")
+    lock_b.write_bytes(b"open-clip-torch==2.29.0\n")
+
+    # Order- and CRLF-independent pip lockfile hashing!
+    h_ab = hash_lockfiles([lock_a, lock_b], "pose")
+    h_ba = hash_lockfiles([lock_b, lock_a], "pose")
+    assert h_ab == h_ba
+
+    env_lock = tmp_path / "env.lock.json"
+    d1 = "sha256:" + "a" * 64
+    d2 = "sha256:" + "b" * 64
+    rc, _, err = _run_cli(
+        [
+            "env",
+            "lock",
+            "pose",
+            "--digest",
+            d1,
+            "--revision",
+            "rev1",
+            "--platform",
+            str(plat),
+            "--lock",
+            str(env_lock),
+            "--lockfile",
+            str(lock_a),
+            "--lockfile",
+            str(lock_b),
+        ]
+    )
+    assert rc == 0, err
+    e1 = load_env_lock(env_lock).envs["pose"]
+    assert e1.image_ref == f"us-east4-docker.pkg.dev/demo/work/pose@{d1}"
+    assert e1.uv_lock_slice_hash == h_ab
+
+    # Re-locking with ONLY --digest MUST preserve image_ref prefix AND uv_lock_slice_hash!
+    rc, _, err = _run_cli(
+        [
+            "env",
+            "lock",
+            "pose",
+            "--digest",
+            d2,
+            "--platform",
+            str(plat),
+            "--lock",
+            str(env_lock),
+        ]
+    )
+    assert rc == 0, err
+    e2 = load_env_lock(env_lock).envs["pose"]
+    assert e2.image_ref == f"us-east4-docker.pkg.dev/demo/work/pose@{d2}"
+    assert e2.uv_lock_slice_hash == h_ab
+    assert e2.env_compat_key == e1.env_compat_key
+
+    # Explicit --image-ref overrides registry path cleanly.
+    rc, _, err = _run_cli(
+        [
+            "env",
+            "lock",
+            "pose",
+            "--digest",
+            d2,
+            "--image-ref",
+            "gcr.io/custom/pose",
+            "--platform",
+            str(plat),
+            "--lock",
+            str(env_lock),
+        ]
+    )
+    assert rc == 0, err
+    assert load_env_lock(env_lock).envs["pose"].image_ref == f"gcr.io/custom/pose@{d2}"
+
+
+def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
+    pkg = tmp_path / "multi_in_demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "from __future__ import annotations\n"
+        "from collections.abc import Mapping\n"
+        "import work\n"
+        "from work import Dir, File, stage\n"
+        "@stage\n"
+        "def merge_videos(videos: tuple[File[None], ...]) -> File[None]:\n"
+        "    assert isinstance(videos, tuple)\n"
+        "    out = work.output_dir() / 'merged.txt'\n"
+        "    body = ','.join(v.path.read_text(encoding='utf-8') for v in videos)\n"
+        "    out.write_text(body, encoding='utf-8')\n"
+        "    return File.from_path(out)\n"
+        "@stage\n"
+        "def bench_sweep(presets: Mapping[str, Dir[None]]) -> File[None]:\n"
+        "    out = work.output_dir() / 'sweep.txt'\n"
+        "    parts = [\n"
+        "        f'{k}:{(d / \"val.txt\").read_text(encoding=\"utf-8\")}'\n"
+        "        for k, d in sorted(presets.items())\n"
+        "    ]\n"
+        "    out.write_text('|'.join(parts), encoding='utf-8')\n"
+        "    return File.from_path(out)\n"
+        "@stage\n"
+        "def single_file(raw: File[None]) -> File[None]:\n"
+        "    return raw\n",
+        encoding="utf-8",
+    )
+
+    v1, v2 = tmp_path / "a.txt", tmp_path / "b.txt"
+    v1.write_text("vidA", encoding="utf-8")
+    v2.write_text("vidB", encoding="utf-8")
+    d1, d2 = tmp_path / "dir_a", tmp_path / "dir_b"
+    d1.mkdir()
+    d2.mkdir()
+    (d1 / "val.txt").write_text("10", encoding="utf-8")
+    (d2 / "val.txt").write_text("20", encoding="utf-8")
+    cas_dir = tmp_path / "cas"
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        # 1. Repeated --input videos=... preserves ALL entries as a tuple!
+        out_seq = tmp_path / "out_seq"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "multi_in_demo.stages:merge_videos",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"videos={v1}",
+                "--input",
+                f"videos={v2}",
+                "--out",
+                str(out_seq),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_seq / "merged.txt").read_text(encoding="utf-8") == "vidA,vidB"
+
+        # Single --input for tuple[File[None], ...] also wraps into 1-tuple!
+        out_one = tmp_path / "out_one"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "multi_in_demo.stages:merge_videos",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"videos={v1}",
+                "--out",
+                str(out_one),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_one / "merged.txt").read_text(encoding="utf-8") == "vidA"
+
+        # 2. Dotted mapping --input presets.room_a=... --input presets.room_b=...
+        out_map = tmp_path / "out_map"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "multi_in_demo.stages:bench_sweep",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"presets.room_a={d1}",
+                "--input",
+                f"presets.room_b={d2}",
+                "--out",
+                str(out_map),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_map / "sweep.txt").read_text(encoding="utf-8") == "room_a:10|room_b:20"
+
+        # 3. Bracket mapping --input presets[room_a]=... --input presets[room_b]=...
+        out_br = tmp_path / "out_br"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "multi_in_demo.stages:bench_sweep",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"presets[room_a]={d1}",
+                "--input",
+                f"presets[room_b]={d2}",
+                "--out",
+                str(out_br),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_br / "sweep.txt").read_text(encoding="utf-8") == "room_a:10|room_b:20"
+
+        # 4. Duplicate --input on scalar File[None] fails loudly instead of silently dropping!
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "multi_in_demo.stages:single_file",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"raw={v1}",
+                "--input",
+                f"raw={v2}",
+            ]
+        )
+        assert rc != 0
+        assert "Duplicate --input" in err
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "multi_in_demo" or name.startswith("multi_in_demo."):
+                del sys.modules[name]

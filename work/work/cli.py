@@ -8,18 +8,20 @@ import ctypes
 import importlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import Any, Literal, TextIO, get_origin
 
 from .config import (
     EnvSpec,
     PlatformConfig,
+    hash_lockfiles,
     hash_uv_lock_slice,
     load_client_config,
     load_env_lock,
@@ -36,11 +38,20 @@ from .executor import (
 )
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
-from .stage import Stage, Workflow, _coerce_value, _safe_hints, collect_output_handles, use_executor
+from .stage import (
+    Stage,
+    Workflow,
+    _coerce_value,
+    _safe_hints,
+    _unwrap_opt,
+    collect_output_handles,
+    use_executor,
+)
 from .store import LocalStore, RemoteStore, Store
 from .types import ActionRecord, ArtifactRef, Dir, File, validate_digest
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
+_MAP_BRACKET_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
 
 
 def _load_target_obj(spec: str) -> Any:
@@ -61,14 +72,25 @@ def _load_target_obj(spec: str) -> Any:
     raise LookupError(f"No @workflow or @stage found in module {spec!r}")
 
 
+def _split_kv(item: str) -> tuple[str, str]:
+    if "=" not in item:
+        raise ValueError(f"Expected KEY=VALUE, got {item!r}")
+    k, v = item.split("=", 1)
+    return k.strip(), v.strip()
+
+
 def _parse_kv_pairs(items: Sequence[str]) -> dict[str, str]:
-    parsed: dict[str, str] = {}
-    for item in items:
-        if "=" not in item:
-            raise ValueError(f"Expected KEY=VALUE, got {item!r}")
-        k, v = item.split("=", 1)
-        parsed[k.strip()] = v.strip()
-    return parsed
+    return dict(_split_kv(item) for item in items)
+
+
+def _split_mapping_key(key: str) -> tuple[str, str] | None:
+    if (m := _MAP_BRACKET_RE.match(key)) is not None:
+        return m.group(1), m.group(2)
+    if "." in key:
+        param, sub = key.split(".", 1)
+        if param and sub:
+            return param, sub
+    return None
 
 
 def _parse_param_value(raw: str) -> Any:
@@ -108,13 +130,49 @@ def _resolve_input_arg(raw: str, store: Store) -> File[None] | Dir[None]:
 def _parse_call_kwargs(
     args: argparse.Namespace, store: Store, target: Any = None
 ) -> dict[str, Any]:
-    kw: dict[str, Any] = {
-        k: _resolve_input_arg(v, store) for k, v in _parse_kv_pairs(args.input).items()
-    }
     hints: dict[str, Any] = {}
     if target is not None:
         fn = target.fn if isinstance(target, (Stage, Workflow)) else target
         hints = _safe_hints(fn)
+
+    seq_inputs: dict[str, list[File[None] | Dir[None]]] = {}
+    map_inputs: dict[str, dict[str, File[None] | Dir[None]]] = {}
+    for item in args.input:
+        k, v = _split_kv(item)
+        handle = _resolve_input_arg(v, store)
+        if (mapped := _split_mapping_key(k)) is not None:
+            param, subkey = mapped
+            if param in seq_inputs:
+                raise ValueError(f"Cannot mix scalar and mapping --input for {param!r}")
+            bucket = map_inputs.setdefault(param, {})
+            if subkey in bucket:
+                raise ValueError(f"Duplicate mapping --input key: {k!r}")
+            bucket[subkey] = handle
+        else:
+            if k in map_inputs:
+                raise ValueError(f"Cannot mix mapping and scalar --input for {k!r}")
+            seq_inputs.setdefault(k, []).append(handle)
+
+    kw: dict[str, Any] = {}
+    for param, mapping in map_inputs.items():
+        if param in hints:
+            m_origin = get_origin(_unwrap_opt(hints[param]))
+            if m_origin not in (None, dict, Mapping):
+                raise TypeError(f"Parameter {param!r} does not accept mapping --input keys")
+        kw[param] = mapping
+    for k, handles in seq_inputs.items():
+        origin = get_origin(_unwrap_opt(hints[k])) if k in hints else None
+        if origin is tuple:
+            kw[k] = tuple(handles)
+        elif origin in (list, Sequence):
+            kw[k] = handles
+        elif len(handles) > 1:
+            if origin in (File, Dir):
+                raise ValueError(f"Duplicate --input for scalar parameter {k!r}")
+            kw[k] = tuple(handles)
+        else:
+            kw[k] = handles[0]
+
     for k, v in _parse_kv_pairs(args.param).items():
         parsed = _parse_param_value(v)
         kw[k] = _coerce_value(hints[k], parsed, strict=True) if k in hints else parsed
@@ -544,10 +602,34 @@ def _cmd_asset(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int
 
 def _cmd_env_lock(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
     spec = load_platform_config(Path(args.platform)).env_for(args.env_name)
-    uv_hash = hash_uv_lock_slice(Path(args.uv_lock) if args.uv_lock else None, spec.uv_lock_group)
+    lock_path = Path(args.lock)
+    existing = load_env_lock(lock_path).get(spec.name)
+    if args.lockfile:
+        uv_hash = hash_lockfiles([Path(p) for p in args.lockfile], spec.uv_lock_group)
+    elif args.uv_lock:
+        uv_hash = hash_uv_lock_slice(Path(args.uv_lock), spec.uv_lock_group)
+    elif existing is not None and existing.uv_lock_slice_hash:
+        uv_hash = existing.uv_lock_slice_hash
+    else:
+        uv_hash = hash_uv_lock_slice(None, spec.uv_lock_group)
+
+    if args.image_ref:
+        img_ref = (
+            args.image_ref
+            if "@" in args.image_ref
+            else f"{args.image_ref}@{args.digest}"
+        )
+    elif existing is not None and existing.image_ref:
+        img_ref = f"{existing.image_ref.split('@', 1)[0]}@{args.digest}"
+    elif spec.image:
+        img_ref = f"{spec.image.split('@', 1)[0]}@{args.digest}"
+    else:
+        img_ref = ""
+
     entry = write_env_lock(
-        Path(args.lock), spec.name, image_digest=args.digest, image_revision=args.revision or "",
+        lock_path, spec.name, image_digest=args.digest, image_revision=args.revision or "",
         base_abi=spec.base_abi, uv_lock_slice_hash=uv_hash, cache_epoch=spec.cache_epoch,
+        image_ref=img_ref,
     ).envs[spec.name]
     stdout.write(
         f"Locked env {spec.name} in {args.lock}: "
@@ -654,8 +736,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_elock.add_argument("--digest", required=True)
     _opts(
         p_elock, ("--revision", ""), ("--platform", "platform.toml"),
-        ("--lock", "env.lock.json"), ("--uv-lock", None),
+        ("--lock", "env.lock.json"), ("--uv-lock", None), ("--image-ref", None),
     )
+    p_elock.add_argument("--lockfile", action="append", default=[])
 
     m_sub = sub.add_parser("models").add_subparsers(dest="models_cmd", required=True)
     p_msync = _add_sub(m_sub, "sync", _cmd_models_sync)

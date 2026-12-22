@@ -70,6 +70,9 @@ func removeAllSafe(path string) error {
 		if err != nil {
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil // never follow symlinks when clearing permissions
+		}
 		if d.IsDir() {
 			_ = os.Chmod(p, 0o755)
 		} else {

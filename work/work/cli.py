@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import importlib
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -33,8 +35,8 @@ from .executor import (
     select_target,
 )
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
-from .models import load_models_lock, sync_models
-from .stage import Stage, Workflow, collect_output_handles, use_executor
+from .models import ModelLockEntry, load_models_lock, sync_models
+from .stage import Stage, Workflow, _coerce_value, _safe_hints, collect_output_handles, use_executor
 from .store import LocalStore, RemoteStore, Store
 from .types import ActionRecord, ArtifactRef, Dir, File, validate_digest
 
@@ -103,12 +105,80 @@ def _resolve_input_arg(raw: str, store: Store) -> File[None] | Dir[None]:
     raise FileNotFoundError(f"Input path does not exist: {raw}")
 
 
-def _parse_call_kwargs(args: argparse.Namespace, store: Store) -> dict[str, Any]:
+def _parse_call_kwargs(
+    args: argparse.Namespace, store: Store, target: Any = None
+) -> dict[str, Any]:
     kw: dict[str, Any] = {
         k: _resolve_input_arg(v, store) for k, v in _parse_kv_pairs(args.input).items()
     }
-    kw.update({k: _parse_param_value(v) for k, v in _parse_kv_pairs(args.param).items()})
+    hints: dict[str, Any] = {}
+    if target is not None:
+        fn = target.fn if isinstance(target, (Stage, Workflow)) else target
+        hints = _safe_hints(fn)
+    for k, v in _parse_kv_pairs(args.param).items():
+        parsed = _parse_param_value(v)
+        kw[k] = _coerce_value(hints[k], parsed, strict=True) if k in hints else parsed
     return kw
+
+
+def _probe_local_vram_mb() -> int:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2.0, check=False,
+        )
+        if proc.returncode != 0:
+            return 0
+        vals = [int(float(ln.strip())) for ln in proc.stdout.splitlines() if ln.strip()]
+        return max(vals, default=0)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+
+
+def _probe_local_ram_mb() -> int:
+    try:
+        if Path("/proc/meminfo").is_file():
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+        if os.name == "nt":
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatus(dwLength=ctypes.sizeof(_MemStatus))
+            windll: Any = getattr(ctypes, "windll", None)
+            if windll is not None and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys) // (1024 * 1024)
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            return int(os.sysconf("SC_PAGE_SIZE") * pages) // (1024 * 1024)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 0
+
+
+def _probe_local_target() -> TargetSpec:
+    return TargetSpec(
+        "local", "local", "local", vram_mb=_probe_local_vram_mb(), ram_mb=_probe_local_ram_mb()
+    )
+
+
+def _load_models_lock_for_cli(args: argparse.Namespace) -> dict[str, ModelLockEntry]:
+    raw = getattr(args, "models_lock", None)
+    path = Path(str(raw)) if raw else Path("models.lock.json")
+    if raw is not None and not path.is_file():
+        raise FileNotFoundError(f"Models lockfile not found: {path}")
+    return load_models_lock(path) if path.is_file() else {}
 
 
 def _open_local_store(
@@ -130,7 +200,12 @@ def _open_local_store(
 
 
 def _resolve_models_root(args: argparse.Namespace) -> Path | None:
-    raw = getattr(args, "models_root", None) or os.environ.get("MODELS_ROOT") or ""
+    raw = (
+        getattr(args, "models_root", None)
+        or os.environ.get("MODELS_ROOT")
+        or os.environ.get("POSE_INPUTS")
+        or ""
+    )
     return Path(str(raw)).expanduser() if str(raw).strip() else None
 
 
@@ -183,21 +258,21 @@ def _open_remote_runtime(
         env_lock_path = Path(args.env_lock) if getattr(args, "env_lock", None) else Path(
             "env.lock.json"
         )
-        models_lock_path = Path(args.models_lock) if getattr(args, "models_lock", None) else Path(
-            "models.lock.json"
-        )
+        cost_est_raw = getattr(args, "cost_estimate", None)
         ex = DispatchPlaneExecutor(
             store,
             plane_client,
             platform,
             env_lock=load_env_lock(env_lock_path) if env_lock_path.is_file() else None,
-            models_lock=load_models_lock(models_lock_path) if models_lock_path.is_file() else None,
+            models_lock=_load_models_lock_for_cli(args),
             repo_root=Path.cwd(),
             clean=bool(args.clean),
             dirty=True if args.dirty else (False if args.clean else None),
             budget_usd=Decimal(args.budget),
             prefer_nodes=list(args.prefer),
             explain_miss=bool(getattr(args, "explain_miss", False)),
+            lane=getattr(args, "lane", None),
+            cost_estimate_usd=Decimal(str(cost_est_raw)) if cost_est_raw else None,
             stderr=stderr,
         )
         yield store, ex
@@ -251,7 +326,7 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     target = _load_target_obj(args.target)
     if not args.local:
         with _open_remote_runtime(args, stderr) as (rstore, rex):
-            kw = _parse_call_kwargs(args, rstore)
+            kw = _parse_call_kwargs(args, rstore, target)
             with use_executor(rex):
                 result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
             _emit_run_result(result, rstore, args.out, stdout)
@@ -268,11 +343,11 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             )
         ex = LocalInProcExecutor(
             store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
-            models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
+            models_lock=_load_models_lock_for_cli(args),
             models_root=_resolve_models_root(args),
             stderr=stderr,
         )
-        kw = _parse_call_kwargs(args, store)
+        kw = _parse_call_kwargs(args, store, target)
         with use_executor(ex):
             result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
         _emit_run_result(result, store, args.out, stdout)
@@ -310,13 +385,14 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     link: LinkProfile = DEFAULT_LINK_PROFILES["local"]
     if not args.local:
         with _open_remote_runtime(args, stderr) as (rstore, rex):
-            kw = _parse_call_kwargs(args, rstore)
+            kw = _parse_call_kwargs(args, rstore, target)
             prep = rex._prepare(target, (), kw)
             rec = rex._check_hit(prep)
             res = target.resolve_resources(target.bind_arguments(**kw))
             try:
                 chosen = select_target(
-                    res, rex._fleet_targets(), budget_usd=budget, prefer_nodes=args.prefer
+                    res, rex._candidate_targets(target.lane),
+                    budget_usd=budget, prefer_nodes=args.prefer,
                 )
                 tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
             except Exception as exc:
@@ -328,10 +404,10 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 miss_reasons = _plan_miss_reasons(rstore, target.op, prep.components)
     else:
         store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
-        kw = _parse_call_kwargs(args, store)
+        kw = _parse_call_kwargs(args, store, target)
         lex = LocalInProcExecutor(
             store, dirty=not args.clean,
-            models_lock=load_models_lock(Path(args.models_lock)) if args.models_lock else {},
+            models_lock=_load_models_lock_for_cli(args),
             models_root=_resolve_models_root(args),
         )
         prep = lex._prepare(target, (), kw)
@@ -339,8 +415,7 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         res = target.resolve_resources(target.bind_arguments(**kw))
         try:
             chosen = select_target(
-                res, [TargetSpec("local", "local", "local", 12288, 32768)],
-                budget_usd=budget, prefer_nodes=args.prefer,
+                res, [_probe_local_target()], budget_usd=budget, prefer_nodes=args.prefer,
             )
             tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
         except Exception as exc:
@@ -493,7 +568,7 @@ def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     t0 = time.monotonic()
     store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
     target = _load_target_obj(args.target)
-    kw = _parse_call_kwargs(args, store)
+    kw = _parse_call_kwargs(args, store, target)
     with use_executor(LocalInProcExecutor(store, dirty=True, stderr=stderr)):
         result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
     for _, h in collect_output_handles(result):
@@ -538,6 +613,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--env-lock", None),
         ("--models-lock", None),
         ("--models-root", None),
+        ("--lane", None),
+        ("--cost-estimate", None),
     )
     mode_p.add_argument("--prefer", action="append", default=[])
 

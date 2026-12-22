@@ -358,6 +358,69 @@ def explain_key_diff(old_c: Mapping[str, Any], new_c: Mapping[str, Any]) -> list
     return diffs
 
 
+def _check_init_logic(init_path: Path, max_lines: int) -> str | None:
+    try:
+        text = init_path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(init_path))
+    except (OSError, SyntaxError):
+        return None
+    defs = [
+        n.name for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+    if defs:
+        return f"defines {', '.join(defs[:3])}"
+    doc_span: tuple[int, int] | None = None
+    if (
+        tree.body
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and isinstance(tree.body[0].value.value, str)
+    ):
+        doc_span = (tree.body[0].lineno, tree.body[0].end_lineno or tree.body[0].lineno)
+    exec_lines = 0
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if doc_span is not None and doc_span[0] <= idx <= doc_span[1]:
+            continue
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            exec_lines += 1
+    if exec_lines > max_lines:
+        return f"{exec_lines} executable lines (> {max_lines})"
+    return None
+
+
+def check_ancestor_inits(
+    module_stages: Mapping[str, Sequence[str]], *, max_lines: int = 15
+) -> list[str]:
+    init_to_stages: dict[Path, list[str]] = {}
+    for mod, stages in module_stages.items():
+        if not stages:
+            continue
+        p = Path(mod)
+        if not p.is_file():
+            continue
+        cur = p.resolve().parent
+        while (init_p := cur / "__init__.py").is_file():
+            names = init_to_stages.setdefault(init_p.resolve(), [])
+            for s in stages:
+                if s not in names:
+                    names.append(s)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    out: list[str] = []
+    for init_p in sorted(init_to_stages, key=lambda x: x.as_posix()):
+        if (reason := _check_init_logic(init_p, max_lines)) is not None:
+            stages_s = ", ".join(init_to_stages[init_p])
+            out.append(
+                f"{init_p.as_posix()}: ancestor __init__.py has substantial executable logic "
+                f"({reason}) shared by @stage(s) ({stages_s}); edits invalidate every stage in "
+                "the package"
+            )
+    return out
+
+
 def check_stage_layout(
     module_stages: Mapping[str, Sequence[str]], module_workflows: Mapping[str, Sequence[str]]
 ) -> list[str]:
@@ -374,4 +437,5 @@ def check_stage_layout(
                 f"{mod}: multiple @stage functions share one file ({', '.join(stages)}); "
                 "editing one will invalidate AST hashes of all co-located stages"
             )
+    out.extend(check_ancestor_inits(module_stages))
     return out

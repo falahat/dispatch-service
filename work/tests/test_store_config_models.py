@@ -519,3 +519,42 @@ def test_local_store_tiered_backing_dir_blobs_and_ac(tmp_path: Path) -> None:
     got_bg = st_check.ac_get(ak_bg, dirty=False)
     assert got_bg is not None and got_bg.provenance.wall_s == 12.5
     assert st_check.get_bytes(bg_ref.digest) == b"async-payload-bytes"
+
+
+def test_ancestor_init_layout_warning(tmp_path: Path) -> None:
+    from work import check_ancestor_inits, check_stage_layout
+
+    # 1. Clean package with docstring + minimal re-exports -> ZERO warnings.
+    clean_pkg = tmp_path / "clean_pkg"
+    clean_pkg.mkdir()
+    (clean_pkg / "__init__.py").write_text(
+        '"""Package docstring."""\nfrom .step import run_step\n__all__ = ["run_step"]\n',
+        encoding="utf-8",
+    )
+    clean_stage = clean_pkg / "step.py"
+    clean_stage.write_text("def run_step() -> int:\n    return 1\n", encoding="utf-8")
+    assert check_stage_layout({str(clean_stage): ["run_step"]}, {}) == []
+
+    # 2. Ancestor __init__.py defining a helper function -> flags cache-leak warning!
+    fn_pkg = tmp_path / "fn_pkg"
+    sub = fn_pkg / "sub"
+    sub.mkdir(parents=True)
+    (fn_pkg / "__init__.py").write_text("def heavy_helper() -> int:\n    return 42\n", "utf-8")
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    fn_stage = sub / "worker_stage.py"
+    fn_stage.write_text("def my_stage() -> int:\n    return 1\n", encoding="utf-8")
+    warnings_fn = check_stage_layout({str(fn_stage): ["my_stage"]}, {})
+    assert len(warnings_fn) == 1
+    assert "fn_pkg/__init__.py" in warnings_fn[0] and "heavy_helper" in warnings_fn[0]
+
+    # 3. Ancestor __init__.py with >15 executable lines -> flags cache-leak warning!
+    big_pkg = tmp_path / "big_pkg"
+    big_pkg.mkdir()
+    (big_pkg / "__init__.py").write_text(
+        "\n".join(f"CONST_{i} = {i}" for i in range(20)) + "\n", encoding="utf-8"
+    )
+    big_stage = big_pkg / "s.py"
+    big_stage.write_text("def s() -> int:\n    return 1\n", encoding="utf-8")
+    warnings_big = check_ancestor_inits({str(big_stage): ["s"]})
+    assert len(warnings_big) == 1
+    assert "20 executable lines" in warnings_big[0]

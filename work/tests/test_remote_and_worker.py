@@ -28,6 +28,7 @@ from work import (
     ArtifactRef,
     BudgetExceededError,
     BundleLimitError,
+    BurstLaneSpec,
     CasMissError,
     CompletionEvent,
     CompletionWorker,
@@ -896,6 +897,128 @@ def test_completion_worker_event_action_result_and_ack_reasons(tmp_path: Path) -
         with pytest.raises(ValueError):
             worker.process_one(_comp("j_5", "k5"))
         assert len(plane.ack_records) == 4
+
+
+def test_burst_lane_scale_to_zero_selection_and_cost_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from work import cli, load_platform_config
+
+    plat_file = tmp_path / "platform.toml"
+    plat_file.write_text(
+        '[project]\nname = "pose"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/deps"\nbase_abi = "cu130"\n'
+        '[burst.pose-cloudrun]\n'
+        'node = "cr-l4"\n'
+        'tier = "cloud"\n'
+        'vram_mb = 24576\n'
+        'ram_mb = 32768\n'
+        'cost_usd_per_hour = "0.90"\n'
+        'est_wall_s = 300\n'
+        'min_cost_estimate_usd = "0.05"\n',
+        encoding="utf-8",
+    )
+    platform = load_platform_config(plat_file)
+    assert "pose-cloudrun" in platform.burst_lanes
+    assert platform.burst_lanes["pose-cloudrun"] == BurstLaneSpec(
+        lane="pose-cloudrun",
+        node="cr-l4",
+        tier="cloud",
+        vram_mb=24576,
+        ram_mb=32768,
+        cost_usd_per_hour=Decimal("0.90"),
+        est_wall_s=300.0,
+        min_cost_estimate_usd=Decimal("0.05"),
+    )
+
+    cas = FakeCasClient()
+    plane = FakePlaneClient(cas)
+    plane.fleet_runners = []  # Scale-to-zero: ZERO online runners!
+    store = RemoteStore(cas, plane, identity_hex="ab" * 16, local_staging_dir=tmp_path / "st")
+    in_f = tmp_path / "in.bin"
+    in_f.write_bytes(b"burst-in")
+    out_digest = cas.put(b"burst-out")
+    plane.wait_handler = lambda jid, job: {
+        "job_id": jid,
+        "state": "PERSISTING",
+        "action_result": _wire_file_result(
+            job["invocation_address"], out_digest, len(b"burst-out"), "out.bin"
+        ),
+    }
+
+    # 1. Refused at budget $0.00 when fleet is empty and only metered burst exists!
+    zero_ex = DispatchPlaneExecutor(
+        store, plane, platform, repo_root=Path(__file__).resolve().parent,
+        dirty=False, budget_usd=Decimal("0.00"),
+    )
+    with use_executor(zero_ex), pytest.raises(BudgetExceededError):
+        remote_downstream.run(File.from_path(in_f))
+
+    # 2. Authorized at budget $1.50 -> wakes pose-cloudrun with cost_estimate_usd > 0.00!
+    burst_ex = DispatchPlaneExecutor(
+        store, plane, platform, repo_root=Path(__file__).resolve().parent,
+        dirty=False, budget_usd=Decimal("1.50"),
+    )
+    with use_executor(burst_ex):
+        res = remote_downstream.run(File.from_path(in_f))
+    assert res.ref is not None and res.ref.digest == out_digest
+    assert plane.enqueued[-1]["lane"] == "pose-cloudrun"
+    assert Decimal(plane.enqueued[-1]["cost_estimate_usd"]) == Decimal("0.08")
+
+    # 3. Online free LAN runner beats burst; explicit --lane + --cost-estimate overrides to burst!
+    plane.fleet_runners = [
+        {
+            "node": "bigboi",
+            "lanes": ["gpu"],
+            "online": True,
+            "running_jobs": 0,
+            "vram_free_mb": 8192,
+        }
+    ]
+    in_f2 = tmp_path / "in2.bin"
+    in_f2.write_bytes(b"burst-in-2")
+    with use_executor(burst_ex):
+        remote_downstream.run(File.from_path(in_f2))
+    assert plane.enqueued[-1]["lane"] == "gpu"
+    assert "cost_estimate_usd" not in plane.enqueued[-1]
+
+    # CLI --lane pose-cloudrun --cost-estimate 0.42 threads through cleanly!
+    cred = tmp_path / "cred.json"
+    cred.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cli, "_connect_remote_clients", lambda _a, _c, _p: (plane, cas, "ab" * 32))
+    in_f3 = tmp_path / "in3.bin"
+    in_f3.write_bytes(b"burst-in-3")
+    p_out, p_err = io.StringIO(), io.StringIO()
+    rc = cli.main(
+        [
+            "plan",
+            f"{remote_downstream.fn.__module__}:remote_downstream",
+            "--no-local",
+            "--dirty",
+            "--addr",
+            "127.0.0.1:7700",
+            "--cas-url",
+            "http://127.0.0.1:8080",
+            "--credential",
+            str(cred),
+            "--platform",
+            str(plat_file),
+            "--cas-dir",
+            str(tmp_path / "st_cli"),
+            "--budget",
+            "1.50",
+            "--lane",
+            "pose-cloudrun",
+            "--cost-estimate",
+            "0.42",
+            "--input",
+            f"mid={in_f3}",
+        ],
+        stdout=p_out,
+        stderr=p_err,
+    )
+    assert rc == 0, p_err.getvalue()
+    assert "cr-l4" in p_out.getvalue()
 
 
 def _find_go_binary() -> str | None:

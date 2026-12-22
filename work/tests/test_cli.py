@@ -573,3 +573,257 @@ def test_cli_backing_cas_dir_models_root_and_plan_explain_miss(
         for name in list(sys.modules):
             if name == "cloud_demo" or name.startswith("cloud_demo."):
                 del sys.modules[name]
+
+
+def test_cli_dataclass_param_coercion_and_validation(tmp_path: Path) -> None:
+    pkg = tmp_path / "dc_demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cfg_stage.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from decimal import Decimal\n"
+        "from pathlib import Path\n"
+        "from typing import Literal\n"
+        "import work\n"
+        "from work import File, stage, workflow\n"
+        "@dataclass(frozen=True)\n"
+        "class SubCfg:\n"
+        "    scale: Decimal = Decimal('1.0')\n"
+        "    out_rel: Path = Path('out')\n"
+        "@dataclass(frozen=True)\n"
+        "class RoomCfg:\n"
+        "    mapper: Literal['global', 'incremental'] = 'incremental'\n"
+        "    tags: tuple[str, ...] = ()\n"
+        "    sub: SubCfg = SubCfg()\n"
+        "    fast: bool = False\n"
+        "@stage\n"
+        "def run_cfg(\n"
+        "    inp: File[None],\n"
+        "    *, cfg: RoomCfg | None = None,\n"
+        "    extra=None,\n"
+        ") -> File[None]:\n"
+        "    out = work.output_dir() / 'cfg.txt'\n"
+        "    if cfg is None:\n"
+        "        body = f'none:{extra}'\n"
+        "    else:\n"
+        "        assert isinstance(cfg, RoomCfg)\n"
+        "        assert isinstance(cfg.tags, tuple)\n"
+        "        assert isinstance(cfg.sub, SubCfg)\n"
+        "        assert isinstance(cfg.sub.scale, Decimal)\n"
+        "        assert isinstance(cfg.sub.out_rel, Path)\n"
+        "        body = (\n"
+        "            f'{cfg.mapper}|{list(cfg.tags)}|{cfg.sub.scale}|'\n"
+        "            f'{cfg.sub.out_rel.as_posix()}|{cfg.fast}|{extra}'\n"
+        "        )\n"
+        "    out.write_text(body, encoding='utf-8')\n"
+        "    return File.from_path(out)\n"
+        "@workflow\n"
+        "def run_wf(inp: File[None], *, cfg: RoomCfg | None = None) -> File[None]:\n"
+        "    return run_cfg.run(inp, cfg=cfg)\n",
+        encoding="utf-8",
+    )
+
+    cas_dir = tmp_path / "cas"
+    src = tmp_path / "in.txt"
+    src.write_text("x", encoding="utf-8")
+    cfg_json = (
+        '{"mapper":"global","tags":["a","b"],'
+        '"sub":{"scale":"2.5","out_rel":"mesh/v1"},"fast":true}'
+    )
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        # 1. work plan + work run on @stage with nested dataclass JSON + untyped param!
+        rc, out, err = _run_cli(
+            [
+                "plan",
+                "dc_demo.cfg_stage:run_cfg",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+                "--param",
+                f"cfg={cfg_json}",
+                "--param",
+                'extra={"raw":1}',
+            ]
+        )
+        assert rc == 0, err
+        assert "MISS" in out
+
+        out_dir = tmp_path / "out_dc"
+        rc, out, err = _run_cli(
+            [
+                "run",
+                "dc_demo.cfg_stage:run_cfg",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+                "--param",
+                f"cfg={cfg_json}",
+                "--param",
+                'extra={"raw":1}',
+                "--out",
+                str(out_dir),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_dir / "cfg.txt").read_text(encoding="utf-8") == (
+            "global|['a', 'b']|2.5|mesh/v1|True|{'raw': 1}"
+        )
+
+        # 2. @workflow also coerces dataclass param cleanly!
+        out_wf = tmp_path / "out_wf"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "dc_demo.cfg_stage:run_wf",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+                "--param",
+                'cfg={"mapper":"global"}',
+                "--out",
+                str(out_wf),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_wf / "cfg.txt").read_text(encoding="utf-8").startswith("global|[]|1.0|out")
+
+        # 3. Unknown dataclass field rejected clearly!
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "dc_demo.cfg_stage:run_cfg",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+                "--param",
+                'cfg={"mapper":"global","unknown_knob":1}',
+            ]
+        )
+        assert rc != 0
+        assert "Unknown field(s) for RoomCfg: unknown_knob" in err
+
+        # 4. null coerces cleanly to None!
+        out_null = tmp_path / "out_null"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "dc_demo.cfg_stage:run_cfg",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+                "--param",
+                "cfg=null",
+                "--out",
+                str(out_null),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_null / "cfg.txt").read_text(encoding="utf-8") == "none:None"
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "dc_demo" or name.startswith("dc_demo."):
+                del sys.modules[name]
+
+
+def test_cli_local_autoloads_models_lock_pose_inputs_and_probes_hw(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import json
+    import subprocess
+
+    from work.hashing import sha256_bytes
+
+    pkg = tmp_path / "local_conv_demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "use_model.py").write_text(
+        "import work\n"
+        "from work import File, Model, ModelRef, stage\n"
+        "@stage(gpu='6g')\n"
+        "def run_m(inp: File[None], *, m: ModelRef = Model('demo-m')) -> File[None]:\n"
+        "    out = work.output_dir() / 'm.txt'\n"
+        "    out.write_text(m.path.read_text(encoding='utf-8'), encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+
+    pose_inputs = tmp_path / "pose_inputs"
+    (pose_inputs / "ckpts").mkdir(parents=True)
+    w_bytes = b"from-pose-inputs"
+    (pose_inputs / "ckpts" / "demo.pt").write_bytes(w_bytes)
+    (tmp_path / "models.lock.json").write_text(
+        json.dumps(
+            {
+                "demo-m": {
+                    "digest": sha256_bytes(w_bytes),
+                    "size_bytes": len(w_bytes),
+                    "kind": "blob",
+                    "mount_path": "ckpts/demo.pt",
+                    "source": "gcs://b/ckpts/demo.pt",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    src = tmp_path / "in.txt"
+    src.write_text("hi", encoding="utf-8")
+    cas_dir = tmp_path / "cas"
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MODELS_ROOT", raising=False)
+    monkeypatch.setenv("POSE_INPUTS", str(pose_inputs))
+
+    # Mock nvidia-smi returning 16384 MiB so local plan probes real GPU VRAM!
+    def _fake_run(*_a: Any, **_kw: Any) -> Any:
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="16384\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    probed = cli._probe_local_target()
+    assert probed.vram_mb == 16384
+    assert probed.ram_mb > 0
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        # Omit BOTH --models-lock AND --models-root: auto-loads ./models.lock.json & POSE_INPUTS!
+        out_dir = tmp_path / "out_m"
+        rc, _, err = _run_cli(
+            [
+                "run",
+                "local_conv_demo.use_model:run_m",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+                "--out",
+                str(out_dir),
+            ]
+        )
+        assert rc == 0, err
+        assert (out_dir / "m.txt").read_text(encoding="utf-8") == "from-pose-inputs"
+
+        rc, out, err = _run_cli(
+            [
+                "plan",
+                "local_conv_demo.use_model:run_m",
+                "--cas-dir",
+                str(cas_dir),
+                "--input",
+                f"inp={src}",
+            ]
+        )
+        assert rc == 0, err
+        assert "HIT" in out and "-> local ($0.00)" in out
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in list(sys.modules):
+            if name == "local_conv_demo" or name.startswith("local_conv_demo."):
+                del sys.modules[name]

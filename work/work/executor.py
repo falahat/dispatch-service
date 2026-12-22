@@ -448,8 +448,11 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
         default_egress: EgressPolicy = "none", clean: bool = False, dirty: bool | None = None,
         interactive: bool = True, budget_usd: Decimal | None = None,
         prefer_nodes: Sequence[str] = (), explain_miss: bool = False,
+        lane: str | None = None, cost_estimate_usd: Decimal | None = None,
         stderr: TextIO | None = None,
     ) -> None:
+        if cost_estimate_usd is not None and cost_estimate_usd < _ZERO:
+            raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
         self.store, self.plane_client, self.platform = store, plane_client, platform
         self.env_lock = env_lock or EnvLock()
         self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
@@ -459,6 +462,7 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
         self.clean, self._explicit_dirty, self.interactive = clean, dirty, interactive
         self.budget_usd = budget_usd if budget_usd is not None else platform.default_max_cost_usd
         self.prefer_nodes, self.explain_miss = tuple(prefer_nodes), explain_miss
+        self.lane, self.cost_estimate_usd = lane, cost_estimate_usd
         self.stderr, self.last_provenance = stderr or sys.stderr, None
         self._bypass_ac: set[str] = set()
         self._ac_producers: OrderedDict[
@@ -498,6 +502,7 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
         if self.targets:
             return list(self.targets)
         derived: list[TargetSpec] = []
+        online_lanes: set[str] = set()
         for r in self.plane_client.fleet():
             if not r.get("online", True) or any(
                 r.get(k) for k in ("quarantined", "draining", "held")
@@ -513,10 +518,30 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
             node = str(r.get("node", "worker"))
             for lane in r.get("lanes") or ["default"]:
                 ls = str(lane)
+                online_lanes.add(ls)
                 d_eg = self.lane_egress.get(ls, self.default_egress)
                 eg: EgressPolicy = "allowed" if r_eg == "allowed" else d_eg
                 derived.append(TargetSpec(node, ls, "lan", vram, ram, eg, idle=idle))
+        for b in self.platform.burst_lanes.values():
+            derived.append(
+                TargetSpec(
+                    node=b.node,
+                    lane=b.lane,
+                    tier=b.tier,
+                    vram_mb=b.vram_mb,
+                    ram_mb=b.ram_mb,
+                    egress=b.egress,
+                    cost_usd_per_hour=b.cost_usd_per_hour,
+                    idle=b.lane not in online_lanes,
+                    estimated_wall_s=max(1, int(round(b.est_wall_s))),
+                )
+            )
         return derived
+
+    def _candidate_targets(self, stage_lane: str | None = None) -> list[TargetSpec]:
+        all_targets = self._fleet_targets()
+        forced = self.lane or stage_lane
+        return [t for t in all_targets if t.lane == forced] if forced else all_targets
 
     def _register_ac_producers(
         self, cached_val: Any, action_key: str, recompute_fn: Callable[[], Any]
@@ -549,9 +574,22 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
             stage.resolve_resources(prep.resolved_args), egress=env_spec.egress
         )
         target = select_target(
-            resources, self._fleet_targets(), budget_usd=budget_usd, prefer_nodes=self.prefer_nodes
+            resources,
+            self._candidate_targets(stage.lane),
+            budget_usd=budget_usd,
+            prefer_nodes=self.prefer_nodes,
         )
-        cost = cost_estimate_usd if cost_estimate_usd is not None else target.estimated_cost_usd()
+        explicit_cost = (
+            cost_estimate_usd if cost_estimate_usd is not None else self.cost_estimate_usd
+        )
+        if explicit_cost is not None:
+            cost = explicit_cost
+        elif target.cost_usd_per_hour > _ZERO:
+            burst = self.platform.burst_lanes.get(target.lane)
+            min_cost = burst.min_cost_estimate_usd if burst is not None else Decimal("0.01")
+            cost = max(target.estimated_cost_usd(), min_cost)
+        else:
+            cost = _ZERO
         if cost > budget_usd:
             raise BudgetExceededError(f"Cost ${cost:.2f} exceeds budget ${budget_usd:.2f}")
 
@@ -578,7 +616,7 @@ class DispatchPlaneExecutor(_BaseExecutor[RemoteStore]):
         if self.prefer_nodes:
             policy["prefer_nodes"] = list(self.prefer_nodes)
         job_spec: dict[str, Any] = {
-            "job_key": job_key, "lane": stage.lane or target.lane,
+            "job_key": job_key, "lane": self.lane or stage.lane or target.lane,
             "invocation_address": inv_ref.digest, "policy": policy,
         }
         if cost > _ZERO:

@@ -11,10 +11,12 @@ import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .hashing import canonical_json, sha256_bytes
 from .types import EgressPolicy, validate_digest
+
+TargetTier = Literal["cloud", "lan", "local"]
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,29 @@ class DirtyConfig:
 
 
 @dataclass(frozen=True)
+class BurstLaneSpec:
+    lane: str
+    node: str = ""
+    tier: TargetTier = "cloud"
+    vram_mb: int = 0
+    ram_mb: int = 0
+    egress: EgressPolicy = "none"
+    cost_usd_per_hour: Decimal = Decimal("0.00")
+    est_wall_s: float = 300.0
+    min_cost_estimate_usd: Decimal = Decimal("0.01")
+
+    def __post_init__(self) -> None:
+        if not self.lane.strip():
+            raise ValueError("BurstLaneSpec.lane must be non-empty")
+        if not self.node:
+            object.__setattr__(self, "node", self.lane)
+        if self.vram_mb < 0 or self.ram_mb < 0 or self.est_wall_s < 0.0:
+            raise ValueError(f"Negative bounds in BurstLaneSpec: {self}")
+        if self.cost_usd_per_hour < Decimal("0") or self.min_cost_estimate_usd < Decimal("0"):
+            raise ValueError(f"Negative cost in BurstLaneSpec: {self}")
+
+
+@dataclass(frozen=True)
 class PlatformConfig:
     project_name: str
     default_env: str
@@ -58,6 +83,7 @@ class PlatformConfig:
     stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     dirty: DirtyConfig = field(default_factory=DirtyConfig)
     jit_cache_prefix: str = "jit-cache"
+    burst_lanes: dict[str, BurstLaneSpec] = field(default_factory=dict)
 
     def env_for(self, name: str | None = None) -> EnvSpec:
         key = name or self.default_env
@@ -134,6 +160,24 @@ def load_platform_config(path: Path) -> PlatformConfig:
     )
     if dirty.max_dirty_bundle_mb < 1:
         raise ValueError("dirty.max_dirty_bundle_mb must be >= 1")
+    burst_lanes: dict[str, BurstLaneSpec] = {}
+    for k, b in raw.get("burst", {}).items():
+        if not isinstance(b, dict):
+            continue
+        lane_name = str(b.get("lane", k))
+        t_raw = str(b.get("tier", "cloud"))
+        tier: TargetTier = "local" if t_raw == "local" else ("lan" if t_raw == "lan" else "cloud")
+        burst_lanes[lane_name] = BurstLaneSpec(
+            lane=lane_name,
+            node=str(b.get("node", lane_name)),
+            tier=tier,
+            vram_mb=int(b.get("vram_mb", 0)),
+            ram_mb=int(b.get("ram_mb", 0)),
+            egress="allowed" if str(b.get("egress", "none")) == "allowed" else "none",
+            cost_usd_per_hour=Decimal(str(b.get("cost_usd_per_hour", "0.00"))),
+            est_wall_s=float(b.get("est_wall_s", 300.0)),
+            min_cost_estimate_usd=Decimal(str(b.get("min_cost_estimate_usd", "0.01"))),
+        )
     return PlatformConfig(
         str(proj.get("name", Path(path).parent.name)),
         str(proj.get("default_env", next(iter(envs), "default"))),
@@ -142,6 +186,7 @@ def load_platform_config(path: Path) -> PlatformConfig:
         {str(k): dict(v) for k, v in raw.get("stages", {}).items()},
         dirty,
         str(raw.get("cache", {}).get("jit_cache_prefix", "jit-cache")),
+        burst_lanes,
     )
 
 

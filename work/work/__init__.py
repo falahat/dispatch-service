@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from . import io
 from .config import (
+    BurstLaneSpec,
     ClientConfig,
     DirtyConfig,
     EnvLock,
@@ -38,6 +39,7 @@ from .executor import (
 from .hashing import (
     canonical_json,
     canonicalize_param,
+    check_ancestor_inits,
     check_stage_layout,
     collect_stage_files,
     compute_action_key,
@@ -103,16 +105,16 @@ from .worker import CompletionEvent, CompletionWorker
 
 __all__ = [
     "AckDisposition", "AckResult", "ActionRecord", "ArtifactRef", "BatchSize",
-    "BudgetExceededError", "BundleLimitError", "CacheHit", "CasClientProtocol", "CasMissError",
-    "ClientConfig", "CompletionEvent", "CompletionWorker", "CostDecision",
+    "BudgetExceededError", "BundleLimitError", "BurstLaneSpec", "CacheHit", "CasClientProtocol",
+    "CasMissError", "ClientConfig", "CompletionEvent", "CompletionWorker", "CostDecision",
     "DEFAULT_LINK_PROFILES", "Dir", "DirtyConfig", "DirtyTreeError", "DispatchPlaneExecutor",
     "EnvLock", "EnvLockEntry", "EnvSpec", "Executor", "File", "IntegrityError", "LinkProfile",
     "LocalInProcExecutor", "LocalStore", "Model", "ModelLockEntry", "ModelRef",
     "NoQualifiedTargetError", "NotMaterializedError", "PlaneClientProtocol", "PlatformConfig",
     "Provenance", "RemoteStore", "Resources", "Stage", "StageEstimate", "Store", "SubmittedJob",
     "TargetSpec", "WorkError", "Workflow", "active_executor", "canonical_json",
-    "canonicalize_param", "check_git_state", "check_registered_layout", "check_stage_layout",
-    "collect_stage_files", "compute_action_key", "compute_env_compat_key",
+    "canonicalize_param", "check_ancestor_inits", "check_git_state", "check_registered_layout",
+    "check_stage_layout", "collect_stage_files", "compute_action_key", "compute_env_compat_key",
     "decide_fetch_vs_recompute", "decide_stay_vs_move", "decide_upload_vs_skip",
     "ensure_clean_or_warn", "explain_key_diff", "hash_manifest_dir", "hash_python_file",
     "hash_uv_lock_slice", "io", "load_client_config", "load_env_lock", "load_models_lock",

@@ -20,6 +20,7 @@ from typing import (
     Annotated,
     Any,
     Generic,
+    Literal,
     ParamSpec,
     Protocol,
     TypeVar,
@@ -407,24 +408,43 @@ def collect_output_handles(value: Any) -> list[tuple[str, File[Any] | Dir[Any]]]
 
 
 def _unwrap_opt(tp: Any) -> Any:
-    if get_origin(tp) in (Union, types.UnionType):
-        args = [a for a in get_args(tp) if a is not type(None)]
-        if len(args) == 1 and len(args) < len(get_args(tp)):
-            return args[0]
-    return tp
+    while True:
+        if get_origin(tp) is Annotated:
+            tp = get_args(tp)[0]
+            continue
+        if get_origin(tp) in (Union, types.UnionType):
+            args = [a for a in get_args(tp) if a is not type(None)]
+            if len(args) == 1 and len(args) < len(get_args(tp)):
+                tp = args[0]
+                continue
+        return tp
 
 
-def _decode_seq(tp: Any, items: Sequence[Any], elem_fn: Callable[[Any, Any], Any]) -> Any:
+def _decode_seq(
+    tp: Any, items: Sequence[Any], elem_fn: Callable[[Any, Any], Any], *, strict: bool = False
+) -> Any:
     origin, t_args = get_origin(tp), get_args(tp)
     if origin is tuple:
         if len(t_args) == 2 and t_args[1] is Ellipsis:
             return tuple(elem_fn(t_args[0], x) for x in items)
+        if strict and t_args and len(items) != len(t_args):
+            raise ValueError(f"Expected {len(t_args)} elements for {tp}, got {len(items)}")
         return tuple(elem_fn(t, x) for t, x in zip(t_args, items, strict=False))
     return [elem_fn(t_args[0] if t_args else Any, x) for x in items]
 
 
-def _decode_dc(tp: Any, mapping: Mapping[str, Any], field_fn: Callable[[Any, Any], Any]) -> Any:
+def _decode_dc(
+    tp: Any,
+    mapping: Mapping[str, Any],
+    field_fn: Callable[[Any, Any], Any],
+    *,
+    strict: bool = False,
+) -> Any:
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        if strict:
+            valid = {f.name for f in dataclasses.fields(tp) if f.init}
+            if unknown := sorted(set(mapping) - valid):
+                raise ValueError(f"Unknown field(s) for {tp.__name__}: {', '.join(unknown)}")
         hints = _safe_hints(tp)
         return tp(
             **{
@@ -435,16 +455,43 @@ def _decode_dc(tp: Any, mapping: Mapping[str, Any], field_fn: Callable[[Any, Any
     return {k: field_fn(Any, v) for k, v in mapping.items()}
 
 
-def _coerce_value(tp: Any, raw: Any) -> Any:
+def _coerce_value(tp: Any, raw: Any, *, strict: bool = False) -> Any:
     if raw is None or tp is type(None):
         return None
     inner = _unwrap_opt(tp)
-    if get_origin(inner) is Annotated:
-        inner = get_args(inner)[0]
     origin = get_origin(inner)
     if inner in (Any, object):
         return raw
-    if inner in (bool, int, float, str):
+    if origin is Literal:
+        allowed = get_args(inner)
+        if strict and raw not in allowed:
+            raise ValueError(f"Expected one of {allowed!r}, got {raw!r}")
+        return raw
+    if origin in (Union, types.UnionType):
+        members = [a for a in get_args(inner) if a is not type(None)]
+        for member in members:
+            if isinstance(member, type) and isinstance(raw, member):
+                return raw
+        for member in members:
+            try:
+                return _coerce_value(member, raw, strict=strict)
+            except (TypeError, ValueError):
+                continue
+        if strict:
+            raise TypeError(f"Cannot coerce {raw!r} to {inner!r}")
+        return raw
+    if inner is bool:
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in ("true", "1", "yes"):
+                return True
+            if low in ("false", "0", "no"):
+                return False
+            raise ValueError(f"Invalid boolean value: {raw!r}")
+        return bool(raw)
+    if inner in (int, float, str):
         return inner(raw)
     if inner is Decimal:
         return Decimal(str(raw))
@@ -453,12 +500,27 @@ def _coerce_value(tp: Any, raw: Any) -> Any:
     if isinstance(inner, type) and issubclass(inner, Enum):
         return inner(raw)
     if origin in (list, Sequence, tuple):
-        return _decode_seq(inner, list(raw), _coerce_value)
+        if strict and isinstance(raw, (str, bytes, Mapping)):
+            raise TypeError(f"Expected sequence for {inner!r}, got {type(raw).__name__}")
+        return _decode_seq(
+            inner, list(raw), lambda t, x: _coerce_value(t, x, strict=strict), strict=strict
+        )
     if origin in (dict, Mapping):
+        if strict and not isinstance(raw, Mapping):
+            raise TypeError(f"Expected mapping for {inner!r}, got {type(raw).__name__}")
         k_t, v_t = get_args(inner) if len(get_args(inner)) == 2 else (Any, Any)
-        return {_coerce_value(k_t, k): _coerce_value(v_t, v) for k, v in dict(raw).items()}
+        return {
+            _coerce_value(k_t, k, strict=strict): _coerce_value(v_t, v, strict=strict)
+            for k, v in dict(raw).items()
+        }
     if isinstance(inner, type) and dataclasses.is_dataclass(inner):
-        return _decode_dc(inner, raw, _coerce_value)
+        if isinstance(raw, inner):
+            return raw
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"Expected mapping for {inner.__name__}, got {type(raw).__name__}")
+        return _decode_dc(
+            inner, raw, lambda t, x: _coerce_value(t, x, strict=strict), strict=strict
+        )
     return raw
 
 

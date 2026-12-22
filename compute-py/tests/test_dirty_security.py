@@ -289,3 +289,101 @@ def test_adversarial_dirty_shadowing_cannot_hijack_parent_or_clean_jobs(tmp_path
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_partial_dirty_package_overlay_preserves_unmodified_adapter_and_siblings(
+    tmp_path: Path,
+) -> None:
+    """Partial dirty bundles (e.g. only stage.py + ancestor __init__.py) must not shadow
+    unmodified sibling modules like dispatch_adapter.py in --module-path while still
+    loading dirty overrides first."""
+    base_src = tmp_path / "base_src"
+    (base_src / "pkg" / "stages").mkdir(parents=True)
+    (base_src / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (base_src / "pkg" / "stages" / "__init__.py").write_text("", encoding="utf-8")
+    (base_src / "pkg" / "stages" / "helper.py").write_text(
+        "HELPER_TAG = 'clean_helper'\n", encoding="utf-8"
+    )
+    (base_src / "pkg" / "stages" / "stage_a.py").write_text(
+        "from pkg.stages.helper import HELPER_TAG\n"
+        "def run() -> dict[str, str]:\n"
+        "    return {'stage': 'clean_stage', 'helper': HELPER_TAG}\n",
+        encoding="utf-8",
+    )
+    (base_src / "pkg" / "stages" / "adapter.py").write_text(
+        "import importlib, json\n"
+        "from dispatch_compute_py import InvokeRequest, InvokeResponse\n"
+        "def get_handler(op: str):\n"
+        "    def _handle(req: InvokeRequest) -> InvokeResponse:\n"
+        "        mod = importlib.import_module('pkg.stages.stage_a')\n"
+        "        out = req.outputs_path / 'out.json'\n"
+        "        out.write_text(json.dumps(mod.run()), encoding='utf-8')\n"
+        "        return InvokeResponse(outputs={'out': f'{req.outputs_dir}/out.json'})\n"
+        "    return _handle\n",
+        encoding="utf-8",
+    )
+
+    port = _free_port()
+    env = dict(os.environ)
+    env["INVOKE_ADDR"] = f"127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "dispatch_compute_py",
+            "--module",
+            "pkg.stages.adapter",
+            "--op",
+            "stage_a",
+            "--module-path",
+            str(base_src),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_healthz(port)
+
+        # Partial work_code overlay: ONLY ancestor __init__.py files and modified stage_a.py.
+        # Notice pkg/stages/adapter.py and pkg/stages/helper.py are intentionally absent!
+        w_dirty = tmp_path / "w_partial_dirty"
+        code_dir = w_dirty / "inputs" / "work_code"
+        (code_dir / "pkg" / "stages").mkdir(parents=True)
+        (w_dirty / "outputs").mkdir(parents=True)
+        (code_dir / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (code_dir / "pkg" / "stages" / "__init__.py").write_text("", encoding="utf-8")
+        (code_dir / "pkg" / "stages" / "stage_a.py").write_text(
+            "from pkg.stages.helper import HELPER_TAG\n"
+            "def run() -> dict[str, str]:\n"
+            "    return {'stage': 'dirty_stage', 'helper': HELPER_TAG}\n",
+            encoding="utf-8",
+        )
+
+        st, body = _post_invoke(
+            port,
+            {
+                "job_id": "j_partial_dirty",
+                "invocation": {
+                    "kind": "invocation/v0",
+                    "op": "stage_a",
+                    "op_version": 1,
+                    "params": {},
+                },
+                "workdir": str(w_dirty),
+                "inputs": {"work_code": "inputs/work_code"},
+                "outputs_dir": "outputs",
+                "dirty": True,
+            },
+        )
+        assert st == 200, body
+        result = json.loads((w_dirty / "outputs" / "out.json").read_text(encoding="utf-8"))
+        assert result == {"stage": "dirty_stage", "helper": "clean_helper"}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

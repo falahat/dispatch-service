@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import importlib.abc
+import importlib.machinery
 import json
 import os
 import signal
 import struct
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -113,18 +115,83 @@ def decode_reply(
     raise InvokeError(message, error_class=err_class)
 
 
+class _OverlayPackageFinder(importlib.abc.MetaPathFinder):
+    """Extend regular package ``__path__`` for partial dirty ``work_code`` overlays.
+
+    When ``work_code`` packs only a subset of a regular package (e.g. ``pose/__init__.py``,
+    ``pose/work_stages/__init__.py``, and ``pose/work_stages/room/ingest.py`` without
+    ``pose/work_stages/dispatch_adapter.py``), Python's default ``PathFinder`` sets the
+    package's ``__path__`` to the overlay directory alone and shadows unmodified sibling
+    modules in ``module_paths``. Inserting this finder ahead of ``PathFinder`` keeps
+    overlay files first while appending matching directories from ``module_paths``.
+    """
+
+    def __init__(self, code_root: Path, fallback_roots: list[Path]) -> None:
+        self._code_root = code_root
+        self._fallback_roots = fallback_roots
+        self._active = False
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: Any = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        if self._active:
+            return None
+        self._active = True
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        finally:
+            self._active = False
+        if (
+            spec is None
+            or spec.origin is None
+            or not isinstance(spec.submodule_search_locations, list)
+        ):
+            return spec
+        locs = spec.submodule_search_locations
+        if any(Path(loc).resolve().is_relative_to(self._code_root) for loc in locs):
+            rel_parts = fullname.split(".")
+            for base in self._fallback_roots:
+                candidate = base.joinpath(*rel_parts)
+                if candidate.is_dir():
+                    cand_str = str(candidate)
+                    if cand_str not in locs:
+                        locs.append(cand_str)
+        return spec
+
+
+def _install_overlay_finder(code_root: Path, fallback_roots: list[Path]) -> None:
+    if not fallback_roots:
+        return
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _OverlayPackageFinder)]
+    finder = _OverlayPackageFinder(code_root, fallback_roots)
+    for idx, entry in enumerate(sys.meta_path):
+        if entry is importlib.machinery.PathFinder:
+            sys.meta_path.insert(idx, finder)
+            return
+    sys.meta_path.append(finder)
+
+
 def _configure_sys_path(code_dir: str | None, module_paths: list[str]) -> None:
+    resolved_fallbacks: list[Path] = []
     for path_str in reversed(module_paths):
-        resolved = str(Path(path_str).resolve())
+        resolved_path = Path(path_str).resolve()
+        resolved = str(resolved_path)
         if resolved not in sys.path:
             sys.path.insert(0, resolved)
+        resolved_fallbacks.insert(0, resolved_path)
     if code_dir is not None:
-        resolved_code = str(Path(code_dir).resolve())
-        if not Path(resolved_code).is_dir():
+        resolved_code_path = Path(code_dir).resolve()
+        resolved_code = str(resolved_code_path)
+        if not resolved_code_path.is_dir():
             raise BadInputError(f"code_dir does not exist: {code_dir!r}")
         if resolved_code in sys.path:
             sys.path.remove(resolved_code)
         sys.path.insert(0, resolved_code)
+        fallbacks = [p for p in resolved_fallbacks if p != resolved_code_path]
+        _install_overlay_finder(resolved_code_path, fallbacks)
 
 
 def _load_handler(module_spec: str, op: str) -> tuple[Any, Any]:

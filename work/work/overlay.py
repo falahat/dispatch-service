@@ -34,16 +34,23 @@ def _matches_code_roots(rel_posix: str, code_roots: Sequence[str]) -> bool:
     )
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    is_junc = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junc) and bool(is_junc()))
+
+
 def _assert_no_symlink_inside(path: Path, root: Path) -> None:
     resolved_root, cur = root.resolve(), path
     while True:
-        if cur.is_symlink():
-            raise ValueError(f"Symlink not allowed in dirty bundle: {cur}")
+        if _is_link_or_junction(cur):
+            raise ValueError(f"Symlink/junction not allowed in dirty bundle: {cur}")
         if cur == resolved_root or cur.resolve() == resolved_root:
             break
         if cur.parent == cur:
             raise ValueError(f"Path escapes repo root {resolved_root}: {path}")
         cur = cur.parent
+    if not path.resolve().is_relative_to(resolved_root):
+        raise ValueError(f"Path escapes repo root {resolved_root}: {path}")
 
 
 def _git_diff_against_base(
@@ -252,8 +259,8 @@ def extract_dirty_overlay(
             target = _entry_target(dst_root, rel)
             cur = target.parent
             while cur != dst_root and cur != cur.parent:
-                if cur.is_symlink():
-                    raise IntegrityError(f"Symlink parent in overlay: {cur}")
+                if _is_link_or_junction(cur):
+                    raise IntegrityError(f"Symlink/junction parent in overlay: {cur}")
                 cur = cur.parent
             if member.isdir():
                 if target.is_file() or target.is_symlink():

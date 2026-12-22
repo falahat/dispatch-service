@@ -25,6 +25,7 @@ from .cloudrun import (
 )
 from .config import (
     CloudRunTargetSpec,
+    EnvLock,
     EnvSpec,
     PlatformConfig,
     hash_lockfiles,
@@ -321,6 +322,17 @@ def _resolve_exec_target_arg(args: argparse.Namespace) -> str:
     return exec_target
 
 
+def _load_env_lock_for_cli(args: argparse.Namespace) -> EnvLock | None:
+    raw = getattr(args, "env_lock", None)
+    if raw is not None:
+        p = Path(str(raw))
+        if not p.is_file():
+            raise FileNotFoundError(f"Env lockfile not found: {p}")
+        return load_env_lock(p)
+    default_p = Path("env.lock.json")
+    return load_env_lock(default_p) if default_p.is_file() else None
+
+
 def _make_cloudrun_executor(
     cr_target: CloudRunTargetSpec,
     platform: PlatformConfig,
@@ -330,13 +342,10 @@ def _make_cloudrun_executor(
     stderr: TextIO,
 ) -> CloudRunPushExecutor:
     cfg = load_client_config()
-    env_lock_path = Path(args.env_lock) if getattr(args, "env_lock", None) else Path(
-        "env.lock.json"
-    )
     return CloudRunPushExecutor(
         cr_target,
         platform,
-        env_lock=load_env_lock(env_lock_path) if env_lock_path.is_file() else None,
+        env_lock=_load_env_lock_for_cli(args),
         models_lock=_load_models_lock_for_cli(args),
         repo_root=Path.cwd(),
         identity_hex=cfg.identity_hex or "local",
@@ -453,7 +462,7 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             return 0
 
         if args.clean:
-            lock = load_env_lock(Path(args.env_lock)) if args.env_lock else None
+            lock = _load_env_lock_for_cli(args)
             rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
             ensure_clean_or_warn(
                 repo_root=Path.cwd(), clean_required=True, image_revision=rev,
@@ -545,7 +554,7 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         candidates = [TargetSpec.from_cloudrun_target(platform.target_for(exec_target))]
 
     chosen: TargetSpec | None = None
-    budget_failed: BudgetExceededError | None = None
+    plan_failed: BudgetExceededError | NoQualifiedTargetError | None = None
     try:
         chosen = select_target(res, candidates, budget_usd=budget)
         if chosen.tier == "cloud":
@@ -555,21 +564,23 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         else:
             tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
     except BudgetExceededError as exc:
-        budget_failed = exc
+        plan_failed = exc
         tgt = f"UNAVAILABLE ({exc})"
     except NoQualifiedTargetError as exc:
+        if exec_target not in ("auto", "local"):
+            plan_failed = exc
         tgt = f"UNAVAILABLE ({exc})"
 
     rec: ActionRecord | None = None
     miss_reasons: list[str] = []
     link: LinkProfile = DEFAULT_LINK_PROFILES["local"]
 
-    if budget_failed is not None:
+    if plan_failed is not None:
         stdout.write(
             f"  {target.op:<32} {'BLOCKED':<34} "
             f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
         )
-        raise budget_failed
+        raise plan_failed
 
     if chosen is not None and chosen.tier == "cloud":
         cr_target = platform.target_for(chosen.node)

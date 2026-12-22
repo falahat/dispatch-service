@@ -20,9 +20,9 @@ from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
 
-_TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_GCP_IDENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
-_GIT_REV_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_TARGET_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_GCP_IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+_GIT_REV_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 
 def validate_git_revision(revision: str) -> str:

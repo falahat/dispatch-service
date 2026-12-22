@@ -28,9 +28,9 @@ from .types import ActionRecord, ArtifactRef, CasMissError, IntegrityError, vali
 
 _OCTET = "application/octet-stream"
 _MANIFEST_MT = "application/vnd.dispatch.manifest+json"
-_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_WIN_DRIVE_RE = re.compile(r"^(?P<drive>[A-Za-z]):[\\/](?P<rest>.*)$")
+_RUN_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_IDENT_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,64}\Z")
+_WIN_DRIVE_RE = re.compile(r"\A(?P<drive>[A-Za-z]):[\\/](?P<rest>.*)\Z")
 
 
 def validate_run_id(run_id: str) -> str:
@@ -75,9 +75,20 @@ def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
 
 
 _GS_URI_RE = re.compile(r"gs://\S+", re.IGNORECASE)
+_NO_SUCH_OBJ_PATH_RE = re.compile(r"(?<=No such object:\s)\S+", re.IGNORECASE)
+_GS_OBJECT_DNE_RE = re.compile(r"gs://[^/\s]+/\S+\s+does not exist\b", re.IGNORECASE)
+_GCS_INFRA_ERR_RE = re.compile(
+    r"\b(bucket|project|account|credentials?|distribution|python\d*"
+    r"|command not found|executable)\b"
+    r"|(?:^|[\s:/])(?:gcloud|wsl):",
+    re.IGNORECASE,
+)
 _GCS_NOT_FOUND_RE = re.compile(
-    r"(matched no objects|no urls matched|notfoundexception|not found|does not exist"
-    r"|\b(?:http\s*error|status(?:\s*code)?)\s*[:=]?\s*404\b|\b404\s+not\s+found\b)",
+    r"(one or more urls matched no objects|matched no objects|no urls matched"
+    r"|notfoundexception\s*:\s*404"
+    r"|\b(?:http\s*error|status(?:\s*code)?)\s*[:=]?\s*404\b"
+    r"|\b404\s+no such object\b|\bno such object\b"
+    r"|\bobject\b[^\n]*\bdoes not exist\b)",
     re.IGNORECASE,
 )
 _GCS_PRECOND_RE = re.compile(
@@ -88,12 +99,16 @@ _GCS_PRECOND_RE = re.compile(
 
 
 def is_gcs_not_found(stderr: str) -> bool:
-    sanitized = _GS_URI_RE.sub("", stderr)
-    return bool(_GCS_NOT_FOUND_RE.search(sanitized))
+    sanitized = _NO_SUCH_OBJ_PATH_RE.sub("", _GS_URI_RE.sub("", stderr))
+    if _GCS_INFRA_ERR_RE.search(sanitized):
+        return False
+    return bool(_GCS_NOT_FOUND_RE.search(sanitized) or _GS_OBJECT_DNE_RE.search(stderr))
 
 
 def _is_precondition_failed(stderr: str) -> bool:
     sanitized = _GS_URI_RE.sub("", stderr)
+    if _GCS_INFRA_ERR_RE.search(sanitized):
+        return False
     return bool(_GCS_PRECOND_RE.search(sanitized))
 
 

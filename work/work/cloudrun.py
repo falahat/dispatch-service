@@ -67,6 +67,7 @@ from .types import (
     CacheHit,
     CasMissError,
     Dir,
+    DirtyTreeError,
     File,
     IntegrityError,
     ModelRef,
@@ -101,9 +102,11 @@ __all__ = [
 R = TypeVar("R")
 _ZERO = Decimal("0.00")
 _TARGET_REF_RE = re.compile(
-    r"^(?P<mod>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):(?P<attr>[A-Za-z_][A-Za-z0-9_]*)$"
+    r"\A(?P<mod>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
+    r":(?P<attr>[A-Za-z_][A-Za-z0-9_]*)\Z"
 )
-_ENV_SAFE_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+_ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_ENV_SAFE_RE = re.compile(r"\A[A-Za-z0-9_./:-]+\Z")
 _EXEC_TERMINAL_RE = re.compile(
     r"(already (?:completed|finished|cancelled|succeeded|failed)"
     r"|cannot be cancelled"
@@ -181,7 +184,7 @@ class GcloudRunJobTransport:
             raise ValueError(f"task_timeout_s must be >= 60, got {task_timeout_s}")
         env_pairs: list[str] = []
         for k, v in sorted(env_vars.items()):
-            if not _ENV_SAFE_RE.match(k) or not _ENV_SAFE_RE.match(v):
+            if not _ENV_KEY_RE.match(k) or not _ENV_SAFE_RE.match(v):
                 raise ValueError(f"Unsafe Cloud Run env var: {k!r}={v!r}")
             env_pairs.append(f"{k}={v}")
         cmd = [
@@ -583,12 +586,18 @@ def _evict_modules_under(root: Path, root_pkg: str) -> None:
         if name == root_pkg or name.startswith(f"{root_pkg}."):
             del sys.modules[name]
             continue
-        if isinstance(mod_file := getattr(mod, "__file__", None), str):
-            try:
-                Path(mod_file).resolve().relative_to(resolved)
+        mod_file = getattr(mod, "__file__", None)
+        if isinstance(mod_file, str):
+            if Path(mod_file).resolve().is_relative_to(resolved):
                 del sys.modules[name]
-            except ValueError:
-                pass
+            continue
+        # Also evict PEP 420 namespace packages (`__file__ is None`) rooted under `base_src`.
+        mod_path = getattr(mod, "__path__", None)
+        if mod_path is not None:
+            for entry in list(mod_path):
+                if isinstance(entry, str) and Path(entry).resolve().is_relative_to(resolved):
+                    del sys.modules[name]
+                    break
 
 
 def execute_run_spec(
@@ -619,6 +628,7 @@ def execute_run_spec(
     base_src = Path(app_src).resolve() if app_src is not None else Path.cwd().resolve()
     overlay_created: Path | None = None
     old_sys_path, old_cwd = list(sys.path), Path.cwd()
+    old_pythonpath = os.environ.get("PYTHONPATH")
 
     with LocalStore(
         Path(cas_dir), backing_dir=eff_backing, identity_hex=spec.identity_hex, async_backing=True
@@ -646,8 +656,20 @@ def execute_run_spec(
                 ]
                 root_pkg = validate_target_ref(spec.target_ref)[0].split(".", 1)[0]
                 _evict_modules_under(base_src, root_pkg)
-            elif str(eff_src) not in sys.path:
-                sys.path.insert(0, str(eff_src))
+                pp_parts = [
+                    p
+                    for p in (old_pythonpath.split(os.pathsep) if old_pythonpath else [])
+                    if p and Path(p).resolve() != base_src
+                ]
+                os.environ["PYTHONPATH"] = os.pathsep.join([str(eff_src), *pp_parts])
+            else:
+                if str(eff_src) not in sys.path:
+                    sys.path.insert(0, str(eff_src))
+                raw_pp = old_pythonpath.split(os.pathsep) if old_pythonpath else []
+                pp_parts = [p for p in raw_pp if p]
+                if str(eff_src) not in pp_parts:
+                    os.environ["PYTHONPATH"] = os.pathsep.join([str(eff_src), *pp_parts])
+            os.chdir(eff_src)
 
             target_obj = _load_target_from_ref(spec.target_ref)
             hints = _safe_hints(target_obj.fn)
@@ -725,6 +747,10 @@ def execute_run_spec(
             raise
         finally:
             sys.path[:] = old_sys_path
+            if old_pythonpath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = old_pythonpath
             try:
                 os.chdir(old_cwd)
             except OSError:
@@ -816,6 +842,11 @@ class CloudRunPushExecutor:
         env_spec = self.platform.env_for(env_name)
         lock = self.env_lock.get(env_spec.name)
         image_rev = lock.image_revision if lock is not None else ""
+        if self.clean and not image_rev:
+            raise DirtyTreeError(
+                f"Clean Cloud Run run (--clean) requires env {env_spec.name!r} with a "
+                "non-empty image_revision in env.lock.json."
+            )
         env_compat = (
             lock.env_compat_key
             if lock is not None
@@ -987,6 +1018,8 @@ class CloudRunPushExecutor:
             self._remaining_budget_usd -= eff_budget
 
         started = False
+        confirmed_terminal = False
+        exec_name = ""
         t0 = time.monotonic()
         try:
             spec_inputs: dict[str, Any] = {}
@@ -1036,15 +1069,19 @@ class CloudRunPushExecutor:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     self.job_transport.cancel_execution(self.target, exec_name)
+                    confirmed_terminal = True
                     raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
                 status = self.job_transport.poll_execution(self.target, exec_name)
                 if status.state == "succeeded":
+                    confirmed_terminal = True
                     break
                 if status.state == "cancelled":
+                    confirmed_terminal = True
                     raise RuntimeError(
                         f"Cloud Run execution {exec_name} cancelled: {status.message}"
                     )
                 if status.state == "failed":
+                    confirmed_terminal = True
                     err_detail = status.message
                     res_obj = f"{self.target.cas_prefix}/{result_relpath}"
                     if (raw_r := self.cas_client.read_json(res_obj)) is not None:
@@ -1081,11 +1118,27 @@ class CloudRunPushExecutor:
                 task_timeout_s, run_res, exported, wall_s,
             )
         finally:
+            if started and not confirmed_terminal:
+                try:
+                    self.job_transport.cancel_execution(self.target, exec_name)
+                    confirmed_terminal = True
+                except Exception as cancel_exc:
+                    self.stderr.write(
+                        f"WARNING: failed to cancel Cloud Run execution {exec_name}: "
+                        f"{cancel_exc}\n"
+                    )
+                    self.stderr.flush()
             elapsed = max(0.0, time.monotonic() - t0)
             actual = (
                 self.target.cost_usd_per_hour * Decimal(str(elapsed)) / Decimal(3600)
             ).quantize(Decimal("0.01"))
-            spent = min(eff_budget, max(actual, min_charge)) if started else _ZERO
+            if not started:
+                spent = _ZERO
+            elif confirmed_terminal:
+                spent = min(eff_budget, max(actual, min_charge))
+            else:
+                # Fail closed: execution termination unconfirmed, charge full reserved cap.
+                spent = eff_budget
             with self._budget_lock:
                 self._remaining_budget_usd = max(
                     _ZERO, self._remaining_budget_usd + (eff_budget - spent)

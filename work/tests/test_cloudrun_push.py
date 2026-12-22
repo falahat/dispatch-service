@@ -50,8 +50,9 @@ from work import (
     validate_target_ref,
 )
 from work.cloudrun import _decode_spec_value, _encode_spec_value, _win_to_wsl_path
+from work.gcs import is_gcs_not_found, validate_identity, validate_run_id
 from work.hashing import sha256_bytes
-from work.overlay import _git_dirty_paths
+from work.overlay import _assert_no_symlink_inside, _git_dirty_paths
 
 
 class FsGcsTransport:
@@ -1283,3 +1284,292 @@ def test_review_issue5_and_6_dead_code_removed_overlay_aliasing_and_models_lock_
     with tarfile.open(fileobj=io.BytesIO(cas.get_bytes(ref.digest)), mode="r:*") as tf:
         names = tf.getnames()
     assert names == ["models.lock.json", "platform.toml"]
+
+
+def test_round2_bug1_exec_spec_chdir_pythonpath_and_pep420_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    app_src = tmp_path / "app_src"
+    (app_src / "nspkg").mkdir(parents=True)  # PEP 420 namespace package: NO __init__.py!
+    (app_src / "config").mkdir()
+    (app_src / "config" / "val.txt").write_text("clean_cfg", encoding="utf-8")
+    (app_src / "nspkg" / "step.py").write_text(
+        "import work\nfrom work import File, stage\n"
+        "@stage\ndef run_ns() -> File[None]:\n"
+        "    out = work.output_dir() / 'ns.txt'\n"
+        "    out.write_text('clean_code', encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+
+    # Pre-import PEP 420 namespace package from app_src and set PYTHONPATH=app_src!
+    monkeypatch.syspath_prepend(str(app_src))
+    monkeypatch.setenv("PYTHONPATH", str(app_src))
+    ns_mod = importlib.import_module("nspkg")
+    assert getattr(ns_mod, "__file__", None) is None
+    importlib.import_module("nspkg.step")
+
+    # Build dirty tarball updating BOTH nspkg/step.py AND config/val.txt!
+    dirty_step = (
+        b"import os\nfrom pathlib import Path\nimport work\nfrom work import File, stage\n"
+        b"@stage\ndef run_ns() -> File[None]:\n"
+        b"    cfg = Path('config/val.txt').read_text(encoding='utf-8')\n"
+        b"    pp = os.environ.get('PYTHONPATH', '')\n"
+        b"    out = work.output_dir() / 'ns.txt'\n"
+        b"    out.write_text(f'dirty:{cfg}|{Path.cwd().name}|{pp}', encoding='utf-8')\n"
+        b"    return File.from_path(out)\n"
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for rel, data in (("nspkg/step.py", dirty_step), ("config/val.txt", b"dirty_cfg")):
+            ti = tarfile.TarInfo(rel)
+            ti.size, ti.type = len(data), tarfile.REGTYPE
+            tf.addfile(ti, io.BytesIO(data))
+    tar_bytes = buf.getvalue()
+
+    backing = tmp_path / "gcs_backing"
+    from work import LocalStore
+
+    with LocalStore(tmp_path / "seed_cas", backing_dir=backing) as st:
+        b_ref = st.put_bytes(tar_bytes, media_type="application/x-tar")
+    spec = RunSpec(
+        run_id="r2ns", target_ref="nspkg.step:run_ns", inputs={}, params={},
+        dirty=True, dirty_bundle_ref=b_ref,
+    )
+    spec_path = backing / "runs" / "r2ns" / "request.json"
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_path.write_text(json.dumps(spec.to_dict()), encoding="utf-8")
+
+    cwd_before = Path.cwd()
+    pp_before = os.environ.get("PYTHONPATH")
+    try:
+        res = execute_run_spec(
+            spec_path, cas_dir=tmp_path / "run_cas", backing_dir=backing, app_src=app_src
+        )
+        assert res.status == "succeeded"
+        with LocalStore(tmp_path / "read_cas", backing_dir=backing) as rd:
+            payload = rd.get_bytes(res.outputs[0].ref.digest).decode("utf-8")
+        assert payload.startswith("dirty:dirty_cfg|src_r2ns|")
+        assert str(app_src.resolve()) not in payload
+        assert Path.cwd() == cwd_before
+        assert os.environ.get("PYTHONPATH") == pp_before
+    finally:
+        for name in list(sys.modules):
+            if name == "nspkg" or name.startswith("nspkg."):
+                del sys.modules[name]
+
+
+def test_round2_bug2_cancel_on_interrupt_and_unconfirmed_budget_charge(tmp_path: Path) -> None:
+    repo = tmp_path / "int_repo"
+    _init_demo_repo(repo)
+    gcs = FsGcsTransport(tmp_path / "gcs_int")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    bw = _make_target("cloudrun-blackwell", cost="3.19")
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        targets={bw.name: bw},
+    )
+    src = tmp_path / "f.bin"
+    src.write_bytes(b"data")
+
+    class _FlakyJobTransport:
+        def __init__(self, poll_exc: BaseException, *, fail_cancel: bool = False) -> None:
+            self.poll_exc = poll_exc
+            self.fail_cancel = fail_cancel
+            self.cancelled: list[str] = []
+
+        def start_execution(
+            self, target: CloudRunTargetSpec, *, env_vars: Mapping[str, str], task_timeout_s: int
+        ) -> str:
+            return "exec-int-1"
+
+        def poll_execution(
+            self, target: CloudRunTargetSpec, execution_name: str
+        ) -> ExecutionStatus:
+            raise self.poll_exc
+
+        def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+            self.cancelled.append(execution_name)
+            if self.fail_cancel:
+                raise RuntimeError("cancel rpc unreachable")
+
+    sys.path.insert(0, str(repo))
+    try:
+        s3 = importlib.import_module("crdemo.s3")
+
+        # Case A: KeyboardInterrupt cancels remote execution and refunds unused cap (minus $0.27).
+        tr_ok = _FlakyJobTransport(KeyboardInterrupt(), fail_cancel=False)
+        ex_a = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+            cas_client=cas, job_transport=tr_ok, poll_interval_s=0.0,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            ex_a.execute_target("crdemo.s3:finish", s3.finish, {"prev": File.from_path(src)})
+        assert tr_ok.cancelled == ["exec-int-1"]
+        assert ex_a.remaining_budget_usd == Decimal("1.73")
+
+        # Case B: poll fails AND cancel fails -> unconfirmed termination charges FULL eff_budget!
+        err_buf = io.StringIO()
+        tr_bad = _FlakyJobTransport(RuntimeError("poll timeout"), fail_cancel=True)
+        ex_b = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+            cas_client=cas, job_transport=tr_bad, poll_interval_s=0.0, stderr=err_buf,
+        )
+        with pytest.raises(RuntimeError, match="poll timeout"):
+            ex_b.execute_target("crdemo.s3:finish", s3.finish, {"prev": File.from_path(src)})
+        assert tr_bad.cancelled == ["exec-int-1"]
+        assert "failed to cancel Cloud Run execution" in err_buf.getvalue()
+        assert ex_b.remaining_budget_usd == Decimal("0.00")
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_round2_bug3_is_gcs_not_found_rejects_infra_errors() -> None:
+    # Infrastructure/auth/bucket/CLI failures MUST NEVER be masked as missing GCS objects!
+    for infra_err in (
+        "ERROR: (gcloud.storage.ls) HTTPError 404: The specified bucket does not exist.",
+        "ERROR: (gcloud.storage.ls) Project 'my-proj' not found",
+        "ERROR: You do not currently have an active account selected.",
+        "ERROR: Could not find default credentials",
+        "wsl: There is no distribution with the supplied name.",
+        "/bin/bash: gcloud: command not found",
+        "/usr/bin/env: 'python3': No such file or directory",
+        "ERROR: executable not found",
+    ):
+        assert is_gcs_not_found(infra_err) is False, infra_err
+
+    # Genuine missing-object GCS errors MUST return True!
+    for missing_err in (
+        "ERROR: (gcloud.storage.ls) One or more URLs matched no objects.",
+        "No URLs matched: gs://demo-bucket/staging/cas/blobs/sha256/ab/" + "a" * 64,
+        "NotFoundException: 404",
+        "ERROR: (gcloud.storage.cat) HTTPError 404: No such object: demo-bucket/staging/cas/obj",
+        "gs://demo-bucket/staging/cas/obj does not exist",
+    ):
+        assert is_gcs_not_found(missing_err) is True, missing_err
+
+
+def test_round2_bug4_z_anchors_env_key_regex_and_ntfs_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Trailing newline bypasses MUST be rejected across all security regexes!
+    with pytest.raises(ValueError):
+        validate_target_ref("pkg.mod:fn\n")
+    with pytest.raises(ValueError):
+        validate_git_revision("abcdef1\n")
+    with pytest.raises(ValueError):
+        validate_run_id("run1\n")
+    with pytest.raises(ValueError):
+        validate_identity("dev1\n")
+    with pytest.raises(ValueError):
+        CloudRunTargetSpec(name="ok\n", project="p", region="r", job="j", bucket="b")
+    with pytest.raises(ValueError):
+        CloudRunTargetSpec(name="ok", project="p\n", region="r", job="j", bucket="b")
+
+    job_cli = GcloudRunJobTransport(gcloud_prefix=("gcloud",))
+    bw = _make_target()
+    for bad_k, bad_v in (
+        ("BAD-KEY", "/gcs/cas/a"),
+        ("1BAD", "/gcs/cas/a"),
+        ("WORK_RUN_SPEC\n", "/gcs/cas/a"),
+        ("WORK_RUN_SPEC", "/gcs/cas/a\n"),
+    ):
+        with pytest.raises(ValueError, match="Unsafe Cloud Run env var"):
+            job_cli.start_execution(bw, env_vars={bad_k: bad_v}, task_timeout_s=120)
+
+    # Windows NTFS junction (is_junction=True, is_symlink=False) MUST be rejected!
+    root = tmp_path / "repo"
+    sub = root / "pkg"
+    sub.mkdir(parents=True)
+    f = sub / "mod.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        Path,
+        "is_junction",
+        lambda self: self.name == "pkg",
+        raising=False,
+    )
+    with pytest.raises(ValueError, match="Symlink/junction"):
+        _assert_no_symlink_inside(f, root)
+
+
+def test_round2_bug5_missing_env_lock_clean_requires_image_rev_and_plan_explicit_no_target(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "b5_repo"
+    _init_demo_repo(repo)
+    (repo / "crdemo" / "huge.py").write_text(
+        "from work import File, Resources, stage\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='required', min_vram_mb=131072))\n"
+        "def need_128g(raw: File[None]) -> File[None]:\n"
+        "    return raw\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "huge"], check=True, capture_output=True
+    )
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "demo"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["crdemo"]\n'
+        '[targets.cloudrun-blackwell]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-central1"\n'
+        'job = "pose-stage-blackwell"\nbucket = "demo-bucket"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"clip")
+
+    sys.path.insert(0, str(repo))
+    try:
+        # 1. Explicit missing --env-lock fails loud with FileNotFoundError!
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli.main(
+            [
+                "run", "crdemo.s3:finish", "--local", "--clean",
+                "--env-lock", str(tmp_path / "missing.lock.json"),
+                "--cas-dir", str(tmp_path / "c1"), "--input", f"prev={src}",
+            ],
+            stdout=out,
+            stderr=err,
+        )
+        assert rc != 0 and "Env lockfile not found" in err.getvalue()
+
+        # 2. CloudRunPushExecutor with clean=True and missing image_revision fails closed!
+        bw = _make_target()
+        platform = load_platform_config(plat)
+        gcs = FsGcsTransport(tmp_path / "gcs_b5")
+        cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+        ex_no_lock = CloudRunPushExecutor(
+            bw, platform, env_lock=EnvLock(), repo_root=repo, clean=True,
+            budget_usd=Decimal("2.00"), cas_client=cas,
+        )
+        s3 = importlib.import_module("crdemo.s3")
+        with pytest.raises(DirtyTreeError, match="non-empty image_revision"):
+            ex_no_lock.execute_target("crdemo.s3:finish", s3.finish, {"prev": File.from_path(src)})
+
+        # 3. `work plan` on explicit cloud target lacking VRAM fails closed (NO local fallback)!
+        p_out, p_err = io.StringIO(), io.StringIO()
+        rc = cli.main(
+            [
+                "plan", "crdemo.huge:need_128g", "--platform", str(plat),
+                "--target", "cloudrun-blackwell", "--budget", "2.00",
+                "--cas-dir", str(tmp_path / "c2"), "--input", f"raw={src}",
+            ],
+            stdout=p_out,
+            stderr=p_err,
+        )
+        assert rc != 0
+        assert "BLOCKED" in p_out.getvalue() and "No target satisfies" in p_err.getvalue()
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]

@@ -10,6 +10,7 @@ import tarfile
 from collections.abc import Sequence
 from pathlib import Path
 
+from .config import validate_git_revision
 from .gcs import GcsCasClient
 from .io import check_manifest_relpath, walk_regular_files
 from .store import _entry_target, _unlink_force, safe_link_or_copy, safe_rmtree
@@ -18,9 +19,12 @@ from .types import ArtifactRef, BundleLimitError, IntegrityError
 _TAR_MT = "application/x-tar"
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _DEFAULT_MAX_OVERLAY_BYTES = 256 * 1024 * 1024
+_ALWAYS_INCLUDE_ROOT_FILES: frozenset[str] = frozenset({"models.lock.json", "platform.toml"})
 
 
 def _matches_code_roots(rel_posix: str, code_roots: Sequence[str]) -> bool:
+    if rel_posix in _ALWAYS_INCLUDE_ROOT_FILES:
+        return True
     if not code_roots:
         return True
     return any(
@@ -46,7 +50,7 @@ def _git_diff_against_base(
     repo_root: Path, base_revision: str, *, respect_gitignore: bool
 ) -> tuple[list[str], list[str]]:
     diff_p = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-status", "-z", base_revision],
+        ["git", "-C", str(repo_root), "diff", "--name-status", "-z", base_revision, "--"],
         capture_output=True, check=False,
     )
     if diff_p.returncode != 0:
@@ -98,14 +102,17 @@ def _git_dirty_paths(
 ) -> tuple[list[str], list[str]]:
     """Return `(modified_or_untracked_rel_paths, deleted_rel_paths)` via NUL-delimited git."""
     if base_revision:
+        rev = validate_git_revision(base_revision)
         probe = subprocess.run(
-            ["git", "-C", str(repo_root), "cat-file", "-e", f"{base_revision}^{{commit}}"],
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{rev}^{{commit}}"],
             capture_output=True, check=False,
         )
-        if probe.returncode == 0:
-            return _git_diff_against_base(
-                repo_root, base_revision, respect_gitignore=respect_gitignore
+        if probe.returncode != 0:
+            raise RuntimeError(
+                f"Base image_revision {rev!r} not found in git history of {repo_root}; "
+                "fetch the commit or update env.lock.json before running dirty push."
             )
+        return _git_diff_against_base(repo_root, rev, respect_gitignore=respect_gitignore)
     cmd = ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
     if not respect_gitignore:
         cmd.append("--ignored=matching")
@@ -125,7 +132,7 @@ def _git_dirty_paths(
         if x in ("R", "C") or y in ("R", "C"):
             old_path = tokens[idx].replace("\\", "/") if idx < len(tokens) else ""
             idx += 1
-            if old_path:
+            if "R" in (x, y) and old_path:
                 deleted.add(old_path)
             modified.add(raw_path)
         elif x == "D" or y == "D":
@@ -211,6 +218,14 @@ def extract_dirty_overlay(
 ) -> Path:
     """Create isolated `overlay_dir` from `app_src` + dirty tarball without mutating `app_src`."""
     src_root, dst_root = Path(app_src).resolve(), Path(overlay_dir).resolve()
+    if (
+        dst_root == src_root
+        or dst_root.is_relative_to(src_root)
+        or src_root.is_relative_to(dst_root)
+    ):
+        raise ValueError(
+            f"overlay_dir ({dst_root}) must not equal or overlap app_src ({src_root})"
+        )
     safe_rmtree(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
 

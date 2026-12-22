@@ -34,6 +34,7 @@ from work import (
     GcloudRunJobTransport,
     GcsCasClient,
     IntegrityError,
+    NoQualifiedTargetError,
     PlatformConfig,
     Provenance,
     RunSpec,
@@ -45,10 +46,12 @@ from work import (
     load_platform_config,
     pack_git_dirty_bundle,
     use_executor,
+    validate_git_revision,
     validate_target_ref,
 )
-from work.cloudrun import _win_to_wsl_path
+from work.cloudrun import _decode_spec_value, _encode_spec_value, _win_to_wsl_path
 from work.hashing import sha256_bytes
+from work.overlay import _git_dirty_paths
 
 
 class FsGcsTransport:
@@ -750,7 +753,7 @@ def test_cli_plan_run_and_exec_spec_with_declared_targets(
             "plan", "crdemo.pipe:run_pipe", "--platform", str(plat),
             "--target", "cloudrun-blackwell", "--budget", "0.00",
         ])
-        assert rc != 0 and "requires --budget > 0.00" in err
+        assert rc != 0 and "exceeds budget $0.00" in err
 
         rc, out, err = _cli([
             "plan", "crdemo.pipe:run_pipe", "--platform", str(plat),
@@ -903,3 +906,380 @@ def test_exec_spec_flushes_upstream_stage_cache_on_downstream_failure(tmp_path: 
         for name in list(sys.modules):
             if name == "crdemo" or name.startswith("crdemo."):
                 del sys.modules[name]
+
+
+def test_review_issue1_git_revision_validation_fail_loud_missing_base_and_copy_not_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "rev_repo"
+    base_rev = _init_demo_repo(repo)
+    transport = FsGcsTransport(tmp_path / "gcs_rev")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=transport)
+
+    # 1. Strict hex OID validation (blocks flag injection & short/non-hex revisions).
+    assert validate_git_revision("") == ""
+    assert validate_git_revision(base_rev) == base_rev
+    for bad in ("--output=/tmp/pwn", "-n", "abc123", "rev1", "deadbeef;id", "g" * 40):
+        with pytest.raises(ValueError, match="Invalid git revision"):
+            validate_git_revision(bad)
+        with pytest.raises(ValueError, match="Invalid git revision"):
+            EnvLockEntry(
+                env_name="pose",
+                image_digest="sha256:" + "1" * 64,
+                env_compat_key="sha256:" + "2" * 64,
+                base_abi="cu130",
+                uv_lock_slice_hash="sha256:" + "3" * 64,
+                image_revision=bad,
+            )
+
+    # 2. Missing base_revision commit MUST fail loud (NEVER fall back to `git status`!).
+    missing_oid = "deadbeef" * 5
+    with pytest.raises(RuntimeError, match="not found in git history"):
+        pack_git_dirty_bundle(
+            repo, cas_client=cas, code_roots=("crdemo",), base_revision=missing_oid
+        )
+
+    # 3. Clean working tree with HEAD != image_revision emits dirty warning!
+    (repo / "crdemo" / "s1.py").write_text("# committed v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "crdemo/s1.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "v2"], check=True, capture_output=True)
+    err_buf = io.StringIO()
+    target = _make_target()
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        targets={target.name: target},
+    )
+    env_lock = EnvLock(
+        envs={
+            "pose": EnvLockEntry(
+                "pose", "sha256:" + "1" * 64, "sha256:" + "2" * 64, "cu130", "sha256:" + "3" * 64,
+                image_revision=base_rev,
+            )
+        }
+    )
+    ex = CloudRunPushExecutor(
+        target, platform, env_lock=env_lock, repo_root=repo, interactive=True,
+        cas_client=cas, stderr=err_buf,
+    )
+    _, is_dirty, _, _, _ = ex._resolve_env_and_dirty("pose")
+    assert is_dirty is True
+    assert "differs from image revision" in err_buf.getvalue()
+
+    # 4. Copy (`C `) in git porcelain MUST NOT mark `old_path` deleted, while Rename (`R `) MUST!
+    fake_porcelain = (
+        b"C  crdemo/copied.py\x00crdemo/orig.py\x00"
+        b"R  crdemo/moved.py\x00crdemo/old.py\x00"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, fake_porcelain, b""),
+    )
+    mod_paths, del_paths = _git_dirty_paths(repo, respect_gitignore=True)
+    assert mod_paths == ["crdemo/copied.py", "crdemo/moved.py"]
+    assert del_paths == ["crdemo/old.py"]
+    assert "crdemo/orig.py" not in del_paths
+
+
+def test_review_issue2_hex_404_412_digest_substrings_never_masked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hex_404 = "gs://demo-bucket/staging/cas/blobs/sha256/40/404deadbeef" + "a" * 53
+    hex_412 = "gs://demo-bucket/staging/cas/blobs/sha256/41/412deadbeef" + "b" * 53
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        joined = " ".join(cmd)
+        if "404deadbeef" in joined:
+            err = f"HTTPError 403: AccessDenied reading {hex_404}"
+            return subprocess.CompletedProcess(
+                cmd, 1, b"" if "cat" in cmd else "", err.encode() if "cat" in cmd else err
+            )
+        if "412deadbeef" in joined:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", f"HTTPError 500: Internal error uploading {hex_412}"
+            )
+        if "real_precond" in joined:
+            msg = "PreconditionException: 412 At least one of the pre-conditions did not hold"
+            return subprocess.CompletedProcess(cmd, 1, "", msg)
+        if "cancel_perm" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "HTTPError 403: Permission denied on execution-404abc"
+            )
+        if "cancel_done" in cmd:
+            msg = "FAILED_PRECONDITION: Execution already completed and cannot be cancelled"
+            return subprocess.CompletedProcess(cmd, 1, "", msg)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    gcs_cli = GcloudCliTransport(gcloud_prefix=("gcloud",), uses_wsl=False)
+    # 403 error whose GCS URI contains "404" MUST raise RuntimeError, NEVER return False/None!
+    with pytest.raises(RuntimeError, match="403"):
+        gcs_cli.exists("demo-bucket", "staging/cas/blobs/sha256/40/404deadbeef" + "a" * 53)
+    with pytest.raises(RuntimeError, match="403"):
+        gcs_cli.read_bytes("demo-bucket", "staging/cas/blobs/sha256/40/404deadbeef" + "a" * 53)
+    with pytest.raises(RuntimeError, match="403"):
+        gcs_cli.download_file(
+            "demo-bucket", "staging/cas/blobs/sha256/40/404deadbeef" + "a" * 53, tmp_path / "x"
+        )
+
+    # 500 error whose GCS URI contains "412" MUST raise RuntimeError, NEVER return False!
+    src = tmp_path / "f.bin"
+    src.write_bytes(b"data")
+    with pytest.raises(RuntimeError, match="500"):
+        gcs_cli.upload_file(
+            src, "demo-bucket", "staging/cas/blobs/sha256/41/412deadbeef" + "b" * 53,
+            if_not_exists=True,
+        )
+    # Genuine GCS 412 precondition returns False idempotently!
+    assert (
+        gcs_cli.upload_file(src, "demo-bucket", "staging/cas/real_precond", if_not_exists=True)
+        is False
+    )
+
+    # cancel_execution: generic 403 with "404" in name MUST fail loud; already-completed is benign!
+    job_cli = GcloudRunJobTransport(gcloud_prefix=("gcloud",))
+    bw = _make_target()
+    with pytest.raises(RuntimeError, match="403"):
+        job_cli.cancel_execution(bw, "cancel_perm")
+    job_cli.cancel_execution(bw, "cancel_done")
+
+
+def test_review_issue3_dataclass_handles_meta_optional_and_bad_handle_kind(tmp_path: Path) -> None:
+    repo = tmp_path / "dc_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    pkg = repo / "dcdemo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "nested.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "import work\n"
+        "from work import File, stage\n"
+        "@dataclass(frozen=True)\n"
+        "class ClipMeta:\n"
+        "    fps: int\n"
+        "    label: str\n"
+        "@dataclass(frozen=True)\n"
+        "class BundleArg:\n"
+        "    primary: File[ClipMeta]\n"
+        "    extras: list[File[None] | None]\n"
+        "    tag: str\n"
+        "@stage(gpu='6g')\n"
+        "def run_nested(bundle: BundleArg) -> File[None]:\n"
+        "    assert isinstance(bundle, BundleArg)\n"
+        "    assert isinstance(bundle.primary.meta, ClipMeta)\n"
+        "    assert bundle.extras[1] is None\n"
+        "    e0 = bundle.extras[0].path.read_text(encoding='utf-8') if bundle.extras[0] else ''\n"
+        "    out = work.output_dir() / 'nested.txt'\n"
+        "    out.write_text(\n"
+        "        f'{bundle.primary.path.read_text(\"utf-8\")}|{bundle.primary.meta.fps}|'\n"
+        "        f'{bundle.primary.meta.label}|{e0}|{bundle.extras[1]}|{bundle.tag}',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    gcs = FsGcsTransport(tmp_path / "gcs_dc")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    target = _make_target("cloudrun-blackwell", cost="3.19")
+    sim_jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "c_cas", app_src=repo)
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("dcdemo",))},
+        targets={target.name: target},
+    )
+    f1, f2 = tmp_path / "a.txt", tmp_path / "b.txt"
+    f1.write_text("MAIN", encoding="utf-8")
+    f2.write_text("OPT", encoding="utf-8")
+
+    # Non-input param encoder MUST fail loud on unencoded File/Dir!
+    with pytest.raises(TypeError, match="Unexpected File handle"):
+        _encode_spec_value(File.from_path(f1), cas, allow_handles=False)
+
+    # Malformed `__handle__` kind raises clean ValueError (no KeyError('__handle') typo!).
+    with pytest.raises(ValueError, match="Unknown handle kind in RunSpec: 'bogus'"):
+        _decode_spec_value(
+            {"__handle__": "bogus", "ref": {"digest": sha256_bytes(b"x"), "size_bytes": 1},
+             "filename": "a.txt"}
+        )
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("dcdemo.nested")
+        bundle = mod.BundleArg(
+            primary=File.from_path(f1, meta=mod.ClipMeta(fps=60, label="dec16")),
+            extras=[File.from_path(f2), None],
+            tag="ok",
+        )
+        ex = CloudRunPushExecutor(
+            target, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        out_dir = tmp_path / "dc_out"
+        ex.execute_target(
+            "dcdemo.nested:run_nested", mod.run_nested, {"bundle": bundle}, out_dir=out_dir
+        )
+        assert (out_dir / "nested.txt").read_text(encoding="utf-8") == "MAIN|60|dec16|OPT|None|ok"
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "dcdemo" or name.startswith("dcdemo."):
+                del sys.modules[name]
+
+
+def test_review_issue4_resource_egress_validation_and_cumulative_budget_cap(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "cap_repo"
+    _init_demo_repo(repo)
+    (repo / "crdemo" / "huge.py").write_text(
+        "import work\n"
+        "from work import File, Resources, stage\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='required', min_vram_mb=131072))\n"
+        "def need_128g(raw: File[None]) -> File[None]:\n"
+        "    return raw\n"
+        "@stage(resources=Resources(min_ram_mb=262144, gpu='required', min_vram_mb=8192))\n"
+        "def need_256g_ram(raw: File[None]) -> File[None]:\n"
+        "    return raw\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "huge"], check=True, capture_output=True
+    )
+
+    gcs = FsGcsTransport(tmp_path / "gcs_cap")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    bw = _make_target("cloudrun-blackwell", vram_mb=91136, ram_mb=81920, cost="3.19")
+    sim_jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "cap_cas", app_src=repo)
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        targets={bw.name: bw},
+    )
+    egress_platform = PlatformConfig(
+        "demo", "net",
+        envs={"net": EnvSpec("net", "img", "cu130", egress="allowed", code_roots=("crdemo",))},
+        targets={bw.name: bw},
+    )
+    f1, f2, f3 = tmp_path / "1.bin", tmp_path / "2.bin", tmp_path / "3.bin"
+    f1.write_bytes(b"one")
+    f2.write_bytes(b"two")
+    f3.write_bytes(b"three")
+
+    sys.path.insert(0, str(repo))
+    try:
+        huge_mod = importlib.import_module("crdemo.huge")
+        s3_mod = importlib.import_module("crdemo.s3")
+        pipe_mod = importlib.import_module("crdemo.pipe")
+
+        # 1. VRAM & RAM capability mismatch fail closed BEFORE uploading or launching!
+        ex_cap = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        with pytest.raises(NoQualifiedTargetError):
+            ex_cap.execute_target(
+                "crdemo.huge:need_128g", huge_mod.need_128g, {"raw": File.from_path(f1)}
+            )
+        with pytest.raises(NoQualifiedTargetError):
+            ex_cap.execute_target(
+                "crdemo.huge:need_256g_ram", huge_mod.need_256g_ram, {"raw": File.from_path(f1)}
+            )
+
+        # 2. Egress mismatch fails closed for BOTH @stage and @workflow!
+        ex_eg = CloudRunPushExecutor(
+            bw, egress_platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        with pytest.raises(NoQualifiedTargetError):
+            ex_eg.execute_target("crdemo.s3:finish", s3_mod.finish, {"prev": File.from_path(f1)})
+        with pytest.raises(NoQualifiedTargetError):
+            ex_eg.execute_target(
+                "crdemo.pipe:run_pipe", pipe_mod.run_pipe, {"raw": File.from_path(f1)}
+            )
+        assert sim_jobs.starts == [] and gcs.uploads == []
+
+        # 3. Budget below estimated_cost_usd ($0.27) fails closed BEFORE launching!
+        ex_low = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("0.15"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        with pytest.raises(BudgetExceededError):
+            ex_low.execute_target("crdemo.s3:finish", s3_mod.finish, {"prev": File.from_path(f1)})
+        assert sim_jobs.starts == []
+
+        # 4. Cumulative cap & non-widening across sequential submit() calls ($0.60, $0.27/run):
+        ex_cum = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("0.60"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        with use_executor(ex_cum):
+            # Per-call budget=$5.00 MUST NOT widen $0.60 cap (timeout == 677s, not 5642s)!
+            s3_mod.finish.submit(File.from_path(f1), job_key="j1", budget_usd=Decimal("5.00"))
+            assert sim_jobs.starts[-1]["task_timeout_s"] == 677
+            assert ex_cum.remaining_budget_usd == Decimal("0.33")
+
+            # Cache hit on f1 spends $0.00 of remaining budget!
+            s3_mod.finish.submit(File.from_path(f1), job_key="j1-hit")
+            assert len(sim_jobs.starts) == 1
+            assert ex_cum.remaining_budget_usd == Decimal("0.33")
+
+            # Second uncached run fits remaining $0.33 (timeout == 372s) -> leaves $0.06!
+            s3_mod.finish.submit(File.from_path(f2), job_key="j2")
+            assert sim_jobs.starts[-1]["task_timeout_s"] == 372
+            assert ex_cum.remaining_budget_usd == Decimal("0.06")
+
+            # Third uncached run MUST fail BudgetExceededError ($0.06 < $0.27), ZERO 3rd launch!
+            with pytest.raises(BudgetExceededError):
+                s3_mod.finish.submit(File.from_path(f3), job_key="j3")
+            assert len(sim_jobs.starts) == 2
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_review_issue5_and_6_dead_code_removed_overlay_aliasing_and_models_lock_parity(
+    tmp_path: Path,
+) -> None:
+    import work
+    from work import executor as work_exec
+    from work import stage as work_stage
+
+    # Issue 5: retired dead helpers are completely deleted!
+    assert not hasattr(work, "pack_dirty_bundle")
+    assert not hasattr(work_exec, "pack_dirty_bundle")
+    assert not hasattr(work_stage, "RESERVED_STAGE_PARAMS")
+    assert not hasattr(work_stage, "replace_digest_in_value")
+    assert not hasattr(work_stage, "get_at_path")
+
+    # Issue 6a: extract_dirty_overlay refuses aliasing or overlapping app_src BEFORE wiping!
+    app_src = tmp_path / "src_root"
+    (app_src / "pkg").mkdir(parents=True)
+    sentinel = app_src / "pkg" / "keep.py"
+    sentinel.write_text("KEEP = True\n", encoding="utf-8")
+    for bad_dst in (app_src, app_src / "pkg", tmp_path):
+        with pytest.raises(ValueError, match="must not equal or overlap"):
+            extract_dirty_overlay(app_src, bad_dst)
+    assert sentinel.read_text(encoding="utf-8") == "KEEP = True\n"
+
+    # Issue 6b: dirty root models.lock.json & platform.toml are included even with code_roots!
+    repo = tmp_path / "ml_repo"
+    _init_demo_repo(repo)
+    (repo / "models.lock.json").write_text('{"tiny": {}}\n', encoding="utf-8")
+    (repo / "platform.toml").write_text('[project]\nname="x"\n', encoding="utf-8")
+    (repo / "README.md").write_text("ignored outside code_roots\n", encoding="utf-8")
+    gcs = FsGcsTransport(tmp_path / "gcs_ml")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    ref, _ = pack_git_dirty_bundle(repo, cas_client=cas, code_roots=("crdemo",))
+    assert ref is not None
+    with tarfile.open(fileobj=io.BytesIO(cas.get_bytes(ref.digest)), mode="r:*") as tf:
+        names = tf.getnames()
+    assert names == ["models.lock.json", "platform.toml"]

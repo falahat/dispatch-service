@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import dataclasses
 import importlib
 import json
 import os
@@ -402,7 +403,11 @@ def _select_cloudrun_or_local(
         local_spec,
         *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
     ]
-    res = target_obj.resolve_resources(target_obj.bind_arguments(**kw))
+    env_spec = platform.env_for(target_obj.env)
+    res = dataclasses.replace(
+        target_obj.resolve_resources(target_obj.bind_arguments(**kw)),
+        egress=env_spec.egress,
+    )
     chosen = select_target(res, candidates, budget_usd=budget)
     if chosen.tier == "local":
         return None
@@ -497,8 +502,19 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if not isinstance(target, Stage):
         if exec_target not in ("auto", "local"):
             cr_target = platform.target_for(exec_target)
-            timeout_s = compute_task_timeout_s(cr_target, budget)
+            env_spec = platform.env_for(None)
+            if cr_target.egress != env_spec.egress:
+                raise NoQualifiedTargetError(
+                    f"Target {cr_target.name!r} egress={cr_target.egress!r} "
+                    f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
+                )
             est = TargetSpec.from_cloudrun_target(cr_target).estimated_cost_usd()
+            if budget <= _ZERO or est > budget:
+                raise BudgetExceededError(
+                    f"Target {cr_target.name!r} estimated cost ${est:.2f} "
+                    f"exceeds budget ${budget:.2f}"
+                )
+            timeout_s = compute_task_timeout_s(cr_target, budget)
             stdout.write(
                 f"  workflow {getattr(target, 'name', args.spec)} (dynamic DAG) -> "
                 f"{cr_target.name} (~${est:.2f}; ${cr_target.cost_usd_per_hour}/hr; "
@@ -512,7 +528,11 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     kw = _parse_call_kwargs(
         args, store, target, stage_local_paths=(exec_target == "local")
     )
-    res = target.resolve_resources(target.bind_arguments(**kw))
+    env_spec = platform.env_for(target.env)
+    res = dataclasses.replace(
+        target.resolve_resources(target.bind_arguments(**kw)),
+        egress=env_spec.egress,
+    )
 
     if exec_target == "local":
         candidates = [_probe_local_target()]

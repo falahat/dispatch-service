@@ -56,7 +56,6 @@ _out_var: contextvars.ContextVar[Path | None] = contextvars.ContextVar("work_out
 _exec_var: contextvars.ContextVar[Executor | None] = contextvars.ContextVar("work_ex", default=None)
 _registered_stages: dict[str, list[str]] = {}
 _registered_workflows: dict[str, list[str]] = {}
-RESERVED_STAGE_PARAMS: frozenset[str] = frozenset({"work_code", "_work_dirty"})
 
 
 class Executor(Protocol):
@@ -144,8 +143,6 @@ class Stage(Generic[P, R]):
         )
         functools.update_wrapper(self, fn)
         self._sig = inspect.signature(fn)
-        if reserved := sorted(set(self._sig.parameters) & RESERVED_STAGE_PARAMS):
-            raise ValueError(f"Stage {self.op} uses reserved parameter(s): {', '.join(reserved)}")
         self._hints = _safe_hints(fn)
         _record_symbol(_registered_stages, fn)
 
@@ -377,15 +374,6 @@ def transform_models_in_args(
     return {k: _walk_transform(v, k, _leaf) for k, v in bound_args.items()}, resolved
 
 
-def replace_digest_in_value(val: Any, old_digest: str, replacement: Any) -> Any:
-    def _leaf(_p: str, x: Any) -> tuple[bool, Any]:
-        if isinstance(x, (File, Dir)) and x.ref is not None and x.ref.digest == old_digest:
-            return True, replacement
-        return False, x
-
-    return _walk_transform(val, "arg", _leaf)
-
-
 def extract_handles_with_paths(
     val: Any, path: PathKey = ()
 ) -> list[tuple[PathKey, File[Any] | Dir[Any]]]:
@@ -399,13 +387,6 @@ def extract_handles_with_paths(
         for f in dataclasses.fields(val):
             out.extend(extract_handles_with_paths(getattr(val, f.name), (*path, f.name)))
     return out
-
-
-def get_at_path(val: Any, path: PathKey) -> Any:
-    cur = val
-    for step in path:
-        cur = cur[step] if isinstance(step, int) else getattr(cur, step)
-    return cur
 
 
 def collect_output_handles(value: Any) -> list[tuple[str, File[Any] | Dir[Any]]]:

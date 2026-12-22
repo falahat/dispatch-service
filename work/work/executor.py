@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import fnmatch
 import pdb
 import subprocess
 import sys
@@ -19,7 +18,6 @@ from typing import Any, Generic, Literal, TextIO, TypeVar, cast
 from .config import CloudRunTargetSpec
 from .hashing import (
     canonical_json,
-    collect_stage_files,
     compute_action_key,
     explain_key_diff,
     stage_code_digest,
@@ -39,7 +37,6 @@ from .types import (
     ActionRecord,
     ArtifactRef,
     BudgetExceededError,
-    BundleLimitError,
     CacheHit,
     DirtyTreeError,
     EgressPolicy,
@@ -142,81 +139,32 @@ def ensure_clean_or_warn(
     interactive: bool = True, identity_hex: str = "local", stderr: TextIO | None = None,
 ) -> tuple[bool, str]:
     is_dirty, head_sha = check_git_state(repo_root)
+    rev_mismatch = bool(image_revision and head_sha != image_revision)
     if clean_required:
         if is_dirty:
             raise DirtyTreeError(
                 "Clean run refused (--clean): git working tree has uncommitted changes."
             )
-        if image_revision and head_sha != image_revision:
+        if rev_mismatch:
             raise DirtyTreeError(
                 f"Clean run refused (--clean): HEAD {head_sha!r} != "
                 f"image revision {image_revision!r}."
             )
         return False, head_sha
-    if is_dirty and interactive:
+    effective_dirty = is_dirty or rev_mismatch
+    if effective_dirty and interactive:
         out = stderr or sys.stderr
+        reason = (
+            "Dirty git tree detected"
+            if is_dirty
+            else f"Git HEAD {head_sha[:12]} differs from image revision {image_revision[:12]}"
+        )
         out.write(
-            f"{_YELLOW}WARNING: Dirty git tree detected — routing Action Cache to "
+            f"{_YELLOW}WARNING: {reason} — routing Action Cache to "
             f"/ac/dirty/{identity_hex}/ (pass --clean in CI/release to fail closed).{_RESET}\n"
         )
         out.flush()
-    return is_dirty, head_sha
-
-
-def _filter_ignored(repo_root: Path, rel_paths: Sequence[str]) -> set[str]:
-    """Use authoritative NUL-delimited `git check-ignore -z` (immune to Windows CRLF stdin)."""
-    if not rel_paths:
-        return set()
-    if (repo_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "check-ignore", "--stdin", "-z"],
-            input=("\0".join(rel_paths) + "\0").encode("utf-8"), capture_output=True, check=False,
-        )
-        if proc.returncode in (0, 1):
-            raw = proc.stdout.decode("utf-8", errors="replace").split("\0")
-            return {p.replace("\\", "/") for p in raw if p}
-    if not (gi := repo_root / ".gitignore").is_file():
-        return set()
-    pats = [
-        ln.strip().rstrip("/") for ln in gi.read_text(encoding="utf-8").splitlines()
-        if ln.strip() and not ln.strip().startswith(("#", "!"))
-    ]
-    return {
-        r for r in rel_paths
-        if any(fnmatch.fnmatch(r, p) or fnmatch.fnmatch(r.rsplit("/", 1)[-1], p) for p in pats)
-    }
-
-
-def pack_dirty_bundle(
-    stage: Stage[Any, Any], *, repo_root: Path, store: Store,
-    respect_gitignore: bool = True, max_dirty_bundle_mb: int = 25,
-) -> ArtifactRef:
-    root = Path(repo_root).resolve()
-    py_paths, data_paths, _ = collect_stage_files(
-        stage.fn, data_files=stage.data_files,
-        dynamic_modules=stage.dynamic_modules, project_roots=[root],
-    )
-    unique: dict[str, Path] = {}
-    for fp in (*py_paths, *data_paths):
-        try:
-            rel = fp.resolve().relative_to(root)
-        except ValueError:
-            continue
-        if ".git" not in rel.parts:
-            unique[rel.as_posix()] = fp.resolve()
-    if respect_gitignore and unique:
-        ignored = _filter_ignored(root, sorted(unique))
-        unique = {rel: fp for rel, fp in unique.items() if rel not in ignored}
-    total = sum(fp.stat().st_size for fp in unique.values())
-    if total > max_dirty_bundle_mb * 1024 * 1024:
-        raise BundleLimitError(
-            f"Dirty code bundle for {stage.op} is {total / (1024 * 1024):.2f} MiB, "
-            f"exceeding max_dirty_bundle_mb={max_dirty_bundle_mb} MiB"
-        )
-    return store.put_manifest([
-        {"path": rel, "address": (r := store.put_file(unique[rel])).digest, "size": r.size_bytes}
-        for rel in sorted(unique)
-    ])
+    return effective_dirty, head_sha
 
 
 @dataclass(frozen=True)

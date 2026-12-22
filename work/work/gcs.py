@@ -74,20 +74,27 @@ def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
     )
 
 
+_GS_URI_RE = re.compile(r"gs://\S+", re.IGNORECASE)
+_GCS_NOT_FOUND_RE = re.compile(
+    r"(matched no objects|no urls matched|notfoundexception|not found|does not exist"
+    r"|\b(?:http\s*error|status(?:\s*code)?)\s*[:=]?\s*404\b|\b404\s+not\s+found\b)",
+    re.IGNORECASE,
+)
+_GCS_PRECOND_RE = re.compile(
+    r"(preconditionexception|precondition\s*failed|at least one of the pre-conditions"
+    r"|\b(?:http\s*error|status(?:\s*code)?)\s*[:=]?\s*412\b|\b412\s+precondition\b)",
+    re.IGNORECASE,
+)
+
+
 def is_gcs_not_found(stderr: str) -> bool:
-    low = stderr.lower()
-    return any(
-        tok in low
-        for tok in ("matched no objects", "404", "notfound", "not found", "does not exist")
-    )
+    sanitized = _GS_URI_RE.sub("", stderr)
+    return bool(_GCS_NOT_FOUND_RE.search(sanitized))
 
 
 def _is_precondition_failed(stderr: str) -> bool:
-    low = stderr.lower()
-    return any(
-        tok in low
-        for tok in ("412", "preconditionfailed", "precondition failed", "pre-conditions")
-    )
+    sanitized = _GS_URI_RE.sub("", stderr)
+    return bool(_GCS_PRECOND_RE.search(sanitized))
 
 
 class GcsTransport(Protocol):

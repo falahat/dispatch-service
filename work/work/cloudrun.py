@@ -12,16 +12,23 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Protocol, TextIO, TypeVar, cast
+from typing import Any, Literal, Protocol, TextIO, TypeVar, Union, cast, get_args, get_origin
 
 from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
-from .executor import LocalInProcExecutor, check_git_state, ensure_clean_or_warn
+from .executor import (
+    LocalInProcExecutor,
+    TargetSpec,
+    check_git_state,
+    ensure_clean_or_warn,
+    select_target,
+)
 from .gcs import (
     GcloudCliTransport,
     GcsCasClient,
@@ -29,7 +36,6 @@ from .gcs import (
     GoogleCloudStorageTransport,
     _win_to_wsl_path,
     default_gcs_transport,
-    is_gcs_not_found,
     resolve_gcloud_command,
     validate_identity,
     validate_run_id,
@@ -42,7 +48,10 @@ from .stage import (
     Stage,
     Workflow,
     _coerce_value,
+    _decode_dc,
+    _decode_seq,
     _safe_hints,
+    _unwrap_opt,
     collect_output_handles,
     extract_stage_inputs,
     reconstruct_stage_output,
@@ -61,6 +70,7 @@ from .types import (
     File,
     IntegrityError,
     ModelRef,
+    NoQualifiedTargetError,
     Provenance,
     SubmittedJob,
     validate_filename,
@@ -94,6 +104,13 @@ _TARGET_REF_RE = re.compile(
     r"^(?P<mod>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):(?P<attr>[A-Za-z_][A-Za-z0-9_]*)$"
 )
 _ENV_SAFE_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+_EXEC_TERMINAL_RE = re.compile(
+    r"(already (?:completed|finished|cancelled|succeeded|failed)"
+    r"|cannot be cancelled"
+    r"|execution\b[^\n]*\bnot found"
+    r"|\bnot_found\b)",
+    re.IGNORECASE,
+)
 
 
 def validate_target_ref(target_ref: str) -> tuple[str, str]:
@@ -228,17 +245,52 @@ class GcloudRunJobTransport:
             ],
             capture_output=True, text=True, check=False,
         )
-        if proc.returncode != 0 and not is_gcs_not_found(proc.stderr):
+        if proc.returncode != 0 and not _EXEC_TERMINAL_RE.search(proc.stderr):
             raise RuntimeError(
                 f"gcloud run jobs executions cancel failed ({proc.returncode}): "
                 f"{proc.stderr.strip()}"
             )
 
 
-def _encode_spec_input(
-    val: Any, cas_client: GcsCasClient, *, local_store: LocalStore | None = None
-) -> Any:
+def _contains_handle(val: Any) -> bool:
     if isinstance(val, File | Dir):
+        return True
+    if isinstance(val, list | tuple):
+        return any(_contains_handle(x) for x in val)
+    if isinstance(val, Mapping):
+        return any(_contains_handle(v) for v in val.values())
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return any(_contains_handle(getattr(val, f.name)) for f in dataclasses.fields(val))
+    return False
+
+
+def _encode_spec_value(
+    val: Any,
+    cas_client: GcsCasClient,
+    *,
+    local_store: LocalStore | None = None,
+    allow_handles: bool = True,
+) -> Any:
+    """Recursively encode any stage/workflow argument (handles, `.meta`, dataclasses, optionals)."""
+    if val is None or isinstance(val, bool | int | str):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"Non-finite float not allowed in RunSpec: {val!r}")
+        return val
+    if isinstance(val, Decimal):
+        if val.is_nan() or val.is_infinite():
+            raise ValueError(f"Non-finite Decimal not allowed in RunSpec: {val!r}")
+        return format(val.normalize(), "f")
+    if isinstance(val, Enum):
+        return _encode_spec_value(
+            val.value, cas_client, local_store=local_store, allow_handles=allow_handles
+        )
+    if isinstance(val, Path):
+        return val.as_posix()
+    if isinstance(val, File | Dir):
+        if not allow_handles:
+            raise TypeError(f"Unexpected {type(val).__name__} handle in non-input RunSpec params")
         is_file = isinstance(val, File)
         if val.ref is not None and cas_client.has_blob(val.ref.digest):
             ref = val.ref
@@ -250,92 +302,135 @@ def _encode_spec_input(
             raise CasMissError(val.ref.digest)
         else:
             raise ValueError(f"Input handle {val.filename!r} has neither local path nor CAS ref")
+        encoded_meta = (
+            _encode_spec_value(val.meta, cas_client, local_store=local_store, allow_handles=False)
+            if val.meta is not None
+            else None
+        )
         return {
             "__handle__": "file" if is_file else "dir",
             "ref": ref.to_dict(),
             "filename": validate_filename(val.filename),
+            "meta": encoded_meta,
         }
-    if isinstance(val, list | tuple):
-        return {
-            "__seq__": [_encode_spec_input(x, cas_client, local_store=local_store) for x in val],
-            "is_tuple": isinstance(val, tuple),
-        }
-    if isinstance(val, Mapping):
-        return {
-            "__map__": {
-                str(k): _encode_spec_input(v, cas_client, local_store=local_store)
-                for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
-            }
-        }
-    raise TypeError(f"Unsupported input container in RunSpec: {type(val).__name__}")
-
-
-def _decode_spec_input(node: Any) -> Any:
-    if not isinstance(node, Mapping):
-        raise ValueError(f"Malformed RunSpec input node: {node!r}")
-    if "__handle__" in node:
-        ref, fname = ArtifactRef.from_dict(node["ref"]), validate_filename(str(node["filename"]))
-        if node["__handle__"] == "dir":
-            return Dir(ref, filename=fname)
-        if node["__handle__"] == "file":
-            return File(ref, filename=fname)
-        raise ValueError(f"Unknown handle kind in RunSpec: {node['__handle']!r}")
-    if "__seq__" in node:
-        items = [_decode_spec_input(x) for x in list(node["__seq__"])]
-        return tuple(items) if bool(node.get("is_tuple", False)) else items
-    if "__map__" in node:
-        return {str(k): _decode_spec_input(v) for k, v in dict(node["__map__"]).items()}
-    raise ValueError(f"Unrecognized RunSpec input node: {node!r}")
-
-
-def _encode_spec_param(val: Any) -> Any:
-    if val is None or isinstance(val, bool | int | str):
-        return val
-    if isinstance(val, float):
-        if math.isnan(val) or math.isinf(val):
-            raise ValueError(f"Non-finite float not allowed in RunSpec params: {val!r}")
-        return val
-    if isinstance(val, Decimal):
-        if val.is_nan() or val.is_infinite():
-            raise ValueError(f"Non-finite Decimal not allowed in RunSpec params: {val!r}")
-        return format(val.normalize(), "f")
-    if isinstance(val, Enum):
-        return _encode_spec_param(val.value)
-    if isinstance(val, Path):
-        return val.as_posix()
     if isinstance(val, ModelRef):
         return {"__model__": val.name}
-    if isinstance(val, list | tuple):
-        return [_encode_spec_param(v) for v in val]
+    if isinstance(val, tuple):
+        return {
+            "__tuple__": [
+                _encode_spec_value(
+                    x, cas_client, local_store=local_store, allow_handles=allow_handles
+                )
+                for x in val
+            ]
+        }
+    if isinstance(val, list):
+        return [
+            _encode_spec_value(x, cas_client, local_store=local_store, allow_handles=allow_handles)
+            for x in val
+        ]
     if isinstance(val, Mapping):
         return {
-            str(k): _encode_spec_param(v)
+            str(k): _encode_spec_value(
+                v, cas_client, local_store=local_store, allow_handles=allow_handles
+            )
             for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
         }
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
         return {
-            f.name: _encode_spec_param(getattr(val, f.name))
+            f.name: _encode_spec_value(
+                getattr(val, f.name),
+                cas_client,
+                local_store=local_store,
+                allow_handles=allow_handles,
+            )
             for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
         }
-    raise TypeError(f"Unsupported type for RunSpec param: {type(val).__name__}")
+    raise TypeError(f"Unsupported type for RunSpec: {type(val).__name__}")
 
 
-def _hydrate_spec_param(val: Any) -> Any:
-    if isinstance(val, Mapping):
-        if len(val) == 1 and "__model__" in val:
-            return ModelRef(name=str(val["__model__"]))
-        return {str(k): _hydrate_spec_param(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_hydrate_spec_param(v) for v in val]
-    return val
+def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any]:
+    kind = node.get("__handle__")
+    if kind not in ("file", "dir"):
+        raise ValueError(f"Unknown handle kind in RunSpec: {kind!r}")
+    ref = ArtifactRef.from_dict(node["ref"])
+    fname = validate_filename(str(node["filename"]))
+    inner = _unwrap_opt(tp)
+    origin = get_origin(inner) or inner
+    meta_t = get_args(inner)[0] if (origin in (File, Dir) and get_args(inner)) else Any
+    raw_meta = node.get("meta")
+    meta = (
+        None
+        if (raw_meta is None or meta_t is type(None))
+        else _decode_spec_value(raw_meta, meta_t)
+    )
+    return (
+        Dir(ref, filename=fname, meta=meta)
+        if kind == "dir"
+        else File(ref, filename=fname, meta=meta)
+    )
 
 
-def _contains_handle(val: Any) -> bool:
-    if isinstance(val, File | Dir):
-        return True
-    if isinstance(val, list | tuple):
-        return any(_contains_handle(x) for x in val)
-    return isinstance(val, Mapping) and any(_contains_handle(v) for v in val.values())
+def _decode_spec_value(node: Any, tp: Any = Any) -> Any:
+    """Recursively decode RunSpec values back into typed handles, `.meta`, dataclasses, tuples."""
+    if node is None or tp is type(None):
+        return None
+    inner = _unwrap_opt(tp)
+    origin = get_origin(inner)
+
+    if isinstance(node, Mapping):
+        if "__handle__" in node:
+            return _decode_handle_node(node, inner)
+        if len(node) == 1 and "__model__" in node:
+            return ModelRef(name=str(node["__model__"]))
+        if len(node) == 1 and "__tuple__" in node:
+            items = list(node["__tuple__"])
+            if origin is tuple:
+                return _decode_seq(inner, items, lambda t, x: _decode_spec_value(x, t), strict=True)
+            if origin in (Union, types.UnionType):
+                for member in [a for a in get_args(inner) if a is not type(None)]:
+                    if get_origin(_unwrap_opt(member)) is tuple:
+                        try:
+                            return _decode_spec_value(node, member)
+                        except (TypeError, ValueError):
+                            continue
+            return tuple(_decode_spec_value(x, Any) for x in items)
+        if "__seq__" in node:
+            items = list(node["__seq__"])
+            if origin in (list, Sequence, tuple):
+                return _decode_seq(inner, items, lambda t, x: _decode_spec_value(x, t), strict=True)
+            decoded = [_decode_spec_value(x, Any) for x in items]
+            return tuple(decoded) if bool(node.get("is_tuple", False)) else decoded
+        if len(node) == 1 and "__map__" in node:
+            return _decode_spec_value(node["__map__"], inner)
+        if isinstance(inner, type) and dataclasses.is_dataclass(inner):
+            return _decode_dc(inner, node, lambda t, x: _decode_spec_value(x, t), strict=True)
+        if origin in (dict, Mapping):
+            k_t, v_t = get_args(inner) if len(get_args(inner)) == 2 else (Any, Any)
+            return {
+                _coerce_value(k_t, k, strict=True): _decode_spec_value(v, v_t)
+                for k, v in node.items()
+            }
+        if origin in (Union, types.UnionType):
+            for member in [a for a in get_args(inner) if a is not type(None)]:
+                try:
+                    return _decode_spec_value(node, member)
+                except (TypeError, ValueError):
+                    continue
+        return {str(k): _decode_spec_value(v, Any) for k, v in node.items()}
+
+    if isinstance(node, list):
+        if origin in (list, Sequence, tuple):
+            return _decode_seq(inner, node, lambda t, x: _decode_spec_value(x, t), strict=True)
+        if origin in (Union, types.UnionType):
+            for member in [a for a in get_args(inner) if a is not type(None)]:
+                try:
+                    return _decode_spec_value(node, member)
+                except (TypeError, ValueError):
+                    continue
+        return [_decode_spec_value(x, Any) for x in node]
+
+    return _coerce_value(tp, node, strict=True)
 
 
 @dataclass(frozen=True)
@@ -556,18 +651,11 @@ def execute_run_spec(
 
             target_obj = _load_target_from_ref(spec.target_ref)
             hints = _safe_hints(target_obj.fn)
-            call_kwargs: dict[str, Any] = {k: _decode_spec_input(n) for k, n in spec.inputs.items()}
+            call_kwargs: dict[str, Any] = {
+                k: _decode_spec_value(n, hints.get(k, Any)) for k, n in spec.inputs.items()
+            }
             for k, v in spec.params.items():
-                hydrated = _hydrate_spec_param(v)
-                call_kwargs[k] = (
-                    hydrated
-                    if isinstance(hydrated, ModelRef)
-                    else (
-                        _coerce_value(hints[k], hydrated, strict=True)
-                        if k in hints
-                        else hydrated
-                    )
-                )
+                call_kwargs[k] = _decode_spec_value(v, hints.get(k, Any))
 
             ml_path = models_lock_path or (
                 (eff_src / "models.lock.json") if (eff_src / "models.lock.json").is_file() else None
@@ -694,13 +782,18 @@ class CloudRunPushExecutor:
         poll_interval_s: float = 5.0,
         stderr: TextIO | None = None,
     ) -> None:
+        eff_budget = budget_usd if budget_usd is not None else platform.default_max_cost_usd
+        if eff_budget.is_nan() or eff_budget.is_infinite() or eff_budget < _ZERO:
+            raise ValueError(f"budget_usd must be finite and >= 0.00, got {eff_budget}")
         self.target, self.platform = target, platform
         self.env_lock = env_lock or EnvLock()
         self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
         self.identity_hex = validate_identity(identity_hex)
         self.clean, self._explicit_dirty, self.interactive = clean, dirty, interactive
-        self.budget_usd = budget_usd if budget_usd is not None else platform.default_max_cost_usd
+        self.budget_usd = eff_budget
+        self._remaining_budget_usd = eff_budget
+        self._budget_lock = threading.Lock()
         self.cas_client = (
             cas_client if cas_client is not None else GcsCasClient(target.bucket, target.cas_prefix)
         )
@@ -711,6 +804,11 @@ class CloudRunPushExecutor:
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         self.stderr = stderr or sys.stderr
         self.last_provenance: Provenance | None = None
+
+    @property
+    def remaining_budget_usd(self) -> Decimal:
+        with self._budget_lock:
+            return self._remaining_budget_usd
 
     def _resolve_env_and_dirty(
         self, env_name: str | None
@@ -731,8 +829,6 @@ class CloudRunPushExecutor:
                 repo_root=self.repo_root, clean_required=self.clean, image_revision=image_rev,
                 interactive=self.interactive, identity_hex=self.identity_hex, stderr=self.stderr,
             )
-            if not is_dirty and image_rev and head_sha and head_sha != image_rev:
-                is_dirty = True
         return env_compat, is_dirty, head_sha, env_spec.code_roots, image_rev
 
     def check_stage_cache(
@@ -792,6 +888,49 @@ class CloudRunPushExecutor:
             for item in result.outputs
         )
 
+    def _validate_target_and_budget(
+        self,
+        target_obj: Stage[Any, Any] | Workflow[Any, Any],
+        call_kwargs: Mapping[str, Any],
+        env_name: str | None,
+        eff_budget: Decimal,
+        cost_estimate_usd: Decimal | None,
+    ) -> tuple[int, Decimal]:
+        env_spec = self.platform.env_for(env_name)
+        t_spec = TargetSpec.from_cloudrun_target(self.target)
+        est_cost = t_spec.estimated_cost_usd()
+        if isinstance(target_obj, Stage):
+            res = dataclasses.replace(
+                target_obj.resolve_resources(target_obj.bind_arguments(**call_kwargs)),
+                egress=env_spec.egress,
+            )
+            select_target(res, [t_spec], budget_usd=eff_budget)
+        else:
+            if self.target.egress != env_spec.egress:
+                raise NoQualifiedTargetError(
+                    f"Target {self.target.name!r} egress={self.target.egress!r} "
+                    f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
+                )
+            if eff_budget <= _ZERO or est_cost > eff_budget:
+                raise BudgetExceededError(
+                    f"Target {self.target.name!r} estimated cost ${est_cost:.2f} "
+                    f"exceeds remaining budget ${eff_budget:.2f}"
+                )
+        if cost_estimate_usd is not None:
+            if (
+                cost_estimate_usd.is_nan()
+                or cost_estimate_usd.is_infinite()
+                or cost_estimate_usd < _ZERO
+            ):
+                raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
+            if cost_estimate_usd > eff_budget:
+                raise BudgetExceededError(
+                    f"cost_estimate_usd ${cost_estimate_usd:.2f} exceeds budget ${eff_budget:.2f}"
+                )
+        timeout_s = compute_task_timeout_s(self.target, eff_budget)
+        min_charge = max(est_cost, cost_estimate_usd or _ZERO)
+        return timeout_s, min_charge
+
     def execute_target(
         self,
         target_ref: str,
@@ -800,12 +939,16 @@ class CloudRunPushExecutor:
         *,
         out_dir: Path | None = None,
         budget_usd: Decimal | None = None,
+        cost_estimate_usd: Decimal | None = None,
         cancel_event: threading.Event | None = None,
         on_execution_started: Callable[[str], None] | None = None,
     ) -> CloudRunRunOutcome:
         """Push a `@stage` or `@workflow` directly to Cloud Run Jobs with fail-closed timeout."""
         validate_target_ref(target_ref)
-        eff_budget = budget_usd if budget_usd is not None else self.budget_usd
+        if budget_usd is not None and (
+            budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO
+        ):
+            raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
         env_name = target_obj.env if isinstance(target_obj, Stage) else None
         env_compat, is_dirty, _, code_roots, image_rev = self._resolve_env_and_dirty(env_name)
 
@@ -831,85 +974,122 @@ class CloudRunPushExecutor:
                     "cache-hit", self.target.name, "", True, 0, hit_res, exported, 0.0
                 )
 
-        task_timeout_s = compute_task_timeout_s(self.target, eff_budget)
-
-        spec_inputs: dict[str, Any] = {}
-        spec_params: dict[str, Any] = {}
-        for k, v in call_kwargs.items():
-            if _contains_handle(v):
-                spec_inputs[k] = _encode_spec_input(
-                    v, self.cas_client, local_store=self.local_store
-                )
-            else:
-                spec_params[k] = _encode_spec_param(v)
-
-        dirty_bundle_ref, dirty_deleted = (
-            pack_git_dirty_bundle(
-                self.repo_root, cas_client=self.cas_client, code_roots=code_roots,
-                respect_gitignore=self.platform.dirty.respect_gitignore,
-                max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
-                base_revision=image_rev,
+        # Atomically cap effective budget by executor's remaining budget & reserve before launch.
+        with self._budget_lock:
+            eff_budget = (
+                min(budget_usd, self._remaining_budget_usd)
+                if budget_usd is not None
+                else self._remaining_budget_usd
             )
-            if is_dirty else (None, ())
-        )
+            task_timeout_s, min_charge = self._validate_target_and_budget(
+                target_obj, call_kwargs, env_name, eff_budget, cost_estimate_usd
+            )
+            self._remaining_budget_usd -= eff_budget
 
-        run_id = uuid.uuid4().hex
-        spec_relpath, result_relpath = f"runs/{run_id}/request.json", f"runs/{run_id}/result.json"
-        spec = RunSpec(
-            run_id=run_id, target_ref=target_ref, inputs=spec_inputs, params=spec_params,
-            dirty=is_dirty, dirty_bundle_ref=dirty_bundle_ref, dirty_deleted_paths=dirty_deleted,
-            env_compat_key=env_compat, identity_hex=self.identity_hex,
-            result_relpath=result_relpath, target_name=self.target.name,
-        )
-        self.cas_client.write_json(f"{self.target.cas_prefix}/{spec_relpath}", spec.to_dict())
-
-        container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
+        started = False
         t0 = time.monotonic()
-        exec_name = self.job_transport.start_execution(
-            self.target, env_vars={"WORK_RUN_SPEC": container_spec}, task_timeout_s=task_timeout_s
-        )
-        if on_execution_started is not None:
-            on_execution_started(exec_name)
-
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                self.job_transport.cancel_execution(self.target, exec_name)
-                raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
-            status = self.job_transport.poll_execution(self.target, exec_name)
-            if status.state == "succeeded":
-                break
-            if status.state == "cancelled":
-                raise RuntimeError(f"Cloud Run execution {exec_name} cancelled: {status.message}")
-            if status.state == "failed":
-                err_detail = status.message
-                res_obj = f"{self.target.cas_prefix}/{result_relpath}"
-                if (raw_r := self.cas_client.read_json(res_obj)) is not None:
-                    if parsed_err := RunResult.from_dict(raw_r).error:
-                        err_detail = parsed_err
-                raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
-            if self.poll_interval_s > 0.0:
-                if cancel_event is not None:
-                    cancel_event.wait(self.poll_interval_s)
+        try:
+            spec_inputs: dict[str, Any] = {}
+            spec_params: dict[str, Any] = {}
+            for k, v in call_kwargs.items():
+                if _contains_handle(v):
+                    spec_inputs[k] = _encode_spec_value(
+                        v, self.cas_client, local_store=self.local_store, allow_handles=True
+                    )
                 else:
-                    time.sleep(self.poll_interval_s)
+                    spec_params[k] = _encode_spec_value(
+                        v, self.cas_client, local_store=self.local_store, allow_handles=False
+                    )
 
-        wall_s = round(time.monotonic() - t0, 4)
-        raw_result = self.cas_client.read_json(f"{self.target.cas_prefix}/{result_relpath}")
-        if raw_result is None:
-            raise RuntimeError(
-                f"Cloud Run execution {exec_name} succeeded but missing result at {result_relpath}"
+            dirty_bundle_ref, dirty_deleted = (
+                pack_git_dirty_bundle(
+                    self.repo_root, cas_client=self.cas_client, code_roots=code_roots,
+                    respect_gitignore=self.platform.dirty.respect_gitignore,
+                    max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
+                    base_revision=image_rev,
+                )
+                if is_dirty else (None, ())
             )
-        run_res = RunResult.from_dict(raw_result)
-        if run_res.run_id != run_id:
-            raise IntegrityError(f"Result run_id mismatch: expected {run_id}, got {run_res.run_id}")
-        if run_res.status != "succeeded":
-            raise RuntimeError(f"Cloud Run execution {exec_name} reported failure: {run_res.error}")
-        if run_res.provenance:
-            self.last_provenance = Provenance.from_dict(run_res.provenance)
-        exported = self._export_result_outputs(run_res, out_dir) if out_dir is not None else ()
-        return CloudRunRunOutcome(
-            run_id, self.target.name, exec_name, False, task_timeout_s, run_res, exported, wall_s
-        )
+
+            run_id = uuid.uuid4().hex
+            spec_relpath = f"runs/{run_id}/request.json"
+            result_relpath = f"runs/{run_id}/result.json"
+            spec = RunSpec(
+                run_id=run_id, target_ref=target_ref, inputs=spec_inputs, params=spec_params,
+                dirty=is_dirty, dirty_bundle_ref=dirty_bundle_ref,
+                dirty_deleted_paths=dirty_deleted, env_compat_key=env_compat,
+                identity_hex=self.identity_hex, result_relpath=result_relpath,
+                target_name=self.target.name,
+            )
+            self.cas_client.write_json(f"{self.target.cas_prefix}/{spec_relpath}", spec.to_dict())
+
+            container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
+            t0 = time.monotonic()
+            exec_name = self.job_transport.start_execution(
+                self.target, env_vars={"WORK_RUN_SPEC": container_spec},
+                task_timeout_s=task_timeout_s,
+            )
+            started = True
+            if on_execution_started is not None:
+                on_execution_started(exec_name)
+
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.job_transport.cancel_execution(self.target, exec_name)
+                    raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
+                status = self.job_transport.poll_execution(self.target, exec_name)
+                if status.state == "succeeded":
+                    break
+                if status.state == "cancelled":
+                    raise RuntimeError(
+                        f"Cloud Run execution {exec_name} cancelled: {status.message}"
+                    )
+                if status.state == "failed":
+                    err_detail = status.message
+                    res_obj = f"{self.target.cas_prefix}/{result_relpath}"
+                    if (raw_r := self.cas_client.read_json(res_obj)) is not None:
+                        if parsed_err := RunResult.from_dict(raw_r).error:
+                            err_detail = parsed_err
+                    raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
+                if self.poll_interval_s > 0.0:
+                    if cancel_event is not None:
+                        cancel_event.wait(self.poll_interval_s)
+                    else:
+                        time.sleep(self.poll_interval_s)
+
+            wall_s = round(time.monotonic() - t0, 4)
+            raw_result = self.cas_client.read_json(f"{self.target.cas_prefix}/{result_relpath}")
+            if raw_result is None:
+                raise RuntimeError(
+                    f"Cloud Run execution {exec_name} succeeded but missing result "
+                    f"at {result_relpath}"
+                )
+            run_res = RunResult.from_dict(raw_result)
+            if run_res.run_id != run_id:
+                raise IntegrityError(
+                    f"Result run_id mismatch: expected {run_id}, got {run_res.run_id}"
+                )
+            if run_res.status != "succeeded":
+                raise RuntimeError(
+                    f"Cloud Run execution {exec_name} reported failure: {run_res.error}"
+                )
+            if run_res.provenance:
+                self.last_provenance = Provenance.from_dict(run_res.provenance)
+            exported = self._export_result_outputs(run_res, out_dir) if out_dir is not None else ()
+            return CloudRunRunOutcome(
+                run_id, self.target.name, exec_name, False,
+                task_timeout_s, run_res, exported, wall_s,
+            )
+        finally:
+            elapsed = max(0.0, time.monotonic() - t0)
+            actual = (
+                self.target.cost_usd_per_hour * Decimal(str(elapsed)) / Decimal(3600)
+            ).quantize(Decimal("0.01"))
+            spent = min(eff_budget, max(actual, min_charge)) if started else _ZERO
+            with self._budget_lock:
+                self._remaining_budget_usd = max(
+                    _ZERO, self._remaining_budget_usd + (eff_budget - spent)
+                )
 
     def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
         bound = stage.bind_arguments(*args, **kwargs)
@@ -929,7 +1109,11 @@ class CloudRunPushExecutor:
     ) -> CacheHit[R] | SubmittedJob[R]:
         bound = stage.bind_arguments(*args, **kwargs)
         outcome = self.execute_target(
-            f"{stage.fn.__module__}:{stage.fn.__qualname__}", stage, bound, budget_usd=budget_usd
+            f"{stage.fn.__module__}:{stage.fn.__qualname__}",
+            stage,
+            bound,
+            budget_usd=budget_usd,
+            cost_estimate_usd=cost_estimate_usd,
         )
         val = cast(
             R,

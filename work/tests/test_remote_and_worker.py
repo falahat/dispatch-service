@@ -21,18 +21,16 @@ from work import (
     AckDisposition,
     AckResult,
     BudgetExceededError,
-    BundleLimitError,
     CompletionEvent,
     CompletionWorker,
     DirtyTreeError,
     File,
-    LocalStore,
     NoQualifiedTargetError,
     Provenance,
     Resources,
     TargetSpec,
+    collect_stage_files,
     ensure_clean_or_warn,
-    pack_dirty_bundle,
     select_target,
     stage,
     stage_code_digest,
@@ -262,78 +260,50 @@ def test_select_target_predicates_and_tie_breaker() -> None:
         )
 
 
-def test_reserved_stage_params_rejected() -> None:
-    with pytest.raises(ValueError, match="reserved parameter"):
-        @stage
-        def bad_code(work_code: File[None]) -> File[None]:
-            return work_code
-
-    with pytest.raises(ValueError, match="reserved parameter"):
-        @stage
-        def bad_dirty(_work_dirty: bool = False) -> bool:
-            return _work_dirty
-
-
-def test_dirty_bundle_gitignore_size_cap_and_clean_fail_closed(tmp_path: Path) -> None:
+def test_clean_tree_check_and_dirty_warning(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     head_sha = _init_git_repo(repo)
-    store = LocalStore(tmp_path / "cas")
 
-    sys.path.insert(0, str(repo))
-    try:
-        mod = importlib.import_module("gpkg.stage_a")
-        bundle = pack_dirty_bundle(
-            mod.run_a, repo_root=repo, store=store, respect_gitignore=True, max_dirty_bundle_mb=25
+    (repo / "gpkg" / "data" / "extra.bin").write_bytes(b"dirty")
+    with pytest.raises(DirtyTreeError, match="uncommitted changes"):
+        ensure_clean_or_warn(
+            repo_root=repo, clean_required=True, image_revision=head_sha, interactive=False
         )
-        manifest = json.loads(store.get_bytes(bundle.digest).decode("utf-8"))
-        paths = [e["path"] for e in manifest["entries"]]
-        assert "gpkg/stage_a.py" in paths
-        assert "gpkg/__init__.py" in paths
-        assert "gpkg/data/keep.txt" in paths
-        assert "gpkg/data/ignored.tmp" not in paths
 
-        (repo / "gpkg" / "data" / "huge.bin").write_bytes(b"0" * (2 * 1024 * 1024))
-        with pytest.raises(BundleLimitError):
-            pack_dirty_bundle(
-                mod.run_a,
-                repo_root=repo,
-                store=store,
-                respect_gitignore=True,
-                max_dirty_bundle_mb=1,
-            )
+    err_buf = io.StringIO()
+    is_dirty, sha = ensure_clean_or_warn(
+        repo_root=repo,
+        clean_required=False,
+        image_revision=head_sha,
+        interactive=True,
+        identity_hex="abcd1234",
+        stderr=err_buf,
+    )
+    assert is_dirty is True and sha == head_sha
+    assert "WARNING: Dirty git tree detected" in err_buf.getvalue()
+    assert "/ac/dirty/abcd1234/" in err_buf.getvalue()
 
-        with pytest.raises(DirtyTreeError, match="uncommitted changes"):
-            ensure_clean_or_warn(
-                repo_root=repo, clean_required=True, image_revision=head_sha, interactive=False
-            )
-
-        err_buf = io.StringIO()
-        is_dirty, sha = ensure_clean_or_warn(
-            repo_root=repo,
-            clean_required=False,
-            image_revision=head_sha,
-            interactive=True,
-            identity_hex="abcd1234",
-            stderr=err_buf,
+    (repo / "gpkg" / "data" / "extra.bin").unlink()
+    with pytest.raises(DirtyTreeError, match="image revision"):
+        ensure_clean_or_warn(
+            repo_root=repo, clean_required=True, image_revision="deadbeef" * 5
         )
-        assert is_dirty is True and sha == head_sha
-        assert "WARNING: Dirty git tree detected" in err_buf.getvalue()
-        assert "/ac/dirty/abcd1234/" in err_buf.getvalue()
+    rev_err = io.StringIO()
+    rev_dirty, rev_sha = ensure_clean_or_warn(
+        repo_root=repo,
+        clean_required=False,
+        image_revision="deadbeef" * 5,
+        interactive=True,
+        identity_hex="abcd1234",
+        stderr=rev_err,
+    )
+    assert rev_dirty is True and rev_sha == head_sha
+    assert "differs from image revision" in rev_err.getvalue()
 
-        (repo / "gpkg" / "data" / "huge.bin").unlink()
-        with pytest.raises(DirtyTreeError, match="image revision"):
-            ensure_clean_or_warn(
-                repo_root=repo, clean_required=True, image_revision="deadbeef" * 5
-            )
-        is_dirty_clean, sha_clean = ensure_clean_or_warn(
-            repo_root=repo, clean_required=True, image_revision=head_sha
-        )
-        assert is_dirty_clean is False and sha_clean == head_sha
-    finally:
-        sys.path.remove(str(repo))
-        for name in list(sys.modules):
-            if name == "gpkg" or name.startswith("gpkg."):
-                del sys.modules[name]
+    is_dirty_clean, sha_clean = ensure_clean_or_warn(
+        repo_root=repo, clean_required=True, image_revision=head_sha
+    )
+    assert is_dirty_clean is False and sha_clean == head_sha
 
 
 def test_shared_collect_stage_files_dot_git_ancestors_and_real_symlink(tmp_path: Path) -> None:
@@ -357,7 +327,6 @@ def test_shared_collect_stage_files_dot_git_ancestors_and_real_symlink(tmp_path:
         encoding="utf-8",
     )
 
-    store = LocalStore(tmp_path / "cas")
     sys.path.insert(0, str(repo))
     try:
         mod = importlib.import_module("gpkg2.sub.inner.entry")
@@ -367,13 +336,14 @@ def test_shared_collect_stage_files_dot_git_ancestors_and_real_symlink(tmp_path:
             dynamic_modules=mod.run_nested.dynamic_modules,
             project_roots=[repo],
         )
-        bundle = pack_dirty_bundle(
-            mod.run_nested, repo_root=repo, store=store, respect_gitignore=False
+        py_p, data_p, _ = collect_stage_files(
+            mod.run_nested.fn,
+            data_files=mod.run_nested.data_files,
+            dynamic_modules=mod.run_nested.dynamic_modules,
+            project_roots=[repo],
         )
-        manifest = json.loads(store.get_bytes(bundle.digest).decode("utf-8"))
-        bundle_paths = [e["path"] for e in manifest["entries"]]
-        assert sorted(hashed_files.keys()) == sorted(bundle_paths)
-        assert not any(p == ".git" or p.startswith(".git/") or "/.git/" in p for p in bundle_paths)
+        collected = [p.relative_to(repo.resolve()).as_posix() for p in (*py_p, *data_p)]
+        assert not any(p == ".git" or p.startswith(".git/") or "/.git/" in p for p in collected)
         for expected in (
             "gpkg2/__init__.py",
             "gpkg2/sub/__init__.py",
@@ -381,7 +351,7 @@ def test_shared_collect_stage_files_dot_git_ancestors_and_real_symlink(tmp_path:
             "gpkg2/plugin.py",
             "gpkg2/sub/inner/entry.py",
         ):
-            assert expected in bundle_paths
+            assert expected in hashed_files
 
         (pkg / "__init__.py").write_text("TOP = 99\n", encoding="utf-8")
         d2, _ = stage_code_digest(
@@ -398,7 +368,7 @@ def test_shared_collect_stage_files_dot_git_ancestors_and_real_symlink(tmp_path:
                 del sys.modules[name]
 
 
-def test_pack_dirty_bundle_rejects_real_symlink(tmp_path: Path) -> None:
+def test_collect_stage_files_rejects_real_symlink(tmp_path: Path) -> None:
     repo = tmp_path / "sym_repo"
     pkg = repo / "sympkg"
     pkg.mkdir(parents=True)
@@ -415,12 +385,13 @@ def test_pack_dirty_bundle_rejects_real_symlink(tmp_path: Path) -> None:
         os.symlink(pkg / "real.txt", pkg / "link.txt")
     except OSError:
         pytest.skip("OS does not allow creating symlinks in this environment")
-    store = LocalStore(tmp_path / "cas")
     sys.path.insert(0, str(repo))
     try:
         mod = importlib.import_module("sympkg.entry")
         with pytest.raises(ValueError, match="Symlink"):
-            pack_dirty_bundle(mod.run_sym, repo_root=repo, store=store, respect_gitignore=False)
+            collect_stage_files(
+                mod.run_sym.fn, data_files=mod.run_sym.data_files, project_roots=[repo]
+            )
     finally:
         sys.path.remove(str(repo))
         for name in list(sys.modules):

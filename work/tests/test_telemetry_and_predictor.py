@@ -3429,3 +3429,215 @@ def test_r7_symbolic_dir_no_defaults_centered_targets_collapse_guard_and_cholesk
         assert p_cap.n_samples == MAX_HIST_RUNS == 64
         assert abs(p_cap.wall_s - 180.0) < 1.0
         assert elapsed_cap < 0.25
+
+
+def test_r10_ieee754_safe_exp_decimal_quantize_and_overflow_guards() -> None:
+    """R10: exact IEEE-754 `_safe_exp`, Decimal overflow quantization, and float/sum overflow."""
+    import math
+    from work import predictor as pred_mod
+    from work.cloudrun import PlannedStageEntry, estimate_pinned_workflow_cost
+    from work.executor import quantize_usd
+    from work.predictor import StagePrediction
+
+    # 1. Exact IEEE-754 _safe_exp: NaN/-inf/+inf -> NaN, finite overflow -> +inf, underflow -> 0.0.
+    assert math.isnan(pred_mod._safe_exp(float("nan")))
+    assert math.isnan(pred_mod._safe_exp(float("-inf")))
+    assert math.isnan(pred_mod._safe_exp(float("inf")))
+    assert math.isinf(pred_mod._safe_exp(1000.0)) and pred_mod._safe_exp(1000.0) > 0.0
+    assert pred_mod._safe_exp(-1000.0) == 0.0
+
+    # Strictly positive power-law underflowing to 0.0 must be rejected cleanly (not returned as 0).
+    _, underflow_pred = pred_mod._fit_best_model(
+        [([1.0, 10.0, 100.0, 1000.0], 1e300, False)],
+        [1000.0, 100.0, 10.0, 1.0],
+    )
+    assert underflow_pred is None or underflow_pred > 0.0
+
+    # 2. Decimal quantize overflow (>= 1e26 USD) preserves huge Decimal & triggers BudgetExceededError.
+    huge_wall_s = 1e30
+    huge_target = TargetSpec(
+        node="cloud-bw",
+        lane="cloud-bw",
+        tier="cloud",
+        vram_mb=24000,
+        ram_mb=32000,
+        egress="none",
+        cost_usd_per_hour=Decimal("3.60"),
+        idle=True,
+        estimated_wall_s=huge_wall_s,
+    )
+    huge_cost = huge_target.estimated_cost_usd()
+    assert huge_cost is not None and huge_cost > Decimal("1e25")
+    assert quantize_usd(Decimal("1e30")) == Decimal("1e30")
+    with pytest.raises(BudgetExceededError):
+        select_target(Resources(), [huge_target], budget_usd=Decimal("5.00"))
+
+    cr_t = CloudRunTargetSpec(
+        name="cloud-bw",
+        project="proj",
+        region="us-east4",
+        job="job",
+        bucket="bkt",
+        cost_usd_per_hour=Decimal("3.60"),
+    )
+    huge_pred = StagePrediction(
+        wall_s=huge_wall_s,
+        peak_vram_mb=None,
+        peak_rss_mb=None,
+        cost_usd=huge_cost,
+        n_samples=3,
+        matched_by="runner_node",
+    )
+    entry = PlannedStageEntry(
+        op="r10.huge",
+        env_name="default",
+        resources=Resources(),
+        target_node="cloud-bw",
+        target_tier="cloud",
+        cache_record=None,
+        cached=False,
+        estimated_cost_usd=huge_cost,
+        cost_usd_per_hour=Decimal("3.60"),
+        task_timeout_s=3600,
+        prediction=huge_pred,
+        max_cost_usd=Decimal("5.00"),
+    )
+    wf_est = estimate_pinned_workflow_cost(cr_t, [entry], traced_complete=True)
+    assert wf_est.cost_usd is not None and wf_est.cost_usd > Decimal("1e25")
+
+    # 3. _parse_numeric catches OverflowError (10**400) & _flatten_sequence skips non-finite sum.
+    feats = extract_features(
+        semantic_params={"giant_int": 10**400, "big_pair": [1e308, 1e308]},
+        input_stats={"slot": {"giant_stat": 10**400, "ok_bytes": 123}},
+    )
+    assert "param.giant_int" not in feats
+    assert "param.big_pair.__sum__" not in feats
+    assert feats["param.big_pair.__max__"] == 1e308
+    assert "input.slot.giant_stat" not in feats
+    assert feats["input.slot.ok_bytes"] == 123.0
+
+
+def test_r11_overflow_safe_mean_rescaled_ridge_decimal_division_and_strict_float() -> None:
+    """R11: overflow-safe mean, rescaled ridge, Decimal budget/sum safety, and _strict_float."""
+    import math
+    from work import predictor as pred_mod
+    from work.cloudrun import (
+        PlannedStageEntry,
+        compute_task_timeout_s,
+        estimate_pinned_workflow_cost,
+    )
+    from work.executor import quantize_usd
+    from work.predictor import StagePrediction, _ExtractedFeatures
+
+    # 1. Overflow-safe constant-feature mean (no inf leak on [0.0, 1e308, 1e308]).
+    empty = _ExtractedFeatures(numeric={}, indicators={})
+    mean_pred = pred_mod._predict_scalar([empty, empty, empty], [0.0, 1e308, 1e308], empty)
+    assert mean_pred is not None and math.isfinite(mean_pred)
+    assert abs(mean_pred - (2.0 / 3.0) * 1e308) / 1e308 < 1e-12
+
+    # 2. quantize_usd fails loud on non-finite Decimal; estimate_pinned_workflow_cost sums in Decimal.
+    for bad_dec in (Decimal("Infinity"), Decimal("-Infinity"), Decimal("NaN")):
+        with pytest.raises(ValueError, match="finite"):
+            quantize_usd(bad_dec)
+
+    cr_free = CloudRunTargetSpec(
+        name="free-sim",
+        project="proj",
+        region="us-east4",
+        job="job",
+        bucket="bkt",
+        cost_usd_per_hour=Decimal("0.00"),
+    )
+    cr_paid = CloudRunTargetSpec(
+        name="paid-sim",
+        project="proj",
+        region="us-east4",
+        job="job",
+        bucket="bkt",
+        cost_usd_per_hour=Decimal("3.60"),
+        max_timeout_s=3600,
+    )
+    giant_pred = StagePrediction(
+        wall_s=1e308,
+        peak_vram_mb=None,
+        peak_rss_mb=None,
+        cost_usd=Decimal("1e305"),
+        n_samples=3,
+        matched_by="runner_node",
+    )
+    giant_entry = PlannedStageEntry(
+        op="r11.giant",
+        env_name="default",
+        resources=Resources(),
+        target_node="paid-sim",
+        target_tier="cloud",
+        cache_record=None,
+        cached=False,
+        estimated_cost_usd=Decimal("1e305"),
+        cost_usd_per_hour=Decimal("3.60"),
+        task_timeout_s=3600,
+        prediction=giant_pred,
+        max_cost_usd=Decimal("5.00"),
+    )
+    wf_free = estimate_pinned_workflow_cost(
+        cr_free, [giant_entry, giant_entry], traced_complete=True
+    )
+    assert wf_free.cost_usd == Decimal("0.00")
+    assert wf_free.total_wall_s is None
+    wf_paid = estimate_pinned_workflow_cost(
+        cr_paid, [giant_entry, giant_entry], traced_complete=True
+    )
+    assert wf_paid.cost_usd is not None and wf_paid.cost_usd.is_finite()
+    assert wf_paid.cost_usd == Decimal("2E+305")
+    assert wf_paid.total_wall_s is None
+
+    # 3. Huge budget_usd (>= 1e26) never triggers decimal.DivisionImpossible.
+    huge_budget = Decimal("1e26")
+    assert compute_task_timeout_s(cr_paid, huge_budget) == 3600
+    ok_target = TargetSpec(
+        node="paid-sim",
+        lane="paid-sim",
+        tier="cloud",
+        vram_mb=24000,
+        ram_mb=32000,
+        egress="none",
+        cost_usd_per_hour=Decimal("3.60"),
+        idle=True,
+        estimated_wall_s=10.0,
+    )
+    assert select_target(Resources(), [ok_target], budget_usd=huge_budget).node == "paid-sim"
+
+    # 4. Rescaled ridge handles large-magnitude varying features (1e200..3e200 -> 4e200).
+    big_rows = [
+        _ExtractedFeatures(numeric={"x": 1e200}, indicators={}),
+        _ExtractedFeatures(numeric={"x": 2e200}, indicators={}),
+        _ExtractedFeatures(numeric={"x": 3e200}, indicators={}),
+    ]
+    big_q = _ExtractedFeatures(numeric={"x": 4e200}, indicators={})
+    big_pred = pred_mod._predict_scalar(big_rows, [-10.0, 0.0, 10.0], big_q)
+    assert big_pred is not None and abs(big_pred - 20.0) < 0.05
+
+    # 5. StageRunRecord.from_dict raises IntegrityError (not OverflowError) on wall_s=10**400.
+    with pytest.raises(IntegrityError, match="overflows float64"):
+        StageRunRecord.from_dict(
+            {
+                "run_id": "r11_ovf",
+                "seq": 0,
+                "ts_ms": 1700000000000,
+                "action_key": "sha256:" + "1" * 64,
+                "op": "r11.op",
+                "status": "ok",
+                "runner_node": "local",
+                "wall_s": 10**400,
+            }
+        )
+    with pytest.raises(ValueError, match="overflows float64"):
+        StageRunRecord(
+            run_id="r11_ovf",
+            ts_ms=1700000000000,
+            action_key="sha256:" + "1" * 64,
+            op="r11.op",
+            status="ok",
+            wall_s=0.0,
+            cost_usd=10**400,
+        )

@@ -427,7 +427,10 @@ def _strict_float(
     val = d[key]
     if not isinstance(val, int | float) or isinstance(val, bool):
         raise IntegrityError(f"{owner}.{key} must be a finite number, got {val!r}")
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise IntegrityError(f"{owner}.{key} overflows float64, got {val!r}") from exc
     if not math.isfinite(f) or f < 0.0:
         raise IntegrityError(f"{owner}.{key} must be finite >= 0.0, got {val!r}")
     return f
@@ -527,12 +530,17 @@ class StageRunRecord:
                     f"StageRunRecord.{fname} must be a non-negative int or None, got {opt_i!r}"
                 )
         for fname, fval in (("wall_s", self.wall_s), ("cost_usd", self.cost_usd)):
-            if (
-                isinstance(fval, bool)
-                or not isinstance(fval, int | float)
-                or not math.isfinite(float(fval))
-                or float(fval) < 0.0
-            ):
+            if isinstance(fval, bool) or not isinstance(fval, int | float):
+                raise ValueError(
+                    f"StageRunRecord.{fname} must be a finite number >= 0.0, got {fval!r}"
+                )
+            try:
+                fnum = float(fval)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"StageRunRecord.{fname} overflows float64, got {fval!r}"
+                ) from exc
+            if not math.isfinite(fnum) or fnum < 0.0:
                 raise ValueError(
                     f"StageRunRecord.{fname} must be a finite number >= 0.0, got {fval!r}"
                 )

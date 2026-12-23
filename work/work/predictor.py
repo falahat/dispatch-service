@@ -18,7 +18,6 @@ MIN_HIST_RUNS = 3
 MAX_HIST_RUNS = 64
 _ZERO_USD = Decimal("0.00")
 _RIDGE_LAMBDAS = (1e-6, 1e-3, 0.1, 1.0)
-_LOG_CLAMP_ABS_MAX = 50.0
 _NUMERIC_STR_RE = re.compile(
     r"\A[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z"
 )
@@ -52,7 +51,10 @@ def _parse_numeric(value: Any) -> float | None:
     if isinstance(value, int | float | Decimal) or (
         isinstance(value, str) and bool(_NUMERIC_STR_RE.match(value))
     ):
-        parsed = float(value)
+        try:
+            parsed = float(value)
+        except OverflowError:
+            return None
         return parsed if isfinite(parsed) else None
     return None
 
@@ -78,7 +80,9 @@ def _flatten_sequence(
     for leaf_key, values in sorted(numeric_buckets.items()):
         if leaf_key or len(values) == non_none_count:
             full_key = f"{prefix}.{leaf_key}" if leaf_key else prefix
-            numeric_out[f"{full_key}.__sum__"] = sum(values)
+            total = sum(values)
+            if isfinite(total):
+                numeric_out[f"{full_key}.__sum__"] = total
             numeric_out[f"{full_key}.__max__"] = max(values)
 
 
@@ -151,7 +155,8 @@ def _extract_structured_features(
     if input_stats:
         for slot, stats_entry in sorted(input_stats.items()):
             for stat_key, stat_val in sorted(stats_entry.items()):
-                numeric_out[f"input.{slot}.{stat_key}"] = float(stat_val)
+                if (parsed_stat := _parse_numeric(stat_val)) is not None:
+                    numeric_out[f"input.{slot}.{stat_key}"] = parsed_stat
     return _ExtractedFeatures(
         numeric=dict(sorted(numeric_out.items())),
         indicators=dict(sorted(indicator_out.items())),
@@ -226,9 +231,20 @@ def _spd_inverse_diag(lower: list[list[float]]) -> list[float]:
     return diag
 
 
-def _clamp_exp(log_value: float) -> float:
-    """Exponentiate a float64-overflow-safe log prediction (`exp(50)**2 ~ 2.7e43`)."""
-    return exp(min(_LOG_CLAMP_ABS_MAX, max(-_LOG_CLAMP_ABS_MAX, log_value)))
+def _safe_mean(values: Sequence[float]) -> float:
+    """Compute float64 mean without intermediate sum overflow."""
+    n = len(values)
+    return sum(val / n for val in values)
+
+
+def _safe_exp(log_value: float) -> float:
+    """Exponentiate a log prediction with exact IEEE-754 semantics (NaN/inf -> NaN, overflow -> +inf)."""
+    if not isfinite(log_value):
+        return float("nan")
+    try:
+        return exp(log_value)
+    except OverflowError:
+        return float("inf")
 
 
 def _fit_ridge_loo(
@@ -243,14 +259,27 @@ def _fit_ridge_loo(
     z_cols: list[list[float]] = []
     z_query: list[float] = []
     for col, query_val in zip(feature_cols, query_vec, strict=True):
-        mean = sum(col) / n_samples
-        std = sqrt(sum((d := val - mean) * d for val in col) / n_samples)
-        if isfinite(std) and std > 1e-12:
-            z_cols.append([(val - mean) / std for val in col])
-            z_query.append((query_val - mean) / std)
+        mean = _safe_mean(col)
+        devs = [val - mean for val in col]
+        scale = max(abs(d) for d in devs)
+        if not isfinite(scale):
+            return float("inf"), None
+        if scale <= 1e-12:
+            continue
+        scaled_rms = sqrt(sum((d / scale) ** 2 for d in devs) / n_samples)
+        if not isfinite(scaled_rms) or scaled_rms <= 1e-12:
+            return float("inf"), None
+        z_col = [(d / scale) / scaled_rms for d in devs]
+        z_q = ((query_val - mean) / scale) / scaled_rms
+        if not (all(isfinite(v) for v in z_col) and isfinite(z_q)):
+            return float("inf"), None
+        z_cols.append(z_col)
+        z_query.append(z_q)
 
     transformed_targets = [log(y) if log_target else y for y in targets]
-    mean_y = sum(transformed_targets) / n_samples
+    mean_y = _safe_mean(transformed_targets)
+    if not isfinite(mean_y):
+        return float("inf"), None
     centered_targets = [y - mean_y for y in transformed_targets]
     n_features = len(z_cols)
     if n_features == 0:
@@ -259,10 +288,10 @@ def _fit_ridge_loo(
         sq_err = 0.0
         for raw_y, cent_y in zip(targets, centered_targets, strict=True):
             loo_trans = mean_y - cent_y / (n_samples - 1)
-            loo_pred = _clamp_exp(loo_trans) if log_target else loo_trans
+            loo_pred = _safe_exp(loo_trans) if log_target else loo_trans
             err = raw_y - loo_pred
             sq_err += err * err
-        pred_val = _clamp_exp(mean_y) if log_target else mean_y
+        pred_val = _safe_exp(mean_y) if log_target else mean_y
         mse = sq_err / n_samples
         return (mse, pred_val) if (isfinite(mse) and isfinite(pred_val)) else (float("inf"), None)
 
@@ -321,12 +350,12 @@ def _fit_ridge_loo(
             targets, transformed_targets, centered_targets, centered_fit, hat_diagonals, strict=True
         ):
             loo_trans = trans_y - (cent_y - fit_c) / (1.0 - h_val)
-            loo_pred = _clamp_exp(loo_trans) if log_target else loo_trans
+            loo_pred = _safe_exp(loo_trans) if log_target else loo_trans
             err = raw_y - loo_pred
             squared_err_sum += err * err
 
         mse = squared_err_sum / n_samples
-        query_pred = _clamp_exp(raw_query_pred) if log_target else raw_query_pred
+        query_pred = _safe_exp(raw_query_pred) if log_target else raw_query_pred
         if isfinite(mse) and isfinite(query_pred) and mse < best_mse:
             best_mse = mse
             best_pred = query_pred
@@ -363,9 +392,13 @@ def _fit_best_model(
 
     # Prefer strictly positive power-law when it beats linear OR when linear extrapolates <= 0.
     lin_valid = isfinite(lin_mse) and lin_pred is not None
-    pow_valid = isfinite(pow_mse) and pow_pred is not None
+    pow_valid = (
+        isfinite(pow_mse)
+        and pow_pred is not None
+        and (not strictly_positive or pow_pred > 0.0)
+    )
     if lin_valid and strictly_positive and lin_pred is not None and lin_pred <= 0.0:
-        if pow_valid and pow_pred is not None and pow_pred > 0.0:
+        if pow_valid:
             return pow_mse, pow_pred
         return float("inf"), None
     if pow_valid and (not lin_valid or pow_mse < lin_mse):
@@ -449,9 +482,12 @@ def _predict_scalar(
     ]
     active_specs = [*shared_numeric, *_active_indicators(sub_rows, query_row)]
     if not active_specs:
-        return sum(sub_targets) / len(sub_targets)
+        mean_val = _safe_mean(sub_targets)
+        return mean_val if isfinite(mean_val) else None
     best_mse, best_pred = _fit_best_model(active_specs, sub_targets)
-    return best_pred if isfinite(best_mse) else None
+    if not (isfinite(best_mse) and best_pred is not None and isfinite(best_pred)):
+        return None
+    return best_pred
 
 
 def _query_cold_runs(

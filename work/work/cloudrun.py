@@ -44,6 +44,7 @@ from .executor import (
     compute_cost_usd,
     ensure_clean_or_warn,
     probe_local_gpu_info,
+    quantize_usd,
     select_target,
     validate_clean_env,
 )
@@ -192,13 +193,16 @@ def compute_task_timeout_s(target: CloudRunTargetSpec, budget_usd: Decimal) -> i
         raise BudgetExceededError(
             f"Cloud Run target {target.name!r} requires --budget > 0.00 (got ${budget_usd})"
         )
-    raw_timeout_s = int((budget_usd * Decimal(3600)) // target.cost_usd_per_hour)
+    budget_rate_s = budget_usd * Decimal(3600)
+    if budget_rate_s >= Decimal(target.max_timeout_s) * target.cost_usd_per_hour:
+        return target.max_timeout_s
+    raw_timeout_s = int(budget_rate_s // target.cost_usd_per_hour)
     if raw_timeout_s < 60:
         raise BudgetExceededError(
             f"Budget ${budget_usd:.2f} buys only {raw_timeout_s}s on {target.name!r} "
             f"(${target.cost_usd_per_hour}/hr), below minimum 60s"
         )
-    return min(target.max_timeout_s, max(60, raw_timeout_s))
+    return max(60, raw_timeout_s)
 
 
 @dataclass(frozen=True)
@@ -1558,10 +1562,8 @@ def compute_max_cost_usd(
     """Exact hard worst-case USD cost if Cloud Run kills the task at `task_timeout_s`."""
     if target.cost_usd_per_hour <= _ZERO or task_timeout_s <= 0:
         return _ZERO
-    ceiling = (
-        target.cost_usd_per_hour * Decimal(task_timeout_s) / Decimal(3600)
-    ).quantize(Decimal("0.01"))
-    return min(budget_usd.quantize(Decimal("0.01")), ceiling)
+    ceiling = quantize_usd(target.cost_usd_per_hour * Decimal(task_timeout_s) / Decimal(3600))
+    return min(quantize_usd(budget_usd), ceiling)
 
 
 def estimate_stage_candidates(
@@ -1905,10 +1907,17 @@ def estimate_pinned_workflow_cost(
     predicted = [e for e in uncached if e.prediction is not None]
     if not predicted:
         return PinnedWorkflowEstimate(None, None, None, None, False)
-    total_wall_s = sum(e.prediction.wall_s for e in predicted if e.prediction is not None)
+    total_wall_dec = sum(
+        (Decimal(str(e.prediction.wall_s)) for e in predicted if e.prediction is not None),
+        Decimal(0),
+    )
+    total_wall_f = float(total_wall_dec)
+    total_wall_s: float | None = total_wall_f if math.isfinite(total_wall_f) else None
     est = (
-        cr_target.cost_usd_per_hour * Decimal(str(total_wall_s)) / Decimal(3600)
-    ).quantize(Decimal("0.01"))
+        _ZERO
+        if cr_target.cost_usd_per_hour <= _ZERO
+        else quantize_usd(cr_target.cost_usd_per_hour * total_wall_dec / Decimal(3600))
+    )
     is_lower_bound = (not traced_complete) or (len(predicted) < len(uncached))
     vrams = [
         e.prediction.peak_vram_mb
@@ -2600,9 +2609,9 @@ class CloudRunPushExecutor:
                         )
                         self.stderr.flush()
             elapsed = max(0.0, time.monotonic() - t0)
-            actual = (
+            actual = quantize_usd(
                 self.target.cost_usd_per_hour * Decimal(str(elapsed)) / Decimal(3600)
-            ).quantize(Decimal("0.01"))
+            )
             if not started:
                 spent = _ZERO
             elif confirmed_terminal:
@@ -3722,7 +3731,7 @@ class DryRunPlanExecutor:
             miss_pred = _predict_miss()
             pred = miss_pred.preds.get(hw_chosen.node)
             pin_est: Decimal | None = (
-                pred.cost_usd.quantize(Decimal("0.01")) if pred is not None else None
+                quantize_usd(pred.cost_usd) if pred is not None else None
             )
             pin_timeout: int | None
             if self.budget_usd > _ZERO:

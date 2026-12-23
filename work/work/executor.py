@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Generic, Literal, TextIO, TypeVar, cast
 
@@ -67,17 +67,28 @@ from .types import (
 R = TypeVar("R")
 _S = TypeVar("_S", bound=Store)
 _ZERO = Decimal("0.00")
+_CENT_USD = Decimal("0.01")
 _MICRO_USD = Decimal("0.000001")
 _YELLOW, _RESET = "\x1b[1;33m", "\x1b[0m"
 _CACHED_SMI_INFO: tuple[str, str] | None = None
 _SMI_UNAVAILABLE: bool = False
 
 
+def quantize_usd(amount: Decimal, quantum: Decimal = _CENT_USD) -> Decimal:
+    """Quantize a finite USD `Decimal`, preserving exact value if magnitude overflows precision."""
+    if not amount.is_finite():
+        raise ValueError(f"USD amount must be finite, got {amount!r}")
+    try:
+        return amount.quantize(quantum)
+    except InvalidOperation:
+        return amount
+
+
 def compute_cost_usd(rate_per_hour: Decimal, wall_s: float) -> Decimal:
     """Compute micro-dollar-quantized USD cost for `wall_s` at `rate_per_hour`."""
     if rate_per_hour <= _ZERO or wall_s <= 0.0:
         return Decimal("0.000000")
-    return (rate_per_hour * Decimal(str(wall_s)) / Decimal(3600)).quantize(_MICRO_USD)
+    return quantize_usd(rate_per_hour * Decimal(str(wall_s)) / Decimal(3600), _MICRO_USD)
 
 
 class _WinProcessMemoryCounters(ctypes.Structure):
@@ -340,7 +351,7 @@ class TargetSpec:
         if self.estimated_wall_s is None:
             return None
         cost = self.cost_usd_per_hour * Decimal(str(self.estimated_wall_s)) / Decimal(3600)
-        return cost.quantize(Decimal("0.01"))
+        return quantize_usd(cost)
 
     @classmethod
     def from_cloudrun_target(cls, spec: CloudRunTargetSpec) -> TargetSpec:
@@ -382,7 +393,7 @@ def select_target(
                 continue
             min_60s_ok = (
                 budget_usd > _ZERO
-                and int((budget_usd * Decimal(3600)) // t.cost_usd_per_hour) >= 60
+                and budget_usd * Decimal(3600) >= Decimal(60) * t.cost_usd_per_hour
             )
             if not min_60s_ok:
                 min_timeout_blocked = True

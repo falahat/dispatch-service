@@ -4,34 +4,13 @@ from __future__ import annotations
 
 from . import io
 from .cloudrun import (
-    AutoRoutingExecutor,
     CloudRunJobTransport,
     CloudRunPushExecutor,
     CloudRunRunOutcome,
-    DryRunPlanExecutor,
     ExecutionStatus,
-    GcloudCliTransport,
     GcloudRunJobTransport,
-    GcsCasClient,
-    GcsTransport,
-    GoogleCloudStorageTransport,
-    OutputArtifact,
-    PinnedWorkflowEstimate,
-    PlannedStageEntry,
-    RunResult,
-    RunSpec,
-    StageRouteRecord,
-    compute_max_cost_usd,
-    compute_task_timeout_s,
-    default_gcs_transport,
-    estimate_pinned_workflow_cost,
-    estimate_stage_candidates,
-    execute_run_spec,
-    extract_dirty_overlay,
-    pack_git_dirty_bundle,
     parse_telemetry_run,
     sync_telemetry_from_target,
-    validate_target_ref,
 )
 from .config import (
     ClientConfig,
@@ -68,6 +47,13 @@ from .executor import (
     select_target,
     validate_clean_env,
 )
+from .gcs import (
+    GcloudCliTransport,
+    GcsCasClient,
+    GcsTransport,
+    GoogleCloudStorageTransport,
+    default_gcs_transport,
+)
 from .hashing import (
     canonical_json,
     canonicalize_param,
@@ -88,11 +74,28 @@ from .models import (
     resolve_model_ref,
     sync_models,
 )
+from .overlay import (
+    extract_dirty_overlay,
+    pack_git_dirty_bundle,
+)
+from .planner import (
+    DryRunPlanExecutor,
+    PinnedWorkflowEstimate,
+    PlannedStageEntry,
+    compute_max_cost_usd,
+    compute_task_timeout_s,
+    estimate_pinned_workflow_cost,
+    estimate_stage_candidates,
+)
 from .predictor import (
     StagePrediction,
     extract_features,
     predict_stage,
     predict_stage_outputs,
+)
+from .router import (
+    AutoRoutingExecutor,
+    StageRouteRecord,
 )
 from .stage import (
     Executor,
@@ -135,6 +138,13 @@ from .types import (
     SubmittedJob,
     WorkError,
     parse_gpu_spec,
+)
+from .wire import (
+    OutputArtifact,
+    RunResult,
+    RunSpec,
+    execute_run_spec,
+    validate_target_ref,
 )
 
 __all__ = [

@@ -20,17 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, TextIO, get_origin
 
 from .cloudrun import (
-    AutoRoutingExecutor,
     CloudRunPushExecutor,
-    DryRunPlanExecutor,
-    GcsCasClient,
-    PlannedStageEntry,
-    _is_handle_type,
-    _unmaterialized_output,
-    compute_max_cost_usd,
-    compute_task_timeout_s,
-    estimate_pinned_workflow_cost,
-    execute_run_spec,
     sync_telemetry_from_target,
 )
 from .config import (
@@ -51,10 +41,21 @@ from .executor import (
     TargetSpec,
     validate_clean_env,
 )
+from .gcs import GcsCasClient
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
 from .overlay import resolve_git_toplevel
+from .planner import (
+    DryRunPlanExecutor,
+    PlannedStageEntry,
+    compute_max_cost_usd,
+    compute_task_timeout_s,
+    estimate_pinned_workflow_cost,
+    is_handle_type,
+    unmaterialized_output,
+)
 from .predictor import StagePrediction
+from .router import AutoRoutingExecutor
 from .stage import (
     Stage,
     Workflow,
@@ -74,6 +75,7 @@ from .types import (
     NoQualifiedTargetError,
     validate_digest,
 )
+from .wire import execute_run_spec
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
 _MAP_BRACKET_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]\Z")
@@ -490,8 +492,8 @@ def _build_plan_call_kwargs(
                 continue
             if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue
-            if name in hints and _is_handle_type(hints[name]):
-                kw[name] = _unmaterialized_output(hints[name], slot_name=name)
+            if name in hints and is_handle_type(hints[name]):
+                kw[name] = unmaterialized_output(hints[name], slot_name=name)
     sig.bind(**kw)
     return kw
 

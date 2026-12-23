@@ -22,18 +22,8 @@ from work import executor as executor_mod
 from work import hashing as hashing_mod
 from work import models as models_mod
 from work.cloudrun import (
-    AutoRoutingExecutor,
     CloudRunPushExecutor,
-    DryRunPlanExecutor,
     ExecutionStatus,
-    PinnedWorkflowEstimate,
-    _extract_stage_features_stateless,
-    _has_symbolic_value,
-    _unmaterialized_output,
-    compute_max_cost_usd,
-    estimate_pinned_workflow_cost,
-    estimate_stage_candidates,
-    execute_run_spec,
     parse_telemetry_run,
     sync_telemetry_from_target,
 )
@@ -47,11 +37,28 @@ from work.config import (
 )
 from work.executor import LocalInProcExecutor, TargetSpec, probe_local_gpu_info, select_target
 from work.gcs import GcloudCliTransport, GcsCasClient
+from work.planner import (
+    DryRunPlanExecutor,
+    PinnedWorkflowEstimate,
+    compute_max_cost_usd,
+    estimate_pinned_workflow_cost,
+    estimate_stage_candidates,
+)
+from work.planner import (
+    extract_stage_features_stateless as _extract_stage_features_stateless,
+)
+from work.planner import (
+    has_symbolic_value as _has_symbolic_value,
+)
+from work.planner import (
+    unmaterialized_output as _unmaterialized_output,
+)
 from work.predictor import (
     extract_features,
     predict_stage,
     predict_stage_outputs,
 )
+from work.router import AutoRoutingExecutor
 from work.stage import (
     _SymbolicFile,
     _UnmaterializedProxy,
@@ -76,6 +83,7 @@ from work.types import (
     Resources,
     StageRunRecord,
 )
+from work.wire import execute_run_spec
 
 
 class _TestGcsTransport:
@@ -2694,18 +2702,25 @@ def test_r5_multi_target_total_dollar_cache_lookup_and_lock_and_all_exports(
     tmp_path: Path,
 ) -> None:
     """Multi-target total-$ cache HIT at $0.00, blocked prediction, unlocked trace, __all__."""
+    import work as work_mod
     from work import cloudrun as cloudrun_mod
+    from work import planner as planner_mod
 
-    # Cleanup 6: all 5 new public functions are exported in cloudrun.__all__!
+    # Cleanup 6: all public estimation & telemetry symbols exported in canonical __all__ + work!
     for sym_name in (
         "PinnedWorkflowEstimate",
         "compute_max_cost_usd",
         "estimate_pinned_workflow_cost",
         "estimate_stage_candidates",
+    ):
+        assert sym_name in planner_mod.__all__
+        assert sym_name in work_mod.__all__
+    for sym_name in (
         "parse_telemetry_run",
         "sync_telemetry_from_target",
     ):
         assert sym_name in cloudrun_mod.__all__
+        assert sym_name in work_mod.__all__
 
     repo = tmp_path / "r5_bkt_repo"
     pkg = repo / "r5bkt"
@@ -3434,9 +3449,10 @@ def test_r7_symbolic_dir_no_defaults_centered_targets_collapse_guard_and_cholesk
 def test_r10_ieee754_safe_exp_decimal_quantize_and_overflow_guards() -> None:
     """R10: exact IEEE-754 `_safe_exp`, Decimal overflow quantization, and float/sum overflow."""
     import math
+
     from work import predictor as pred_mod
-    from work.cloudrun import PlannedStageEntry, estimate_pinned_workflow_cost
     from work.executor import quantize_usd
+    from work.planner import PlannedStageEntry, estimate_pinned_workflow_cost
     from work.predictor import StagePrediction
 
     # 1. Exact IEEE-754 _safe_exp: NaN/-inf/+inf -> NaN, finite overflow -> +inf, underflow -> 0.0.
@@ -3453,7 +3469,7 @@ def test_r10_ieee754_safe_exp_decimal_quantize_and_overflow_guards() -> None:
     )
     assert underflow_pred is None or underflow_pred > 0.0
 
-    # 2. Decimal quantize overflow (>= 1e26 USD) preserves huge Decimal & triggers BudgetExceededError.
+    # 2. Decimal quantize overflow (>= 1e26 USD) keeps huge Decimal & triggers BudgetExceededError.
     huge_wall_s = 1e30
     huge_target = TargetSpec(
         node="cloud-bw",
@@ -3520,13 +3536,14 @@ def test_r10_ieee754_safe_exp_decimal_quantize_and_overflow_guards() -> None:
 def test_r11_overflow_safe_mean_rescaled_ridge_decimal_division_and_strict_float() -> None:
     """R11: overflow-safe mean, rescaled ridge, Decimal budget/sum safety, and _strict_float."""
     import math
+
     from work import predictor as pred_mod
-    from work.cloudrun import (
+    from work.executor import quantize_usd
+    from work.planner import (
         PlannedStageEntry,
         compute_task_timeout_s,
         estimate_pinned_workflow_cost,
     )
-    from work.executor import quantize_usd
     from work.predictor import StagePrediction, _ExtractedFeatures
 
     # 1. Overflow-safe constant-feature mean (no inf leak on [0.0, 1e308, 1e308]).
@@ -3535,7 +3552,7 @@ def test_r11_overflow_safe_mean_rescaled_ridge_decimal_division_and_strict_float
     assert mean_pred is not None and math.isfinite(mean_pred)
     assert abs(mean_pred - (2.0 / 3.0) * 1e308) / 1e308 < 1e-12
 
-    # 2. quantize_usd fails loud on non-finite Decimal; estimate_pinned_workflow_cost sums in Decimal.
+    # 2. quantize_usd fails loud on non-finite Decimal; estimate_pinned_workflow_cost sums Decimal.
     for bad_dec in (Decimal("Infinity"), Decimal("-Infinity"), Decimal("NaN")):
         with pytest.raises(ValueError, match="finite"):
             quantize_usd(bad_dec)

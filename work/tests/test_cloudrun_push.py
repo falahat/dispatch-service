@@ -65,22 +65,35 @@ from work import (
     validate_target_ref,
     workflow,
 )
-from work.cloudrun import (
-    _cls_ref,
-    _decode_spec_value,
-    _encode_spec_value,
-    _has_symbolic_value,
-    _unmaterialized_output,
-    _values_equal_strict,
-    _win_to_wsl_path,
-)
 from work.config import git_revision_matches, write_env_lock
 from work.executor import ensure_clean_or_warn
-from work.gcs import default_gcs_transport, is_gcs_not_found, validate_identity, validate_run_id
+from work.gcs import (
+    _win_to_wsl_path,
+    default_gcs_transport,
+    is_gcs_not_found,
+    validate_identity,
+    validate_run_id,
+)
 from work.hashing import canonicalize_param, sha256_bytes
 from work.overlay import _assert_no_symlink_inside, _git_dirty_paths, resolve_git_toplevel
+from work.planner import (
+    has_symbolic_value as _has_symbolic_value,
+)
+from work.planner import (
+    unmaterialized_output as _unmaterialized_output,
+)
 from work.store import _unlink_force, normalize_ref_uri
 from work.types import _GPU_SPEC_RE, validate_digest, validate_filename
+from work.wire import (
+    _cls_ref,
+    _values_equal_strict,
+)
+from work.wire import (
+    decode_spec_value as _decode_spec_value,
+)
+from work.wire import (
+    encode_spec_value as _encode_spec_value,
+)
 
 
 class FsGcsTransport:
@@ -1001,7 +1014,7 @@ def test_review_issue1_git_revision_validation_fail_loud_missing_base_and_copy_n
         target, platform, env_lock=env_lock, repo_root=repo, interactive=True,
         cas_client=cas, stderr=err_buf,
     )
-    _, is_dirty, _, _, _ = ex._resolve_env_and_dirty("pose")
+    _, is_dirty, _, _, _ = ex.resolve_env_and_dirty("pose")
     assert is_dirty is True
     assert "differs from image revision" in err_buf.getvalue()
 
@@ -2120,7 +2133,7 @@ def test_round4_bug2_abbreviated_and_uppercase_image_revision_matching(tmp_path:
         bw, platform, env_lock=EnvLock(envs={"pose": entry}), repo_root=repo,
         clean=True, budget_usd=Decimal("1.00"), cas_client=cas,
     )
-    _, eff_dirty, _, _, rev = ex._resolve_env_and_dirty("pose")
+    _, eff_dirty, _, _, rev = ex.resolve_env_and_dirty("pose")
     assert eff_dirty is False and rev == full_rev[:8].lower()
 
 
@@ -3747,13 +3760,13 @@ def test_r2_single_dirty_warning_and_single_action_key_probe_per_stage(tmp_path:
                     job_transport=sim_jobs, local_store=store,
                     poll_interval_s=0.0, stderr=err_buf,
                 )
-                orig = cr._compute_stage_action_key
+                orig = cr.compute_stage_action_key
 
                 def _wrapped(*a: Any, **kw: Any) -> tuple[str, bool, dict[str, Any]]:
                     calls.append(a[0].op)
                     return orig(*a, **kw)
 
-                cr._compute_stage_action_key = _wrapped  # type: ignore[method-assign]
+                cr.compute_stage_action_key = _wrapped  # type: ignore[method-assign]
                 return cr
 
             # 1. DryRunPlanExecutor.trace on cold cloud stage -> 1 hash, 1 dirty warning!

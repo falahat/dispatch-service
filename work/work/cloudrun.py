@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import (
     Annotated,
     Any,
@@ -277,6 +277,43 @@ def _contains_handle(val: Any) -> bool:
     return False
 
 
+_WIRE_TYPE_KEY = "__work_type__"
+
+
+def _values_equal_strict(a: Any, b: Any) -> bool:
+    """Exact runtime-type equality (so True != 1, 1 != 1.0, StrEnum != str)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, float):
+        return (not math.isnan(a)) and (not math.isnan(b)) and a == b
+    if isinstance(a, Decimal):
+        return (not a.is_nan()) and (not b.is_nan()) and a == b
+    if isinstance(a, list | tuple):
+        return len(a) == len(b) and all(
+            _values_equal_strict(x, y) for x, y in zip(a, b, strict=True)
+        )
+    if isinstance(a, Mapping):
+        if len(a) != len(b):
+            return False
+        for k, v in a.items():
+            matched = False
+            for bk, bv in b.items():
+                if _values_equal_strict(k, bk):
+                    if not _values_equal_strict(v, bv):
+                        return False
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        return all(
+            _values_equal_strict(getattr(a, f.name), getattr(b, f.name))
+            for f in dataclasses.fields(a)
+        )
+    return bool(a == b)
+
+
 def _encode_spec_value(
     val: Any,
     cas_client: GcsCasClient,
@@ -284,23 +321,31 @@ def _encode_spec_value(
     local_store: LocalStore | None = None,
     allow_handles: bool = True,
 ) -> Any:
-    """Recursively encode any stage/workflow argument (handles, `.meta`, dataclasses, optionals)."""
-    if val is None or isinstance(val, bool | int | str):
+    """Recursively encode stage/workflow args into a collision-free self-describing wire JSON."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, Enum):
+        return {
+            _WIRE_TYPE_KEY: "enum",
+            "name": val.name,
+            "value": _encode_spec_value(
+                val.value, cas_client, local_store=local_store, allow_handles=False
+            ),
+        }
+    if isinstance(val, int):
         return val
     if isinstance(val, float):
         if math.isnan(val) or math.isinf(val):
             raise ValueError(f"Non-finite float not allowed in RunSpec: {val!r}")
         return val
+    if isinstance(val, str):
+        return val
     if isinstance(val, Decimal):
         if val.is_nan() or val.is_infinite():
             raise ValueError(f"Non-finite Decimal not allowed in RunSpec: {val!r}")
-        return format(val.normalize(), "f")
-    if isinstance(val, Enum):
-        return _encode_spec_value(
-            val.value, cas_client, local_store=local_store, allow_handles=allow_handles
-        )
-    if isinstance(val, Path):
-        return val.as_posix()
+        return {_WIRE_TYPE_KEY: "decimal", "value": str(val)}
+    if isinstance(val, PurePath):
+        return {_WIRE_TYPE_KEY: "path", "value": val.as_posix()}
     if isinstance(val, File | Dir):
         if not allow_handles:
             raise TypeError(f"Unexpected {type(val).__name__} handle in non-input RunSpec params")
@@ -321,21 +366,23 @@ def _encode_spec_value(
             else None
         )
         return {
-            "__handle__": "file" if is_file else "dir",
+            _WIRE_TYPE_KEY: "handle",
+            "kind": "file" if is_file else "dir",
             "ref": ref.to_dict(),
             "filename": validate_filename(val.filename),
             "meta": encoded_meta,
         }
     if isinstance(val, ModelRef):
-        return {"__model__": val.name}
+        return {_WIRE_TYPE_KEY: "model", "name": val.name}
     if isinstance(val, tuple):
         return {
-            "__tuple__": [
+            _WIRE_TYPE_KEY: "tuple",
+            "items": [
                 _encode_spec_value(
                     x, cas_client, local_store=local_store, allow_handles=allow_handles
                 )
                 for x in val
-            ]
+            ],
         }
     if isinstance(val, list):
         return [
@@ -343,21 +390,41 @@ def _encode_spec_value(
             for x in val
         ]
     if isinstance(val, Mapping):
-        return {
-            str(k): _encode_spec_value(
-                v, cas_client, local_store=local_store, allow_handles=allow_handles
-            )
+        entries = [
+            [
+                _encode_spec_value(k, cas_client, local_store=local_store, allow_handles=False),
+                _encode_spec_value(
+                    v, cas_client, local_store=local_store, allow_handles=allow_handles
+                ),
+            ]
             for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
-        }
+        ]
+        return {_WIRE_TYPE_KEY: "mapping", "entries": entries}
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        all_fields = sorted(dataclasses.fields(val), key=lambda x: x.name)
+        init_fields = [f for f in all_fields if f.init]
+        non_init_fields = [f for f in all_fields if not f.init]
+        if non_init_fields:
+            rebuilt = type(val)(**{f.name: getattr(val, f.name) for f in init_fields})
+            for f in non_init_fields:
+                cur_v, exp_v = getattr(val, f.name), getattr(rebuilt, f.name)
+                if not _values_equal_strict(cur_v, exp_v):
+                    raise ValueError(
+                        f"Dataclass {type(val).__name__} has init=False field {f.name!r} "
+                        f"with value {cur_v!r} differing from reconstructed {exp_v!r}; "
+                        "mutated or non-deterministic init=False fields cannot round-trip"
+                    )
         return {
-            f.name: _encode_spec_value(
-                getattr(val, f.name),
-                cas_client,
-                local_store=local_store,
-                allow_handles=allow_handles,
-            )
-            for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
+            _WIRE_TYPE_KEY: "dataclass",
+            "fields": {
+                f.name: _encode_spec_value(
+                    getattr(val, f.name),
+                    cas_client,
+                    local_store=local_store,
+                    allow_handles=allow_handles,
+                )
+                for f in init_fields
+            },
         }
     raise TypeError(f"Unsupported type for RunSpec: {type(val).__name__}")
 
@@ -368,28 +435,10 @@ def _strip_annotated(tp: Any) -> Any:
     return tp
 
 
-def _decode_mapping_key(key: Any, k_t: Any) -> Any:
-    inner = _strip_annotated(k_t)
-    if not isinstance(key, str):
-        raise TypeError(f"JSON mapping key must be str, got {type(key).__name__}")
-    if inner in (Any, object, str):
-        return key
-    if get_origin(inner) is Literal:
-        return _decode_spec_value(key, inner)
-    if inner is int:
-        return int(key)
-    if isinstance(inner, type) and issubclass(inner, Enum):
-        for member in inner:
-            if type(member.value) is str and member.value == key:
-                return member
-        raise ValueError(f"{key!r} is not a valid {inner.__name__}")
-    raise TypeError(f"Cannot decode mapping key {key!r} as {inner!r}")
-
-
 def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any]:
-    kind = node.get("__handle__")
+    kind = node.get("kind")
     if kind not in ("file", "dir"):
-        raise ValueError(f"Unknown handle kind in RunSpec: {kind!r}")
+        raise IntegrityError(f"Unknown handle kind in RunSpec: {kind!r}")
     inner = _strip_annotated(tp)
     origin = get_origin(inner) or inner
     if inner not in (Any, object):
@@ -402,11 +451,17 @@ def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any
     ref_raw = node.get("ref")
     if not isinstance(ref_raw, Mapping):
         raise IntegrityError(f"Handle ref must be a mapping, got {type(ref_raw).__name__}")
-    ref = ArtifactRef.from_dict(ref_raw)
+    try:
+        ref = ArtifactRef.from_dict(ref_raw)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise IntegrityError(f"Invalid handle ref in RunSpec: {exc}") from exc
     fname_raw = node.get("filename")
     if not isinstance(fname_raw, str):
         raise IntegrityError(f"Handle filename must be str, got {type(fname_raw).__name__}")
-    fname = validate_filename(fname_raw)
+    try:
+        fname = validate_filename(fname_raw)
+    except ValueError as exc:
+        raise IntegrityError(f"Invalid handle filename in RunSpec: {exc}") from exc
     meta_t = get_args(inner)[0] if (origin in (File, Dir) and get_args(inner)) else Any
     raw_meta = node.get("meta")
     meta = None if raw_meta is None else _decode_spec_value(raw_meta, meta_t)
@@ -417,15 +472,142 @@ def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any
     )
 
 
+def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any:
+    wtype = node.get(_WIRE_TYPE_KEY)
+    if not isinstance(wtype, str):
+        raise IntegrityError("RunSpec JSON object missing string '__work_type__' tag")
+
+    if wtype == "handle":
+        return _decode_handle_node(node, inner)
+
+    if wtype == "model":
+        m_name = node.get("name")
+        if not isinstance(m_name, str) or not m_name:
+            raise IntegrityError(f"Invalid ModelRef name in RunSpec: {m_name!r}")
+        if inner not in (Any, object, ModelRef):
+            raise TypeError(f"Expected {inner!r}, got RunSpec ModelRef")
+        return ModelRef(name=m_name)
+
+    if wtype == "decimal":
+        raw_val = node.get("value")
+        if not isinstance(raw_val, str):
+            raise IntegrityError(f"RunSpec decimal value must be str, got {type(raw_val).__name__}")
+        try:
+            dval = Decimal(raw_val)
+        except InvalidOperation as exc:
+            raise IntegrityError(f"Invalid Decimal value in RunSpec: {raw_val!r}") from exc
+        if dval.is_nan() or dval.is_infinite():
+            raise IntegrityError(f"Non-finite Decimal not allowed in RunSpec: {raw_val!r}")
+        if inner not in (Any, object, Decimal):
+            raise TypeError(f"Expected {inner!r}, got RunSpec Decimal")
+        return dval
+
+    if wtype == "path":
+        raw_val = node.get("value")
+        if not isinstance(raw_val, str):
+            raise IntegrityError(f"RunSpec path value must be str, got {type(raw_val).__name__}")
+        if inner in (Any, object, Path):
+            return Path(raw_val)
+        if isinstance(inner, type) and issubclass(inner, PurePath):
+            return inner(raw_val)
+        raise TypeError(f"Expected {inner!r}, got RunSpec Path")
+
+    if wtype == "enum":
+        raw_name = node.get("name")
+        if not isinstance(raw_name, str) or not raw_name or "value" not in node:
+            raise IntegrityError(f"Malformed RunSpec enum object: {node!r}")
+        if isinstance(inner, type) and issubclass(inner, Enum):
+            member = inner.__members__.get(raw_name)
+            if member is None:
+                raise ValueError(f"{raw_name!r} is not a member of {inner.__name__}")
+            dec_val = _decode_spec_value(node["value"], type(member.value))
+            if not _values_equal_strict(dec_val, member.value):
+                raise ValueError(
+                    f"Enum {inner.__name__}.{raw_name} value mismatch: "
+                    f"expected {member.value!r}, got {dec_val!r}"
+                )
+            return member
+        if origin is Literal:
+            for cand in get_args(inner):
+                if isinstance(cand, Enum) and cand.name == raw_name:
+                    try:
+                        dec_val = _decode_spec_value(node["value"], type(cand.value))
+                    except (TypeError, ValueError):
+                        continue
+                    if _values_equal_strict(dec_val, cand.value):
+                        return cand
+            raise ValueError(f"Enum {raw_name!r} not in {inner!r}")
+        raise TypeError(f"Expected {inner!r}, got RunSpec enum {raw_name!r}")
+
+    if wtype == "tuple":
+        raw_items = node.get("items")
+        if not isinstance(raw_items, list):
+            raise IntegrityError(
+                f"RunSpec tuple items must be list, got {type(raw_items).__name__}"
+            )
+        if inner in (Any, object, tuple):
+            return tuple(_decode_spec_value(x, Any) for x in raw_items)
+        if origin is tuple:
+            return _decode_seq(inner, raw_items, lambda t, x: _decode_spec_value(x, t), strict=True)
+        if origin is Sequence:
+            elem_t = get_args(inner)[0] if get_args(inner) else Any
+            return tuple(_decode_spec_value(x, elem_t) for x in raw_items)
+        raise TypeError(f"Expected {inner!r}, got RunSpec tuple")
+
+    if wtype == "mapping":
+        raw_entries = node.get("entries")
+        if not isinstance(raw_entries, list):
+            raise IntegrityError(
+                f"RunSpec mapping entries must be list, got {type(raw_entries).__name__}"
+            )
+        if inner in (Any, object, dict, Mapping):
+            k_t: Any = Any
+            v_t: Any = Any
+        elif origin in (dict, Mapping):
+            t_args = get_args(inner)
+            k_t, v_t = t_args if len(t_args) == 2 else (Any, Any)
+        else:
+            raise TypeError(f"Expected {inner!r}, got RunSpec mapping")
+        out: dict[Any, Any] = {}
+        for pair in raw_entries:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise IntegrityError("RunSpec mapping entry must be a 2-element [key, value] list")
+            dk = _decode_spec_value(pair[0], k_t)
+            if dk in out:
+                raise ValueError(f"Duplicate decoded mapping key in RunSpec: {dk!r}")
+            out[dk] = _decode_spec_value(pair[1], v_t)
+        return out
+
+    if wtype == "dataclass":
+        raw_fields = node.get("fields")
+        if not isinstance(raw_fields, Mapping):
+            raise IntegrityError(
+                f"RunSpec dataclass fields must be mapping, got {type(raw_fields).__name__}"
+            )
+        if (
+            isinstance(inner, type)
+            and dataclasses.is_dataclass(inner)
+            and inner not in (File, Dir, ModelRef)
+        ):
+            return _decode_dc(inner, raw_fields, lambda t, x: _decode_spec_value(x, t), strict=True)
+        raise TypeError(f"Expected {inner!r}, got RunSpec dataclass")
+
+    raise IntegrityError(f"Unknown RunSpec wire type: {wtype!r}")
+
+
 def _decode_spec_value(node: Any, tp: Any = Any) -> Any:
-    """Strictly decode RunSpec JSON values into typed handles, `.meta`, dataclasses, and scalars."""
+    """Strictly decode self-describing RunSpec JSON values into exact annotated Python types."""
     inner = _strip_annotated(tp)
     origin = get_origin(inner)
 
     if origin in (Union, types.UnionType):
         arms = get_args(inner)
         if node is None:
-            if type(None) in arms:
+            if type(None) in arms or any(
+                get_origin(_strip_annotated(a)) is Literal
+                and None in get_args(_strip_annotated(a))
+                for a in arms
+            ):
                 return None
             raise TypeError(f"Expected {inner!r}, got None")
         for arm in arms:
@@ -442,57 +624,12 @@ def _decode_spec_value(node: Any, tp: Any = Any) -> Any:
             return None
         raise TypeError(f"Expected None, got {type(node).__name__}")
     if node is None:
-        if inner in (Any, object):
+        if inner in (Any, object) or (origin is Literal and None in get_args(inner)):
             return None
         raise TypeError(f"Expected {inner!r}, got None")
 
-    if origin is Literal:
-        allowed = get_args(inner)
-        for cand in allowed:
-            if type(node) is type(cand) and node == cand:
-                return node
-        raise ValueError(f"Expected one of {allowed!r}, got {node!r}")
-
     if isinstance(node, Mapping):
-        if "__handle__" in node:
-            return _decode_handle_node(node, inner)
-        if len(node) == 1 and "__model__" in node:
-            if inner not in (Any, object, ModelRef):
-                raise TypeError(f"Expected {inner!r}, got RunSpec ModelRef")
-            m_name = node["__model__"]
-            if not isinstance(m_name, str) or not m_name:
-                raise IntegrityError(f"Invalid ModelRef name in RunSpec: {m_name!r}")
-            return ModelRef(name=m_name)
-        if len(node) == 1 and "__tuple__" in node:
-            raw_items = node["__tuple__"]
-            if not isinstance(raw_items, list):
-                raise IntegrityError(
-                    f"__tuple__ payload must be list, got {type(raw_items).__name__}"
-                )
-            if inner in (Any, object, tuple):
-                return tuple(_decode_spec_value(x, Any) for x in raw_items)
-            if origin is tuple:
-                return _decode_seq(
-                    inner, raw_items, lambda t, x: _decode_spec_value(x, t), strict=True
-                )
-            if origin is Sequence:
-                elem_t = get_args(inner)[0] if get_args(inner) else Any
-                return tuple(_decode_spec_value(x, elem_t) for x in raw_items)
-            raise TypeError(f"Expected {inner!r}, got tuple")
-        if inner in (File, Dir, ModelRef) or origin in (File, Dir):
-            raise TypeError(f"Expected {inner!r}, got plain dict")
-        if isinstance(inner, type) and dataclasses.is_dataclass(inner):
-            return _decode_dc(inner, node, lambda t, x: _decode_spec_value(x, t), strict=True)
-        if inner in (Any, object, dict, Mapping):
-            return {str(k): _decode_spec_value(v, Any) for k, v in node.items()}
-        if origin in (dict, Mapping):
-            t_args = get_args(inner)
-            k_t, v_t = t_args if len(t_args) == 2 else (Any, Any)
-            return {
-                _decode_mapping_key(k, k_t): _decode_spec_value(v, v_t)
-                for k, v in node.items()
-            }
-        raise TypeError(f"Expected {inner!r}, got dict")
+        return _decode_tagged_node(node, inner, origin)
 
     if isinstance(node, list):
         if inner in (Any, object, list, Sequence):
@@ -501,7 +638,16 @@ def _decode_spec_value(node: Any, tp: Any = Any) -> Any:
             return _decode_seq(inner, node, lambda t, x: _decode_spec_value(x, t), strict=True)
         raise TypeError(f"Expected {inner!r}, got list")
 
+    if origin is Literal:
+        allowed = get_args(inner)
+        for cand in allowed:
+            if type(node) is type(cand) and node == cand:
+                return node
+        raise ValueError(f"Expected one of {allowed!r}, got {node!r}")
+
     if inner in (Any, object):
+        if isinstance(node, float) and (math.isnan(node) or math.isinf(node)):
+            raise IntegrityError(f"Non-finite float not allowed in RunSpec: {node!r}")
         if isinstance(node, bool | int | float | str):
             return node
         raise TypeError(f"Unsupported RunSpec scalar type: {type(node).__name__}")
@@ -514,35 +660,18 @@ def _decode_spec_value(node: Any, tp: Any = Any) -> Any:
             return node
         raise TypeError(f"Expected int, got {type(node).__name__}")
     if inner is float:
-        if isinstance(node, int | float) and not isinstance(node, bool):
-            fval = float(node)
-            if math.isnan(fval) or math.isinf(fval):
-                raise ValueError(f"Non-finite float not allowed in RunSpec: {node!r}")
-            return fval
+        # Preserve `int` as `int` (PEP 484) so ActionKey / canonicalize_param stays identical!
+        if isinstance(node, int) and not isinstance(node, bool):
+            return node
+        if isinstance(node, float):
+            if math.isnan(node) or math.isinf(node):
+                raise IntegrityError(f"Non-finite float not allowed in RunSpec: {node!r}")
+            return node
         raise TypeError(f"Expected float, got {type(node).__name__}")
     if inner is str:
         if isinstance(node, str):
             return node
         raise TypeError(f"Expected str, got {type(node).__name__}")
-    if inner is Decimal:
-        if isinstance(node, str) or (isinstance(node, int | float) and not isinstance(node, bool)):
-            try:
-                dval = Decimal(str(node))
-            except InvalidOperation as exc:
-                raise ValueError(f"Invalid Decimal value in RunSpec: {node!r}") from exc
-            if dval.is_nan() or dval.is_infinite():
-                raise ValueError(f"Non-finite Decimal not allowed in RunSpec: {node!r}")
-            return dval
-        raise TypeError(f"Expected Decimal-compatible scalar, got {type(node).__name__}")
-    if inner is Path:
-        if isinstance(node, str):
-            return Path(node)
-        raise TypeError(f"Expected str for Path, got {type(node).__name__}")
-    if isinstance(inner, type) and issubclass(inner, Enum):
-        for member in inner:
-            if type(member.value) is type(node) and member.value == node:
-                return member
-        raise ValueError(f"{node!r} is not a valid {inner.__name__}")
     raise TypeError(f"Cannot decode RunSpec value {node!r} ({type(node).__name__}) as {inner!r}")
 
 

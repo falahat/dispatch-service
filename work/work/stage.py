@@ -299,13 +299,14 @@ def _walk_transform(
     if isinstance(val, dict):
         return {k: _walk_transform(v, f"{prefix}__{k}", on_leaf) for k, v in val.items()}
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
-        return dataclasses.replace(
-            val,
-            **{
-                f.name: _walk_transform(getattr(val, f.name), f"{prefix}__{f.name}", on_leaf)
-                for f in dataclasses.fields(val)
-            },
-        )
+        changes = {
+            f.name: _walk_transform(getattr(val, f.name), f"{prefix}__{f.name}", on_leaf)
+            for f in dataclasses.fields(val)
+            if f.init
+        }
+        if all(changes[k] is getattr(val, k) for k in changes):
+            return val
+        return dataclasses.replace(val, **changes)
     return val
 
 

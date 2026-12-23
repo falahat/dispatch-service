@@ -10,9 +10,9 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
@@ -55,11 +55,16 @@ from work import (
     validate_git_revision,
     validate_target_ref,
 )
-from work.cloudrun import _decode_spec_value, _encode_spec_value, _win_to_wsl_path
+from work.cloudrun import (
+    _decode_spec_value,
+    _encode_spec_value,
+    _values_equal_strict,
+    _win_to_wsl_path,
+)
 from work.config import git_revision_matches
 from work.executor import ensure_clean_or_warn
 from work.gcs import is_gcs_not_found, validate_identity, validate_run_id
-from work.hashing import sha256_bytes
+from work.hashing import canonicalize_param, sha256_bytes
 from work.overlay import _assert_no_symlink_inside, _git_dirty_paths, resolve_git_toplevel
 from work.store import normalize_ref_uri
 from work.types import _GPU_SPEC_RE, validate_digest, validate_filename
@@ -1115,11 +1120,15 @@ def test_review_issue3_dataclass_handles_meta_optional_and_bad_handle_kind(tmp_p
     with pytest.raises(TypeError, match="Unexpected File handle"):
         _encode_spec_value(File.from_path(f1), cas, allow_handles=False)
 
-    # Malformed `__handle__` kind raises clean ValueError (no KeyError('__handle') typo!).
-    with pytest.raises(ValueError, match="Unknown handle kind in RunSpec: 'bogus'"):
+    # Malformed handle kind raises IntegrityError (no KeyError('__handle') typo!).
+    with pytest.raises(IntegrityError, match="Unknown handle kind in RunSpec: 'bogus'"):
         _decode_spec_value(
-            {"__handle__": "bogus", "ref": {"digest": sha256_bytes(b"x"), "size_bytes": 1},
-             "filename": "a.txt"}
+            {
+                "__work_type__": "handle",
+                "kind": "bogus",
+                "ref": {"digest": sha256_bytes(b"x"), "size_bytes": 1},
+                "filename": "a.txt",
+            }
         )
 
     sys.path.insert(0, str(repo))
@@ -1804,7 +1813,8 @@ def test_round3_bug4_no_silent_fallbacks_in_exec_spec_and_run_spec_from_dict(
         target_ref="crdemo.s3:finish",
         inputs={
             "prev": {
-                "__handle__": "file",
+                "__work_type__": "handle",
+                "kind": "file",
                 "ref": blob_ref.to_dict(),
                 "filename": "in.bin",
                 "meta": None,
@@ -1849,16 +1859,36 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
     d_ref = ArtifactRef(
         sha256_bytes(b"d"), 1, "manifest", "application/vnd.dispatch.manifest+json"
     ).to_dict()
-    file_node = {"__handle__": "file", "ref": f_ref, "filename": "a.bin", "meta": {"fps": 60}}
-    dir_node = {"__handle__": "dir", "ref": d_ref, "filename": "frames", "meta": {"tag": "ok"}}
+    file_node = {
+        "__work_type__": "handle",
+        "kind": "file",
+        "ref": f_ref,
+        "filename": "a.bin",
+        "meta": {"__work_type__": "dataclass", "fields": {"fps": 60}},
+    }
+    dir_node = {
+        "__work_type__": "handle",
+        "kind": "dir",
+        "ref": d_ref,
+        "filename": "frames",
+        "meta": {"__work_type__": "dataclass", "fields": {"tag": "ok"}},
+    }
+    tuple_node = {"__work_type__": "tuple", "items": [1, 2]}
+    map_node = {"__work_type__": "mapping", "entries": [["unknown", 1]]}
 
-    # 1. Union dispatch runs FIRST for handles, tuples/lists, dicts, scalars, and None.
+    # 1. Union dispatch runs FIRST for handles, tuples/lists, mappings, scalars, and None.
     dec_f = _decode_spec_value(file_node, File[MetaA] | Dir[MetaB])
     assert isinstance(dec_f, File) and dec_f.meta == MetaA(fps=60)
     dec_d = _decode_spec_value(dir_node, File[MetaA] | Dir[MetaB])
     assert isinstance(dec_d, Dir) and dec_d.meta == MetaB(tag="ok")
     dec_f2 = _decode_spec_value(
-        {"__handle__": "file", "ref": f_ref, "filename": "a.bin", "meta": {"tag": "b"}},
+        {
+            "__work_type__": "handle",
+            "kind": "file",
+            "ref": f_ref,
+            "filename": "a.bin",
+            "meta": {"__work_type__": "dataclass", "fields": {"tag": "b"}},
+        },
         File[MetaA] | File[MetaB],
     )
     assert isinstance(dec_f2, File) and dec_f2.meta == MetaB(tag="b")
@@ -1869,7 +1899,7 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
         _decode_spec_value(None, int | str)
     with pytest.raises(TypeError):
         _decode_spec_value(True, int | str)
-    assert _decode_spec_value({"__tuple__": [1, 2]}, tuple[int, int] | list[str]) == (1, 2)
+    assert _decode_spec_value(tuple_node, tuple[int, int] | list[str]) == (1, 2)
     assert _decode_spec_value(["x"], tuple[int, int] | list[str]) == ["x"]
     with pytest.raises(TypeError):
         _decode_spec_value([1, 2], tuple[int, int] | list[str])
@@ -1884,33 +1914,38 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
             _decode_spec_value(file_node, bad_t)
     with pytest.raises(TypeError):
         _decode_spec_value(file_node, File[None])
-    assert isinstance(_decode_spec_value(file_node, Any), File)
     for handle_t in (File[None], Dir[None], File, ModelRef):
         with pytest.raises(TypeError):
+            _decode_spec_value(map_node, handle_t)
+        with pytest.raises(IntegrityError):
             _decode_spec_value({"filename": "x"}, handle_t)
 
-    # 3. No silent untyped dict/list/__tuple__ fallback for concrete non-matching types.
+    # 3. No silent untyped mapping/list/tuple fallback for concrete non-matching types.
     concrete_types: tuple[Any, ...] = (int, str, Path, Mode, Level, File[None], MetaA)
     for concrete_t in concrete_types:
         with pytest.raises((TypeError, ValueError)):
-            _decode_spec_value({"unknown": 1}, concrete_t)
+            _decode_spec_value(map_node, concrete_t)
         with pytest.raises(TypeError):
             _decode_spec_value([1, 2], concrete_t)
         with pytest.raises(TypeError):
-            _decode_spec_value({"__tuple__": [1, 2]}, concrete_t)
+            _decode_spec_value(tuple_node, concrete_t)
     with pytest.raises(TypeError):
-        _decode_spec_value({"__tuple__": [1, 2]}, list[int])
+        _decode_spec_value(tuple_node, list[int])
     with pytest.raises(TypeError):
         _decode_spec_value([1, 2], tuple[int, int])
-    assert _decode_spec_value({"k": 1}, Any) == {"k": 1}
+    assert _decode_spec_value({"__work_type__": "mapping", "entries": [["k", 1]]}, Any) == {"k": 1}
     assert _decode_spec_value([1, 2], Any) == [1, 2]
-    assert _decode_spec_value({"__tuple__": [1, 2]}, Any) == (1, 2)
+    assert _decode_spec_value(tuple_node, Any) == (1, 2)
 
     # 4. Strict primitive scalar validation (bool != int/float/Decimal/Literal[1]/IntEnum).
     for bad_val, target_t in (
         (True, int),
         (False, float),
         (True, Decimal),
+        ("1.25", Decimal),
+        ("a/b", Path),
+        ("fast", Mode),
+        (1, Level),
         (True, Literal[1]),
         (True, Level),
         ("42", int),
@@ -1925,13 +1960,26 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
 
     assert _decode_spec_value(True, bool) is True
     assert _decode_spec_value(7, int) == 7
-    assert _decode_spec_value(7, float) == 7.0
-    assert _decode_spec_value("1.25", Decimal) == Decimal("1.25")
-    assert _decode_spec_value("a/b", Path) == Path("a/b")
-    assert _decode_spec_value("fast", Mode) is Mode.FAST
-    assert _decode_spec_value(1, Level) is Level.ONE
+    dec_int_for_float = _decode_spec_value(7, float)
+    assert type(dec_int_for_float) is int and dec_int_for_float == 7
+    dec_float = _decode_spec_value(7.5, float)
+    assert type(dec_float) is float and dec_float == 7.5
+    assert _decode_spec_value(
+        {"__work_type__": "decimal", "value": "1.25"}, Decimal
+    ) == Decimal("1.25")
+    assert _decode_spec_value({"__work_type__": "path", "value": "a/b"}, Path) == Path("a/b")
+    assert (
+        _decode_spec_value({"__work_type__": "enum", "name": "FAST", "value": "fast"}, Mode)
+        is Mode.FAST
+    )
+    assert (
+        _decode_spec_value({"__work_type__": "enum", "name": "ONE", "value": 1}, Level)
+        is Level.ONE
+    )
     assert _decode_spec_value("fast", Literal["fast", "slow"]) == "fast"
-    assert _decode_spec_value({"a": 1}, dict[str, int]) == {"a": 1}
+    assert _decode_spec_value(
+        {"__work_type__": "mapping", "entries": [["a", 1]]}, dict[str, int]
+    ) == {"a": 1}
 
 
 def test_round4_bug2_abbreviated_and_uppercase_image_revision_matching(tmp_path: Path) -> None:
@@ -2018,7 +2066,13 @@ def test_round4_bug4_exec_spec_evicts_overlay_modules_before_rmtree(tmp_path: Pa
     s3_file.write_text(orig_src, encoding="utf-8")
 
     in_ref = cas.put_bytes(b"hello")
-    in_node = {"__handle__": "file", "ref": in_ref.to_dict(), "filename": "in.bin", "meta": None}
+    in_node = {
+        "__work_type__": "handle",
+        "kind": "file",
+        "ref": in_ref.to_dict(),
+        "filename": "in.bin",
+        "meta": None,
+    }
     dirty_spec = RunSpec(
         run_id="r4b4dirty", target_ref="crdemo.s3:finish", inputs={"prev": in_node}, params={},
         dirty=True, dirty_bundle_ref=bundle_ref, dirty_deleted_paths=deleted,
@@ -2104,4 +2158,250 @@ def test_round4_bug5_execute_target_uses_cas_client_run_object(
         sys.path.remove(str(repo))
         for name in list(sys.modules):
             if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_round5_self_describing_codec_exact_types_unions_mappings_and_init_false(
+    tmp_path: Path,
+) -> None:
+    class StdMode(Enum):
+        FAST = "fast"
+        SLOW = "slow"
+
+    class MyStrMode(StrEnum):
+        HIGH = "high"
+
+    class MyIntLevel(IntEnum):
+        ONE = 1
+        TWO = 2
+
+    @dataclass
+    class DerivedRect:
+        width: int
+        height: int
+        area: int = field(init=False)
+
+        def __post_init__(self) -> None:
+            self.area = self.width * self.height
+
+    gcs = FsGcsTransport(tmp_path / "gcs_r5u")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    f_path = tmp_path / "sample.bin"
+    f_path.write_bytes(b"payload")
+
+    def _roundtrip(val: Any, tp: Any) -> Any:
+        wire = json.loads(json.dumps(_encode_spec_value(val, cas, allow_handles=True)))
+        return _decode_spec_value(wire, tp)
+
+    # 1. Exact runtime type + canonicalize_param parity across Unions, floats/ints, Decimals,
+    #    Paths, Enums, tuples/lists, typed mappings, spoof-key dicts, and init=False dataclasses!
+    cases: list[tuple[Any, Any]] = [
+        (2, float),
+        (2, float | int),
+        (2, int | float),
+        (2.0, float),
+        (2.0, float | int),
+        (2.0, int | float),
+        (Decimal("0.00"), Decimal),
+        (Decimal("0.00"), str | Decimal),
+        (Decimal("0.00"), Decimal | str),
+        ("0.00", str | Decimal),
+        ("0.00", Decimal | str),
+        (Path("clips/dec16.mp4"), Path),
+        (Path("clips/dec16.mp4"), str | Path),
+        (Path("clips/dec16.mp4"), Path | str),
+        ("clips/dec16.mp4", str | Path),
+        ("clips/dec16.mp4", Path | str),
+        (StdMode.FAST, StdMode),
+        (StdMode.FAST, str | StdMode),
+        (StdMode.FAST, StdMode | str),
+        (StdMode.FAST, Literal[StdMode.FAST]),
+        (MyStrMode.HIGH, str | MyStrMode),
+        (MyStrMode.HIGH, MyStrMode | str),
+        ("high", str | MyStrMode),
+        ("high", MyStrMode | str),
+        (MyIntLevel.ONE, int | MyIntLevel),
+        (MyIntLevel.ONE, MyIntLevel | int),
+        (1, int | MyIntLevel),
+        (1, MyIntLevel | int),
+        ([1, 2], list[int] | tuple[int, ...]),
+        ([1, 2], tuple[int, ...] | list[int]),
+        ((1, 2), list[int] | tuple[int, ...]),
+        ((1, 2), tuple[int, ...] | list[int]),
+        ({StdMode.FAST: 10, StdMode.SLOW: 20}, dict[StdMode, int]),
+        ({MyStrMode.HIGH: 99}, dict[MyStrMode, int]),
+        ({MyIntLevel.ONE: "one", MyIntLevel.TWO: "two"}, dict[MyIntLevel, str]),
+        ({1: "one", 2: "two"}, dict[Literal[1, 2], str]),
+        ({(1, 2): "pt"}, dict[tuple[int, int], str]),
+        ({1: "num", "1": "text"}, dict[int | str, str]),
+        (
+            {"__work_type__": "handle", "kind": "file", "filename": "spoof.txt"},
+            dict[str, Any] | File[None],
+        ),
+        (
+            {"__work_type__": "handle", "kind": "file", "filename": "spoof.txt"},
+            File[None] | dict[str, Any],
+        ),
+        (DerivedRect(width=3, height=4), DerivedRect),
+        (DerivedRect(width=3, height=4), dict[str, int] | DerivedRect),
+    ]
+    for orig, tp in cases:
+        dec = _roundtrip(orig, tp)
+        assert type(dec) is type(orig), (orig, tp, dec)
+        assert _values_equal_strict(dec, orig), (orig, tp, dec)
+        assert canonicalize_param(dec) == canonicalize_param(orig), (orig, tp, dec)
+
+    # Decimal("0.00") preserves exact string representation as well as canonicalize_param("0.0").
+    dec_zero = _roundtrip(Decimal("0.00"), str | Decimal)
+    assert str(dec_zero) == "0.00" and canonicalize_param(dec_zero) == "0.0"
+
+    # File[DerivedRect] round-trips .meta with init=False field recomputed!
+    fh = File.from_path(f_path, meta=DerivedRect(width=5, height=6))
+    dec_fh = _roundtrip(fh, dict[str, Any] | File[DerivedRect])
+    assert isinstance(dec_fh, File)
+    assert isinstance(dec_fh.meta, DerivedRect) and dec_fh.meta.area == 30
+
+    # Mutated init=False field MUST fail loud at encode time (preventing silent ActionKey drift)!
+    mutated = DerivedRect(width=3, height=4)
+    mutated.area = 999
+    with pytest.raises(ValueError, match="init=False field 'area'"):
+        _encode_spec_value(mutated, cas, allow_handles=False)
+
+    # Duplicate decoded mapping keys MUST fail closed!
+    with pytest.raises(ValueError, match="Duplicate decoded mapping key"):
+        _decode_spec_value(
+            {"__work_type__": "mapping", "entries": [[1, "a"], [1, "b"]]},
+            dict[int, str],
+        )
+
+    # Untagged JSON dict on wire MUST raise IntegrityError even inside a Union!
+    with pytest.raises(IntegrityError, match="__work_type__"):
+        _decode_spec_value({"a": 1}, dict[str, int] | int)
+
+
+def test_round5_end_to_end_action_key_cache_hit_parity(tmp_path: Path) -> None:
+    repo = tmp_path / "r5_e2e"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    pkg = repo / "r5demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass, field\n"
+        "from decimal import Decimal\n"
+        "from enum import Enum\n"
+        "import work\n"
+        "from work import File, stage\n"
+        "class Mode(Enum):\n"
+        "    FAST = 'fast'\n"
+        "@dataclass\n"
+        "class DerivedCfg:\n"
+        "    width: int\n"
+        "    height: int\n"
+        "    area: int = field(init=False)\n"
+        "    def __post_init__(self) -> None:\n"
+        "        self.area = self.width * self.height\n"
+        "@stage(gpu='6g')\n"
+        "def scale_float(raw: File[None], scale: float = 1.0) -> File[None]:\n"
+        "    out = work.output_dir() / 'out.txt'\n"
+        "    out.write_text(f'{type(scale).__name__}:{scale}', encoding='utf-8')\n"
+        "    return File.from_path(out)\n"
+        "@stage(gpu='6g')\n"
+        "def scale_union(raw: File[None], scale: float | int = 1.0) -> File[None]:\n"
+        "    out = work.output_dir() / 'out.txt'\n"
+        "    out.write_text(f'{type(scale).__name__}:{scale}', encoding='utf-8')\n"
+        "    return File.from_path(out)\n"
+        "@stage(gpu='6g')\n"
+        "def rich_stage(\n"
+        "    raw: File[DerivedCfg],\n"
+        "    amount: str | Decimal,\n"
+        "    cfg: DerivedCfg,\n"
+        "    weights: dict[Mode, int],\n"
+        ") -> File[None]:\n"
+        "    assert type(amount) is Decimal\n"
+        "    assert isinstance(cfg, DerivedCfg) and cfg.area == cfg.width * cfg.height\n"
+        "    assert isinstance(raw.meta, DerivedCfg) and raw.meta.area == 12\n"
+        "    assert weights[Mode.FAST] == 7\n"
+        "    out = work.output_dir() / 'rich.txt'\n"
+        "    out.write_text(f'{amount}|{cfg.area}|{weights[Mode.FAST]}', encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    gcs = FsGcsTransport(tmp_path / "gcs_r5")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    bw = _make_target("cloudrun-blackwell")
+    sim_jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "r5_cas", app_src=repo)
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("r5demo",))},
+        targets={bw.name: bw},
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"clip")
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("r5demo.stages")
+        ex = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("10.00"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+
+        # 1. int `scale=2` passed to `scale: float` -> container writes exact matching ActionKey!
+        o1 = ex.execute_target(
+            "r5demo.stages:scale_float", mod.scale_float, {"raw": File.from_path(src), "scale": 2}
+        )
+        assert o1.cached is False and len(sim_jobs.starts) == 1
+        assert cas.get_bytes(o1.result.outputs[0].ref.digest) == b"int:2"
+        hit1, _ = ex.check_stage_cache(
+            mod.scale_float, (), {"raw": File.from_path(src), "scale": 2}
+        )
+        assert hit1 is not None
+        o1_again = ex.execute_target(
+            "r5demo.stages:scale_float", mod.scale_float, {"raw": File.from_path(src), "scale": 2}
+        )
+        assert o1_again.cached is True and len(sim_jobs.starts) == 1
+
+        # 2. CLI `--param scale=2` for `scale: float | int` -> exact ActionKey HIT on second run!
+        ns = cli.build_parser().parse_args(
+            [
+                "run", "r5demo.stages:scale_union", "--target", "cloudrun-blackwell",
+                "--budget", "2.00", "--input", f"raw={src}", "--param", "scale=2",
+            ]
+        )
+        with cli._open_local_store(str(tmp_path / "local_cas")) as lstore:
+            cli_kw = cli._parse_call_kwargs(ns, lstore, mod.scale_union, stage_local_paths=False)
+        assert type(cli_kw["scale"]) is int and cli_kw["scale"] == 2
+        o2 = ex.execute_target("r5demo.stages:scale_union", mod.scale_union, cli_kw)
+        assert o2.cached is False and len(sim_jobs.starts) == 2
+        assert cas.get_bytes(o2.result.outputs[0].ref.digest) == b"int:2"
+        hit2, _ = ex.check_stage_cache(mod.scale_union, (), cli_kw)
+        assert hit2 is not None
+        o2_again = ex.execute_target("r5demo.stages:scale_union", mod.scale_union, cli_kw)
+        assert o2_again.cached is True and len(sim_jobs.starts) == 2
+
+        # 3. `Decimal("0.00")` in `str | Decimal` + init=False dataclass + Enum mapping keys!
+        rich_kw = {
+            "raw": File.from_path(src, meta=mod.DerivedCfg(width=3, height=4)),
+            "amount": Decimal("0.00"),
+            "cfg": mod.DerivedCfg(width=5, height=6),
+            "weights": {mod.Mode.FAST: 7},
+        }
+        o3 = ex.execute_target("r5demo.stages:rich_stage", mod.rich_stage, rich_kw)
+        assert o3.cached is False and len(sim_jobs.starts) == 3
+        assert cas.get_bytes(o3.result.outputs[0].ref.digest) == b"0.00|30|7"
+        hit3, _ = ex.check_stage_cache(mod.rich_stage, (), rich_kw)
+        assert hit3 is not None
+        o3_again = ex.execute_target("r5demo.stages:rich_stage", mod.rich_stage, rich_kw)
+        assert o3_again.cached is True and len(sim_jobs.starts) == 3
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "r5demo" or name.startswith("r5demo."):
                 del sys.modules[name]

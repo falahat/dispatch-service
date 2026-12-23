@@ -39,7 +39,9 @@ from .executor import (
     TargetSpec,
     _DigestOnlyStore,
     check_git_state,
+    compute_cost_usd,
     ensure_clean_or_warn,
+    probe_local_gpu_info,
     select_target,
     validate_clean_env,
 )
@@ -72,6 +74,7 @@ from .stage import (
     _safe_hints,
     _unwrap_opt,
     collect_output_handles,
+    extract_output_meta,
     extract_stage_inputs,
     reconstruct_stage_output,
     serialize_stage_output,
@@ -100,6 +103,7 @@ from .types import (
     NotMaterializedError,
     Provenance,
     Resources,
+    StageRunRecord,
     SubmittedJob,
     validate_filename,
 )
@@ -127,6 +131,8 @@ __all__ = [
     "execute_run_spec",
     "extract_dirty_overlay",
     "pack_git_dirty_bundle",
+    "parse_telemetry_run",
+    "sync_telemetry_from_target",
     "validate_target_ref",
 ]
 
@@ -844,11 +850,21 @@ class RunSpec:
     target_name: str = "cloudrun"
     env_name: str = ""
     default_env_name: str = ""
+    cost_usd_per_hour: str = "0.00"
+    git_sha: str = ""
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
         validate_target_ref(self.target_ref)
         validate_identity(self.identity_hex)
+        try:
+            rate = Decimal(self.cost_usd_per_hour)
+        except InvalidOperation as exc:
+            raise ValueError(
+                f"Invalid RunSpec.cost_usd_per_hour: {self.cost_usd_per_hour!r}"
+            ) from exc
+        if rate.is_nan() or rate.is_infinite() or rate < _ZERO:
+            raise ValueError(f"Invalid RunSpec.cost_usd_per_hour: {self.cost_usd_per_hour!r}")
         if not self.result_relpath:
             object.__setattr__(self, "result_relpath", f"runs/{self.run_id}/result.json")
         check_manifest_relpath(self.result_relpath)
@@ -873,6 +889,8 @@ class RunSpec:
             "target_name": self.target_name,
             "env_name": self.env_name,
             "default_env_name": self.default_env_name,
+            "cost_usd_per_hour": self.cost_usd_per_hour,
+            "git_sha": self.git_sha,
         }
 
     @classmethod
@@ -920,9 +938,20 @@ class RunSpec:
         t_name_raw = data.get("target_name", "cloudrun")
         env_name_raw = data.get("env_name", "")
         def_env_raw = data.get("default_env_name", "")
+        rate_raw = data.get("cost_usd_per_hour", "0.00")
+        sha_raw = data.get("git_sha", "")
         if not all(
             isinstance(x, str)
-            for x in (env_key_raw, ident_raw, res_rel_raw, t_name_raw, env_name_raw, def_env_raw)
+            for x in (
+                env_key_raw,
+                ident_raw,
+                res_rel_raw,
+                t_name_raw,
+                env_name_raw,
+                def_env_raw,
+                rate_raw,
+                sha_raw,
+            )
         ):
             raise IntegrityError("RunSpec string metadata fields must be str")
         return cls(
@@ -939,6 +968,8 @@ class RunSpec:
             target_name=t_name_raw,
             env_name=env_name_raw,
             default_env_name=def_env_raw,
+            cost_usd_per_hour=rate_raw,
+            git_sha=sha_raw,
         )
 
 
@@ -988,6 +1019,7 @@ class RunResult:
     stage_meta: dict[str, Any] = field(default_factory=dict)
     provenance: dict[str, Any] = field(default_factory=dict)
     error: str = ""
+    stage_runs: tuple[StageRunRecord, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -999,6 +1031,7 @@ class RunResult:
             "stage_meta": self.stage_meta,
             "provenance": self.provenance,
             "error": self.error,
+            "stage_runs": [r.to_dict() for r in self.stage_runs],
         }
 
     @classmethod
@@ -1020,12 +1053,17 @@ class RunResult:
         so_raw = data.get("stage_outputs", {})
         sm_raw = data.get("stage_meta", {})
         prov_raw = data.get("provenance", {})
+        sr_raw = data.get("stage_runs", ())
         if (
             not isinstance(so_raw, Mapping)
             or not isinstance(sm_raw, Mapping)
             or not isinstance(prov_raw, Mapping)
         ):
             raise IntegrityError("RunResult stage_outputs/stage_meta/provenance must be mappings")
+        if isinstance(sr_raw, str | bytes) or not isinstance(sr_raw, Sequence):
+            raise IntegrityError(
+                f"RunResult.stage_runs must be a sequence, got {type(sr_raw).__name__}"
+            )
         return cls(
             run_id=str(data["run_id"]),
             status=status,
@@ -1034,6 +1072,7 @@ class RunResult:
             stage_meta=dict(sm_raw),
             provenance=dict(prov_raw),
             error=str(data.get("error", "")),
+            stage_runs=tuple(StageRunRecord.from_dict(r) for r in sr_raw),
         )
 
 
@@ -1111,6 +1150,7 @@ def execute_run_spec(
     with LocalStore(
         Path(cas_dir), backing_dir=eff_backing, identity_hex=spec.identity_hex, async_backing=True
     ) as store:
+        ex: LocalInProcExecutor | None = None
         try:
             eff_src = base_src
             if spec.dirty_bundle_ref is not None or spec.dirty_deleted_paths:
@@ -1177,6 +1217,9 @@ def execute_run_spec(
                 pinned_env=spec.env_name or None,
                 pinned_default_env=spec.default_env_name or None,
                 runner_node=spec.target_name,
+                run_id_prefix=spec.run_id,
+                git_sha=spec.git_sha or None,
+                cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
                 stderr=stderr or sys.stderr,
             )
             with use_executor(ex):
@@ -1209,6 +1252,7 @@ def execute_run_spec(
             res = RunResult(
                 run_id=spec.run_id, status="succeeded", outputs=out_artifacts,
                 stage_outputs=stage_outputs, stage_meta=stage_meta, provenance=prov_dict,
+                stage_runs=tuple(ex.recorded_stage_runs),
             )
             _write_atomic_bytes(
                 result_dest, (json.dumps(res.to_dict(), indent=2, sort_keys=True) + "\n").encode()
@@ -1220,7 +1264,10 @@ def execute_run_spec(
             except Exception:
                 pass
             failed = RunResult(
-                run_id=spec.run_id, status="failed", error=f"{type(exc).__name__}: {exc}"
+                run_id=spec.run_id,
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+                stage_runs=tuple(ex.recorded_stage_runs) if ex is not None else (),
             )
             try:
                 _write_atomic_bytes(
@@ -1244,6 +1291,138 @@ def execute_run_spec(
                 _evict_modules_under(overlay_dir)
             if overlay_created is not None:
                 safe_rmtree(overlay_created)
+
+
+def parse_telemetry_run(
+    raw: Any, *, expected_run_id: str | None = None
+) -> tuple[StageRunRecord, ...]:
+    """Strictly validate a durable `work_telemetry_run/v0` payload, raising `IntegrityError`."""
+    if not isinstance(raw, Mapping) or raw.get("kind") != "work_telemetry_run/v0":
+        kind = raw.get("kind") if isinstance(raw, Mapping) else type(raw).__name__
+        raise IntegrityError(f"Invalid telemetry run payload kind: {kind!r}")
+    rid = raw.get("run_id")
+    if not isinstance(rid, str) or not rid:
+        raise IntegrityError("Telemetry payload missing non-empty string 'run_id'")
+    try:
+        validate_run_id(rid)
+    except ValueError as exc:
+        raise IntegrityError(f"Invalid telemetry run_id: {exc}") from exc
+    if expected_run_id is not None and rid != expected_run_id:
+        raise IntegrityError(
+            f"Telemetry run_id mismatch: expected {expected_run_id!r}, got {rid!r}"
+        )
+    status_raw = raw.get("status")
+    if status_raw not in ("succeeded", "failed", "cancelled"):
+        raise IntegrityError(f"Invalid telemetry run status: {status_raw!r}")
+    sr_raw = raw.get("stage_runs")
+    if isinstance(sr_raw, str | bytes) or not isinstance(sr_raw, Sequence):
+        raise IntegrityError("Telemetry payload requires a sequence 'stage_runs'")
+    records: list[StageRunRecord] = []
+    seen_seqs: set[int] = set()
+    for item in sr_raw:
+        rec = StageRunRecord.from_dict(item)
+        if rec.run_id != rid:
+            raise IntegrityError(
+                f"StageRunRecord.run_id {rec.run_id!r} != telemetry run_id {rid!r}"
+            )
+        if rec.seq in seen_seqs:
+            raise IntegrityError(
+                f"Duplicate stage_runs seq {rec.seq} in telemetry run {rid!r}"
+            )
+        seen_seqs.add(rec.seq)
+        records.append(rec)
+    if status_raw in ("failed", "cancelled") and not any(r.status == "error" for r in records):
+        op_raw = raw.get("op")
+        if op_raw is None or op_raw == "":
+            op_raw = raw.get("target_ref")
+        if not isinstance(op_raw, str) or not op_raw.strip():
+            raise IntegrityError(
+                "Telemetry failure payload requires non-empty string 'op' or 'target_ref'"
+            )
+        t_name = raw.get("target_name", "cloudrun")
+        if not isinstance(t_name, str) or not t_name.strip():
+            raise IntegrityError("Telemetry failure payload requires non-empty 'target_name'")
+        next_seq = max((r.seq for r in records), default=-1) + 1
+        records.append(
+            StageRunRecord.from_dict(
+                {
+                    "run_id": rid,
+                    "seq": next_seq,
+                    "ts_ms": raw.get("ts_ms", 0),
+                    "action_key": "",
+                    "op": op_raw.strip(),
+                    "status": "error",
+                    "runner_node": t_name.strip(),
+                    "wall_s": raw.get("wall_s", 0.0),
+                    "peak_rss_mb": None,
+                    "peak_vram_mb": None,
+                    "error_type": (
+                        "CloudRunCancelledError"
+                        if status_raw == "cancelled"
+                        else "CloudRunExecutionError"
+                    ),
+                    "error_message": raw.get("error", ""),
+                }
+            )
+        )
+    elif not records:
+        raise IntegrityError(f"Succeeded telemetry payload for {rid!r} has empty stage_runs")
+    return tuple(records)
+
+
+def sync_telemetry_from_target(cas_client: GcsCasClient, store: Store) -> int:
+    """Download & ingest unseen durable GCS telemetry runs into `store` (fail-loud on corrupt)."""
+    known = store.known_stage_run_ids()
+    inserted = 0
+    for rid in cas_client.list_telemetry_run_ids():
+        if rid in known:
+            continue
+        raw = cas_client.read_telemetry(rid)
+        if raw is None:
+            continue
+        records = parse_telemetry_run(raw, expected_run_id=rid)
+        inserted += store.record_stage_runs(records)
+    return inserted
+
+
+def _record_stage_cache_hit(
+    store: Store | None,
+    stage: Stage[Any, Any],
+    rec: ActionRecord,
+    val: Any,
+    *,
+    runner_node: str,
+    is_dirty: bool,
+    head_sha: str,
+    gpu_model: str | None = None,
+    cpu_count: int | None = None,
+) -> None:
+    if store is None:
+        return
+    store.record_stage_run(
+        StageRunRecord(
+            run_id=f"cache_{uuid.uuid4().hex[:16]}",
+            seq=0,
+            ts_ms=int(time.time() * 1000),
+            action_key=rec.action_key,
+            op=stage.op,
+            status="cached",
+            runner_node=runner_node,
+            gpu_model=(rec.provenance.gpu_model if gpu_model is None else gpu_model),
+            cpu_count=(rec.provenance.cpu_count if cpu_count is None else cpu_count),
+            wall_s=0.0,
+            cost_usd=0.0,
+            peak_rss_mb=None,
+            peak_vram_mb=None,
+            dirty=is_dirty,
+            git_sha=head_sha,
+            semantic_params=rec.semantic_params,
+            input_meta=rec.input_meta,
+            output_meta=extract_output_meta(val),
+            input_stats=rec.input_stats,
+            output_stats=rec.output_stats,
+        )
+    )
 
 
 class _GcsReadMaterializer:
@@ -1433,7 +1612,12 @@ class CloudRunPushExecutor:
         self.cas_client = (
             cas_client
             if cas_client is not None
-            else GcsCasClient(target.bucket, target.cas_prefix, project=target.project)
+            else GcsCasClient(
+                target.bucket,
+                target.cas_prefix,
+                telemetry_prefix=target.telemetry_prefix,
+                project=target.project,
+            )
         )
         self.job_transport: CloudRunJobTransport = (
             job_transport if job_transport is not None else GcloudRunJobTransport()
@@ -1555,6 +1739,89 @@ class CloudRunPushExecutor:
             for item in result.outputs
         )
 
+    def _publish_telemetry(
+        self,
+        *,
+        run_id: str,
+        exec_name: str,
+        status: Literal["succeeded", "failed", "cancelled"],
+        target_obj: Stage[Any, Any] | Workflow[Any, Any],
+        wall_s: float,
+        is_dirty: bool,
+        head_sha: str,
+        error: str = "",
+        stage_runs: Sequence[StageRunRecord] = (),
+    ) -> None:
+        ts_ms = int(time.time() * 1000)
+        eff_wall = max(0.0, float(wall_s))
+        op_label = target_obj.op if isinstance(target_obj, Stage) else target_obj.name
+        records = list(stage_runs)
+        if status != "succeeded" and not any(r.status == "error" for r in records):
+            err_cost = float(compute_cost_usd(self.target.cost_usd_per_hour, eff_wall))
+            next_seq = max((r.seq for r in records), default=-1) + 1
+            records.append(
+                StageRunRecord(
+                    run_id=run_id,
+                    seq=next_seq,
+                    ts_ms=ts_ms,
+                    action_key="",
+                    op=op_label,
+                    status="error",
+                    runner_node=self.target.name,
+                    gpu_model="",
+                    cpu_count=0,
+                    wall_s=eff_wall,
+                    cost_usd=err_cost,
+                    peak_rss_mb=None,
+                    peak_vram_mb=None,
+                    dirty=is_dirty,
+                    git_sha=head_sha,
+                    error_type=(
+                        "CloudRunCancelledError"
+                        if status == "cancelled"
+                        else "CloudRunExecutionError"
+                    ),
+                    error_message=error,
+                )
+            )
+        elif not records:
+            ok_cost = float(compute_cost_usd(self.target.cost_usd_per_hour, eff_wall))
+            records = [
+                StageRunRecord(
+                    run_id=run_id,
+                    seq=0,
+                    ts_ms=ts_ms,
+                    action_key="",
+                    op=op_label,
+                    status="ok",
+                    runner_node=self.target.name,
+                    gpu_model="",
+                    cpu_count=0,
+                    wall_s=eff_wall,
+                    cost_usd=ok_cost,
+                    peak_rss_mb=None,
+                    peak_vram_mb=None,
+                    dirty=is_dirty,
+                    git_sha=head_sha,
+                )
+            ]
+        payload: dict[str, Any] = {
+            "kind": "work_telemetry_run/v0",
+            "run_id": run_id,
+            "target_name": self.target.name,
+            "execution_name": exec_name,
+            "op": op_label,
+            "status": status,
+            "ts_ms": ts_ms,
+            "wall_s": eff_wall,
+            "error": error,
+            "stage_runs": [r.to_dict() for r in records],
+        }
+        validated = parse_telemetry_run(payload, expected_run_id=run_id)
+        self.cas_client.write_telemetry(run_id, payload)
+        if self.local_store is not None:
+            self.local_store.record_stage_runs(validated)
+
     def _validate_target_and_budget(
         self,
         target_obj: Stage[Any, Any] | Workflow[Any, Any],
@@ -1620,7 +1887,7 @@ class CloudRunPushExecutor:
             raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
         env_name = target_obj.env if isinstance(target_obj, Stage) else None
         resolved_env_spec = self.platform.env_for(env_name)
-        env_compat, is_dirty, _, code_roots, image_rev = (
+        env_compat, is_dirty, head_sha, code_roots, image_rev = (
             _resolved_env
             if _resolved_env is not None
             else self._resolve_env_and_dirty(env_name)
@@ -1638,6 +1905,15 @@ class CloudRunPushExecutor:
                 val = reconstruct_stage_output(
                     target_obj.return_type, rec.outputs, rec.meta,
                     store=_GcsReadMaterializer(self.cas_client),
+                )
+                _record_stage_cache_hit(
+                    self.local_store,
+                    target_obj,
+                    rec,
+                    val,
+                    runner_node=self.target.name,
+                    is_dirty=is_dirty,
+                    head_sha=head_sha,
                 )
                 hit_res = RunResult(
                     run_id="cache-hit", status="succeeded",
@@ -1667,6 +1943,8 @@ class CloudRunPushExecutor:
 
         started = False
         confirmed_terminal = False
+        telemetry_published = False
+        run_id = ""
         exec_name = ""
         t0 = time.monotonic()
         try:
@@ -1719,6 +1997,8 @@ class CloudRunPushExecutor:
                 identity_hex=self.identity_hex, result_relpath=result_relpath,
                 target_name=self.target.name, env_name=resolved_env_spec.name,
                 default_env_name=self.platform.default_env,
+                cost_usd_per_hour=str(self.target.cost_usd_per_hour),
+                git_sha=head_sha,
             )
             self.cas_client.write_json(spec_obj, spec.to_dict())
 
@@ -1736,6 +2016,12 @@ class CloudRunPushExecutor:
                 if cancel_event is not None and cancel_event.is_set():
                     self.job_transport.cancel_execution(self.target, exec_name)
                     confirmed_terminal = True
+                    self._publish_telemetry(
+                        run_id=run_id, exec_name=exec_name, status="cancelled",
+                        target_obj=target_obj, wall_s=round(time.monotonic() - t0, 4),
+                        is_dirty=is_dirty, head_sha=head_sha, error="cancelled",
+                    )
+                    telemetry_published = True
                     raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
                 status = self.job_transport.poll_execution(self.target, exec_name)
                 if status.state == "succeeded":
@@ -1743,15 +2029,35 @@ class CloudRunPushExecutor:
                     break
                 if status.state == "cancelled":
                     confirmed_terminal = True
+                    self._publish_telemetry(
+                        run_id=run_id, exec_name=exec_name, status="cancelled",
+                        target_obj=target_obj, wall_s=round(time.monotonic() - t0, 4),
+                        is_dirty=is_dirty, head_sha=head_sha, error=status.message or "cancelled",
+                    )
+                    telemetry_published = True
                     raise RuntimeError(
                         f"Cloud Run execution {exec_name} cancelled: {status.message}"
                     )
                 if status.state == "failed":
                     confirmed_terminal = True
                     err_detail = status.message
+                    parsed_fail: RunResult | None = None
                     if (raw_r := self.cas_client.read_json(result_obj)) is not None:
-                        if parsed_err := RunResult.from_dict(raw_r).error:
-                            err_detail = parsed_err
+                        parsed_fail = RunResult.from_dict(raw_r)
+                        if parsed_fail.run_id != run_id:
+                            raise IntegrityError(
+                                f"Result run_id mismatch: expected {run_id}, "
+                                f"got {parsed_fail.run_id}"
+                            )
+                        if parsed_fail.error:
+                            err_detail = parsed_fail.error
+                    self._publish_telemetry(
+                        run_id=run_id, exec_name=exec_name, status="failed",
+                        target_obj=target_obj, wall_s=round(time.monotonic() - t0, 4),
+                        is_dirty=is_dirty, head_sha=head_sha, error=err_detail,
+                        stage_runs=(parsed_fail.stage_runs if parsed_fail is not None else ()),
+                    )
+                    telemetry_published = True
                     raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
                 if self.poll_interval_s > 0.0:
                     if cancel_event is not None:
@@ -1762,19 +2068,40 @@ class CloudRunPushExecutor:
             wall_s = round(time.monotonic() - t0, 4)
             raw_result = self.cas_client.read_json(result_obj)
             if raw_result is None:
-                raise RuntimeError(
+                err_missing = (
                     f"Cloud Run execution {exec_name} succeeded but missing result "
                     f"at {result_relpath}"
                 )
+                self._publish_telemetry(
+                    run_id=run_id, exec_name=exec_name, status="failed",
+                    target_obj=target_obj, wall_s=wall_s,
+                    is_dirty=is_dirty, head_sha=head_sha, error=err_missing,
+                )
+                telemetry_published = True
+                raise RuntimeError(err_missing)
             run_res = RunResult.from_dict(raw_result)
             if run_res.run_id != run_id:
                 raise IntegrityError(
                     f"Result run_id mismatch: expected {run_id}, got {run_res.run_id}"
                 )
             if run_res.status != "succeeded":
+                self._publish_telemetry(
+                    run_id=run_id, exec_name=exec_name, status="failed",
+                    target_obj=target_obj, wall_s=wall_s,
+                    is_dirty=is_dirty, head_sha=head_sha, error=run_res.error,
+                    stage_runs=run_res.stage_runs,
+                )
+                telemetry_published = True
                 raise RuntimeError(
                     f"Cloud Run execution {exec_name} reported failure: {run_res.error}"
                 )
+            self._publish_telemetry(
+                run_id=run_id, exec_name=exec_name, status="succeeded",
+                target_obj=target_obj, wall_s=wall_s,
+                is_dirty=is_dirty, head_sha=head_sha,
+                stage_runs=run_res.stage_runs,
+            )
+            telemetry_published = True
             if run_res.provenance:
                 self.last_provenance = Provenance.from_dict(run_res.provenance)
             exported = self._export_result_outputs(run_res, out_dir) if out_dir is not None else ()
@@ -1784,15 +2111,36 @@ class CloudRunPushExecutor:
             )
         finally:
             if started and not confirmed_terminal:
+                cancel_msg = "cancelled during client interruption"
                 try:
                     self.job_transport.cancel_execution(self.target, exec_name)
                     confirmed_terminal = True
                 except Exception as cancel_exc:
+                    cancel_msg = f"cancel failed: {cancel_exc}"
                     self.stderr.write(
                         f"WARNING: failed to cancel Cloud Run execution {exec_name}: "
                         f"{cancel_exc}\n"
                     )
                     self.stderr.flush()
+                if not telemetry_published and run_id:
+                    try:
+                        self._publish_telemetry(
+                            run_id=run_id,
+                            exec_name=exec_name,
+                            status="cancelled",
+                            target_obj=target_obj,
+                            wall_s=max(0.0, round(time.monotonic() - t0, 4)),
+                            is_dirty=is_dirty,
+                            head_sha=head_sha,
+                            error=cancel_msg,
+                        )
+                        telemetry_published = True
+                    except Exception as tel_exc:
+                        self.stderr.write(
+                            f"WARNING: failed to publish cancellation telemetry for "
+                            f"{run_id}: {tel_exc}\n"
+                        )
+                        self.stderr.flush()
             elapsed = max(0.0, time.monotonic() - t0)
             actual = (
                 self.target.cost_usd_per_hour * Decimal(str(elapsed)) / Decimal(3600)
@@ -1968,6 +2316,7 @@ class AutoRoutingExecutor:
             repo_root=self.repo_root,
             explain_miss=explain_miss,
             pdb_on_error=pdb_on_error,
+            runner_node=local_target.node,
             stderr=self.stderr,
         )
         self._cloudrun_factory = cloudrun_executor_factory
@@ -2063,7 +2412,7 @@ class AutoRoutingExecutor:
         *,
         env_compat: str | None = None,
         is_dirty: bool | None = None,
-    ) -> tuple[tuple[R, Provenance] | None, str, bool, dict[str, Any]]:
+    ) -> tuple[tuple[ActionRecord, R, Provenance] | None, str, bool, dict[str, Any]]:
         rec, val, src, ak, eff_dirty, comps = _probe_local_then_gcs_cache(
             self.local_store,
             cr_ex,
@@ -2077,7 +2426,7 @@ class AutoRoutingExecutor:
             cr_ex.last_provenance = prov
             if src == "gcs":
                 self._register_output_refs(val, cr_ex.cas_client)
-            return (cast(R, val), prov), ak, eff_dirty, comps
+            return (rec, cast(R, val), prov), ak, eff_dirty, comps
         return None, ak, eff_dirty, comps
 
     def lookup(
@@ -2100,8 +2449,8 @@ class AutoRoutingExecutor:
         )
         if hit is None:
             return None
-        self.last_provenance = hit[1]
-        return hit[0]
+        self.last_provenance = hit[2]
+        return hit[1]
 
     def _dispatch(
         self,
@@ -2131,10 +2480,31 @@ class AutoRoutingExecutor:
         if hw_chosen.tier == "local":
             if stage.op not in self.local_executor.bust_ops:
                 prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
-                if (hit := self.local_executor._lookup_with_prov(stage, prep)) is not None:
-                    val, prov = hit
+                if (hit_rec := self.local_executor._check_hit(prep)) is not None:
+                    val = cast(
+                        R,
+                        reconstruct_stage_output(
+                            stage.return_type,
+                            hit_rec.outputs,
+                            hit_rec.meta,
+                            store=self.local_store,
+                        ),
+                    )
+                    prov = dataclasses.replace(hit_rec.provenance, cached=True)
                     self.local_executor.last_provenance = prov
                     self.last_provenance = prov
+                    gpu_model, _ = probe_local_gpu_info()
+                    _record_stage_cache_hit(
+                        self.local_store,
+                        stage,
+                        hit_rec,
+                        val,
+                        runner_node=hw_chosen.node,
+                        is_dirty=self.local_executor.dirty,
+                        head_sha=self.local_executor._resolve_git_sha(prep),
+                        gpu_model=gpu_model,
+                        cpu_count=os.cpu_count() or 0,
+                    )
                     self.routed_stages.append(
                         StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, True)
                     )
@@ -2153,8 +2523,17 @@ class AutoRoutingExecutor:
             cr_ex, stage, bound, env_compat=resolved_env[0], is_dirty=resolved_env[1]
         )
         if hit is not None:
-            val, prov = hit
+            hit_rec, val, prov = hit
             self.last_provenance = prov
+            _record_stage_cache_hit(
+                self.local_store,
+                stage,
+                hit_rec,
+                val,
+                runner_node=hw_chosen.node,
+                is_dirty=eff_dirty,
+                head_sha=resolved_env[2],
+            )
             self.routed_stages.append(
                 StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, True)
             )
@@ -2180,6 +2559,15 @@ class AutoRoutingExecutor:
                 )
                 self._register_output_refs(val, cr_ex.cas_client)
                 self.last_provenance = prov
+                _record_stage_cache_hit(
+                    self.local_store,
+                    stage,
+                    alt_rec,
+                    val,
+                    runner_node=chosen.node,
+                    is_dirty=eff_dirty,
+                    head_sha=resolved_env[2],
+                )
                 self.routed_stages.append(
                     StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
                 )
@@ -2322,6 +2710,7 @@ class DryRunPlanExecutor:
             platform=platform,
             env_lock=env_lock,
             repo_root=self.repo_root,
+            runner_node=local_target.node,
             stderr=self.stderr,
         )
         self._cloudrun_factory = cloudrun_executor_factory

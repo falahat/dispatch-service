@@ -988,6 +988,16 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dest)
 
+        def list_objects(self, bucket: str, prefix: str) -> list[str]:
+            broot = self.root / bucket
+            if not broot.is_dir():
+                return []
+            norm = prefix.lstrip("/")
+            return sorted(
+                rel for fp in broot.rglob("*")
+                if fp.is_file() and (rel := fp.relative_to(broot).as_posix()).startswith(norm)
+            )
+
     class _CliJobTransport:
         def __init__(self, gcs: _CliGcsTransport, scratch: Path, app_src: Path) -> None:
             self.gcs = gcs
@@ -1358,6 +1368,16 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dest)
 
+        def list_objects(self, bucket: str, prefix: str) -> list[str]:
+            broot = self.root / bucket
+            if not broot.is_dir():
+                return []
+            norm = prefix.lstrip("/")
+            return sorted(
+                rel for fp in broot.rglob("*")
+                if fp.is_file() and (rel := fp.relative_to(broot).as_posix()).startswith(norm)
+            )
+
     class _SimJobs:
         def __init__(self, gcs: _SimGcs, scratch: Path, app_src: Path) -> None:
             self.gcs = gcs
@@ -1645,6 +1665,16 @@ def test_cli_dynamic_workflow_validated_dataclass_indexing_meta_and_non_default_
             p = self._p(bucket, object_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dest)
+
+        def list_objects(self, bucket: str, prefix: str) -> list[str]:
+            broot = self.root / bucket
+            if not broot.is_dir():
+                return []
+            norm = prefix.lstrip("/")
+            return sorted(
+                rel for fp in broot.rglob("*")
+                if fp.is_file() and (rel := fp.relative_to(broot).as_posix()).startswith(norm)
+            )
 
     class _DynJobs:
         def __init__(self, gcs: _DynGcs, scratch: Path, app_src: Path) -> None:
@@ -1989,6 +2019,16 @@ def test_cli_r3_single_stage_auto_hits_local_store_at_zero_budget_and_explain_mi
             p = self._p(bucket, object_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dest)
+
+        def list_objects(self, bucket: str, prefix: str) -> list[str]:
+            broot = self.root / bucket
+            if not broot.is_dir():
+                return []
+            norm = prefix.lstrip("/")
+            return sorted(
+                rel for fp in broot.rglob("*")
+                if fp.is_file() and (rel := fp.relative_to(broot).as_posix()).startswith(norm)
+            )
 
     class _Jobs:
         def __init__(self, gcs: _Gcs, scratch: Path, app_src: Path) -> None:

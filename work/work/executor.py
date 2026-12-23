@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import os
 import pdb
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -35,6 +37,10 @@ from .hashing import (
 from .models import ModelLockEntry, hash_manifest_dir, resolve_model_ref
 from .stage import (
     Stage,
+    compute_handle_stats_map,
+    compute_output_stats,
+    extract_input_meta,
+    extract_output_meta,
     extract_stage_inputs,
     materialize_stage_inputs,
     reconstruct_stage_output,
@@ -53,13 +59,233 @@ from .types import (
     NoQualifiedTargetError,
     Provenance,
     Resources,
+    StageRunRecord,
     SubmittedJob,
 )
 
 R = TypeVar("R")
 _S = TypeVar("_S", bound=Store)
 _ZERO = Decimal("0.00")
+_MICRO_USD = Decimal("0.000001")
 _YELLOW, _RESET = "\x1b[1;33m", "\x1b[0m"
+_CACHED_SMI_INFO: tuple[str, str] | None = None
+_SMI_UNAVAILABLE: bool = False
+
+
+def compute_cost_usd(rate_per_hour: Decimal, wall_s: float) -> Decimal:
+    """Compute micro-dollar-quantized USD cost for `wall_s` at `rate_per_hour`."""
+    if rate_per_hour <= _ZERO or wall_s <= 0.0:
+        return Decimal("0.000000")
+    return (rate_per_hour * Decimal(str(wall_s)) / Decimal(3600)).quantize(_MICRO_USD)
+
+
+class _WinProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def _win_current_rss_bytes() -> int | None:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_proc = k32.GetCurrentProcess
+    get_proc.argtypes = []
+    get_proc.restype = ctypes.c_void_p
+    try:
+        get_mem = k32.K32GetProcessMemoryInfo
+    except AttributeError:
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        get_mem = psapi.GetProcessMemoryInfo
+    get_mem.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_WinProcessMemoryCounters),
+        ctypes.c_ulong,
+    ]
+    get_mem.restype = ctypes.c_int
+    pmc = _WinProcessMemoryCounters(cb=ctypes.sizeof(_WinProcessMemoryCounters))
+    if not get_mem(get_proc(), ctypes.byref(pmc), pmc.cb):
+        return None
+    return max(0, int(pmc.WorkingSetSize))
+
+
+def _sample_current_rss_bytes() -> int | None:
+    """Sample current process RSS in bytes (`None` if OS probe is unavailable)."""
+    if sys.platform == "win32":
+        try:
+            return _win_current_rss_bytes()
+        except OSError:
+            return None
+    else:
+        status_path = Path("/proc/self/status")
+        if status_path.is_file():
+            try:
+                for line in status_path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            return max(0, int(parts[1]) * 1024)
+            except (OSError, ValueError):
+                return None
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "rss=", "-p", str(os.getpid())],
+                capture_output=True, text=True, timeout=1.0, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return max(0, int(proc.stdout.strip()) * 1024)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return None
+
+
+class _RssPeakSampler:
+    """Lightweight daemon sampler tracking peak current RSS during a single stage execution."""
+
+    def __init__(self, interval_s: float = 0.05) -> None:
+        self._interval_s = max(0.005, float(interval_s))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._peak_bytes: int | None = None
+
+    def _record_sample(self) -> None:
+        sample = _sample_current_rss_bytes()
+        if sample is not None and (self._peak_bytes is None or sample > self._peak_bytes):
+            self._peak_bytes = sample
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval_s):
+            self._record_sample()
+
+    def __enter__(self) -> _RssPeakSampler:
+        self._record_sample()
+        self._thread = threading.Thread(
+            target=self._loop, name="work-rss-sampler", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        self._record_sample()
+
+    @property
+    def peak_bytes(self) -> int | None:
+        return self._peak_bytes
+
+    @property
+    def peak_mb(self) -> int | None:
+        return None if self._peak_bytes is None else self._peak_bytes // (1024 * 1024)
+
+
+def _reset_torch_vram_peak() -> None:
+    """If `torch` is ALREADY loaded and CUDA is initialized, reset peak VRAM counters."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda: Any = getattr(torch_mod, "cuda", None)
+    if (
+        cuda is None
+        or not callable(getattr(cuda, "is_available", None))
+        or not cuda.is_available()
+    ):
+        return
+    is_init = getattr(cuda, "is_initialized", None)
+    if callable(is_init) and not is_init():
+        return
+    if callable(reset_fn := getattr(cuda, "reset_peak_memory_stats", None)):
+        reset_fn()
+
+
+def _read_torch_vram_peak_mb() -> int | None:
+    """If `torch` is ALREADY loaded and CUDA is initialized, read peak VRAM MB."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
+    cuda: Any = getattr(torch_mod, "cuda", None)
+    if (
+        cuda is None
+        or not callable(getattr(cuda, "is_available", None))
+        or not cuda.is_available()
+    ):
+        return None
+    is_init = getattr(cuda, "is_initialized", None)
+    if callable(is_init) and not is_init():
+        return None
+    alloc_fn = getattr(cuda, "max_memory_allocated", None)
+    res_fn = getattr(cuda, "max_memory_reserved", None)
+    if not callable(alloc_fn) and not callable(res_fn):
+        return None
+    alloc_b = int(alloc_fn()) if callable(alloc_fn) else 0
+    res_b = int(res_fn()) if callable(res_fn) else 0
+    return max(0, max(alloc_b, res_b) // (1024 * 1024))
+
+
+def _safe_read_torch_vram_peak_mb() -> int | None:
+    """Read peak VRAM inside an error handler without ever masking the stage's original fault."""
+    try:
+        return _read_torch_vram_peak_mb()
+    except Exception:
+        return None
+
+
+def _safe_probe_local_gpu_model(fallback: str) -> str:
+    """Best-effort GPU model re-probe inside an error handler (never masks original fault)."""
+    try:
+        probed, _ = probe_local_gpu_info()
+        return probed or fallback
+    except Exception:
+        return fallback
+
+
+def probe_local_gpu_info() -> tuple[str, str]:
+    """Return `(gpu_model, driver_version)` without importing `torch`, preserving driver_version."""
+    global _CACHED_SMI_INFO, _SMI_UNAVAILABLE
+    smi_name, smi_drv = "", ""
+    if _CACHED_SMI_INFO is not None:
+        smi_name, smi_drv = _CACHED_SMI_INFO
+    elif not _SMI_UNAVAILABLE:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=2.0, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                first = proc.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in first.split(",", 1)]
+                smi_name = parts[0] if parts else ""
+                smi_drv = parts[1] if len(parts) > 1 else ""
+                if smi_name or smi_drv:
+                    _CACHED_SMI_INFO = (smi_name, smi_drv)
+        except FileNotFoundError:
+            _SMI_UNAVAILABLE = True
+        except (OSError, subprocess.SubprocessError):
+            # Transient error or timeout: never permanently cache an empty result.
+            pass
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda: Any = getattr(torch_mod, "cuda", None)
+        is_init = getattr(cuda, "is_initialized", None) if cuda is not None else None
+        if (
+            cuda is not None
+            and callable(getattr(cuda, "is_available", None))
+            and cuda.is_available()
+            and not (callable(is_init) and not is_init())
+            and callable(getattr(cuda, "get_device_name", None))
+        ):
+            if torch_name := str(cuda.get_device_name(0)).strip():
+                return torch_name, smi_drv
+    return smi_name, smi_drv
 
 
 @dataclass(frozen=True)
@@ -329,10 +555,17 @@ class _BaseExecutor(Generic[_S]):
     def _put_action_record(
         self, stage: Stage[Any, Any], prep: _PreparedCall, inv_addr: str,
         outputs: dict[str, dict[str, Any]], meta: dict[str, Any], prov: Provenance,
+        *,
+        input_meta: Mapping[str, Any] | None = None,
+        input_stats: Mapping[str, Mapping[str, int]] | None = None,
+        output_stats: Mapping[str, Mapping[str, int]] | None = None,
     ) -> None:
         rec = ActionRecord(
             prep.action_key, inv_addr, stage.op, prep.env_compat_key, prep.code_digest,
             prep.semantic_params, prep.cas_inputs, outputs, meta, prov, prep.code_files,
+            dict(input_meta or {}),
+            {str(k): dict(v) for k, v in (input_stats or {}).items()},
+            {str(k): dict(v) for k, v in (output_stats or {}).items()},
         )
         self.store.ac_put(rec, dirty=prep.is_dirty, components=prep.components)
 
@@ -419,6 +652,9 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         explain_miss: bool = False, pdb_on_error: bool = False, pdb_enter: bool = False,
         batch_scale: float | Decimal | None = None, bust_ops: set[str] | None = None,
         runner_node: str = "local",
+        run_id_prefix: str | None = None,
+        git_sha: str | None = None,
+        cost_usd_per_hour: Decimal = _ZERO,
         stderr: TextIO | None = None,
     ) -> None:
         if clean and dirty is True:
@@ -442,6 +678,9 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.pdb_on_error, self.pdb_enter = pdb_on_error, pdb_enter
         self.batch_scale, self.bust_ops = batch_scale, set(bust_ops or ())
         self.runner_node = runner_node or "local"
+        self.run_id_prefix = run_id_prefix
+        self.git_sha = git_sha
+        self.cost_usd_per_hour = cost_usd_per_hour
         self.gpu_lock_path: Path = (
             Path(gpu_lock_path)
             if gpu_lock_path is not None
@@ -454,6 +693,32 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.stderr, self.last_provenance = stderr or sys.stderr, None
         self.run_count_by_op: dict[str, int] = {}
         self.prepared_stage_count: int = 0
+        self.recorded_stage_runs: list[StageRunRecord] = []
+        self._stage_seq: int = 0
+        self._cached_git_sha: str | None = None
+
+    def _next_run_key(self) -> tuple[str, int]:
+        if self.run_id_prefix:
+            seq = self._stage_seq
+            self._stage_seq += 1
+            return self.run_id_prefix, seq
+        return f"local_{uuid.uuid4().hex[:16]}", 0
+
+    def _resolve_git_sha(self, prep: _PreparedCall) -> str:
+        if prep.head_sha:
+            return prep.head_sha
+        if self.git_sha is not None:
+            return self.git_sha
+        if self._cached_git_sha is None:
+            if self.repo_root is not None:
+                _, self._cached_git_sha = check_git_state(self.repo_root)
+            else:
+                self._cached_git_sha = ""
+        return self._cached_git_sha
+
+    def _emit_stage_run(self, record: StageRunRecord) -> None:
+        self.recorded_stage_runs.append(record)
+        self.store.record_stage_run(record)
 
     def _validate_pinned_env(self, stage: Stage[Any, Any]) -> None:
         if self.pinned_env is None:
@@ -509,13 +774,48 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         return rec
 
     def _run_with_prov(
-        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+        self,
+        stage: Stage[Any, R],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
     ) -> tuple[R, Provenance]:
         prep = self._prepare(stage, args, kwargs)
+        in_meta = extract_input_meta(prep.resolved_args)
+        in_stats = compute_handle_stats_map(prep.resolved_args, reader=self.store)
+        eff_git_sha = self._resolve_git_sha(prep)
+        gpu_model, driver_ver = probe_local_gpu_info()
+        cpu_count = os.cpu_count() or 0
+
         if stage.op not in self.bust_ops:
             if (hit := self._lookup_with_prov(stage, prep)) is not None:
-                self.last_provenance = hit[1]
-                return hit
+                val_hit, prov_hit = hit
+                self.last_provenance = prov_hit
+                r_id, r_seq = self._next_run_key()
+                self._emit_stage_run(
+                    StageRunRecord(
+                        run_id=r_id,
+                        seq=r_seq,
+                        ts_ms=int(time.time() * 1000),
+                        action_key=prep.action_key,
+                        op=stage.op,
+                        status="cached",
+                        runner_node=self.runner_node,
+                        gpu_model=gpu_model,
+                        cpu_count=cpu_count,
+                        wall_s=0.0,
+                        cost_usd=0.0,
+                        peak_rss_mb=None,
+                        peak_vram_mb=None,
+                        dirty=self.dirty,
+                        git_sha=eff_git_sha,
+                        semantic_params=prep.semantic_params,
+                        input_meta=in_meta,
+                        output_meta=extract_output_meta(val_hit),
+                        input_stats=in_stats,
+                        output_stats=compute_output_stats(val_hit, reader=self.store),
+                    )
+                )
+                return val_hit, prov_hit
             if self.store.ac_get(prep.action_key, dirty=self.dirty) is not None:
                 self.store.ac_invalidate(prep.action_key, dirty=self.dirty)
         if self.explain_miss and (hist := self.store.ac_get_history(stage.op, limit=1)):
@@ -523,10 +823,12 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                 self.stderr.write(f"[miss {stage.op}] " + "; ".join(diffs) + "\n")
                 self.stderr.flush()
 
-        inv = self._put_invocation(stage, prep.semantic_params, prep.cas_inputs, prep.model_mounts)
-        self._record_invocation(
-            stage, prep, f"local_{uuid.uuid4().hex[:12]}", prep.cas_inputs, inv.digest
+        r_id, r_seq = self._next_run_key()
+        inv_job_id = (
+            f"{r_id}:{r_seq}" if self.run_id_prefix else f"local_{uuid.uuid4().hex[:12]}"
         )
+        inv = self._put_invocation(stage, prep.semantic_params, prep.cas_inputs, prep.model_mounts)
+        self._record_invocation(stage, prep, inv_job_id, prep.cas_inputs, inv.digest)
         exec_args = (
             stage.apply_batch_scale(prep.resolved_args, self.batch_scale)
             if self.batch_scale is not None else prep.resolved_args
@@ -535,34 +837,104 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         try:
             mat_args = materialize_stage_inputs(exec_args, self.store, work_dir / "inputs")
             res = stage.resolve_resources(mat_args)
+            uses_gpu = res.gpu == "required"
             gpu_lock: AbstractContextManager[None] = (
-                _acquire_local_gpu_lock(self.gpu_lock_path)
-                if res.gpu == "required"
-                else nullcontext()
+                _acquire_local_gpu_lock(self.gpu_lock_path) if uses_gpu else nullcontext()
             )
             with gpu_lock:
                 t0 = time.monotonic()
-                with use_output_dir(work_dir / "outputs"):
-                    try:
-                        raw: R = (
-                            cast(R, pdb.runcall(stage.fn, **mat_args))
-                            if self.pdb_enter else stage.fn(**mat_args)
+                rss_sampler = _RssPeakSampler()
+                try:
+                    if uses_gpu:
+                        _reset_torch_vram_peak()
+                    with rss_sampler, use_output_dir(work_dir / "outputs"):
+                        try:
+                            raw: R = (
+                                cast(R, pdb.runcall(stage.fn, **mat_args))
+                                if self.pdb_enter else stage.fn(**mat_args)
+                            )
+                        except Exception as exc:
+                            if self.pdb_on_error:
+                                pdb.post_mortem(exc.__traceback__)
+                            raise
+                except BaseException as exc:
+                    wall_s = max(0.0, round(time.monotonic() - t0, 4))
+                    peak_rss_mb = rss_sampler.peak_mb
+                    peak_vram_mb = _safe_read_torch_vram_peak_mb() if uses_gpu else None
+                    err_gpu_model = _safe_probe_local_gpu_model(gpu_model)
+                    err_cost = float(compute_cost_usd(self.cost_usd_per_hour, wall_s))
+                    self._emit_stage_run(
+                        StageRunRecord(
+                            run_id=r_id,
+                            seq=r_seq,
+                            ts_ms=int(time.time() * 1000),
+                            action_key=prep.action_key,
+                            op=stage.op,
+                            status="error",
+                            runner_node=self.runner_node,
+                            gpu_model=err_gpu_model,
+                            cpu_count=cpu_count,
+                            wall_s=wall_s,
+                            cost_usd=err_cost,
+                            peak_rss_mb=peak_rss_mb,
+                            peak_vram_mb=peak_vram_mb,
+                            dirty=self.dirty,
+                            git_sha=eff_git_sha,
+                            semantic_params=prep.semantic_params,
+                            input_meta=in_meta,
+                            input_stats=in_stats,
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
                         )
-                    except Exception as exc:
-                        if self.pdb_on_error:
-                            pdb.post_mortem(exc.__traceback__)
-                        raise
-                wall_s = round(time.monotonic() - t0, 4)
+                    )
+                    raise
+                wall_s = max(0.0, round(time.monotonic() - t0, 4))
+                peak_rss_mb = rss_sampler.peak_mb
+                peak_vram_mb = _read_torch_vram_peak_mb() if uses_gpu else None
+            gpu_model, driver_ver = probe_local_gpu_info()
             self.run_count_by_op[stage.op] = self.run_count_by_op.get(stage.op, 0) + 1
             outputs, meta = serialize_stage_output(raw, self.store)
+            val: R = reconstruct_stage_output(stage.return_type, outputs, meta, store=self.store)
+            out_meta = extract_output_meta(val)
+            out_stats = compute_output_stats(val, reader=self.store)
+            cost_usd = float(compute_cost_usd(self.cost_usd_per_hour, wall_s))
             prov = Provenance(
                 prep.action_key, stage.op, self.env_compat_key, prep.code_digest,
                 dirty=self.dirty, runner_node=self.runner_node,
-                wall_s=wall_s,
+                gpu_model=gpu_model, driver_version=driver_ver,
+                wall_s=wall_s, git_sha=eff_git_sha,
+                peak_rss_mb=peak_rss_mb, peak_vram_mb=peak_vram_mb,
+                cpu_count=cpu_count, cost_usd=cost_usd,
             )
-            self._put_action_record(stage, prep, inv.digest, outputs, meta, prov)
+            self._put_action_record(
+                stage, prep, inv.digest, outputs, meta, prov,
+                input_meta=in_meta, input_stats=in_stats, output_stats=out_stats,
+            )
+            self._emit_stage_run(
+                StageRunRecord(
+                    run_id=r_id,
+                    seq=r_seq,
+                    ts_ms=int(time.time() * 1000),
+                    action_key=prep.action_key,
+                    op=stage.op,
+                    status="ok",
+                    runner_node=self.runner_node,
+                    gpu_model=gpu_model,
+                    cpu_count=cpu_count,
+                    wall_s=wall_s,
+                    cost_usd=cost_usd,
+                    peak_rss_mb=peak_rss_mb,
+                    peak_vram_mb=peak_vram_mb,
+                    dirty=self.dirty,
+                    git_sha=eff_git_sha,
+                    semantic_params=prep.semantic_params,
+                    input_meta=in_meta,
+                    output_meta=out_meta,
+                    input_stats=in_stats,
+                    output_stats=out_stats,
+                )
+            )
             self.last_provenance = prov
-            val: R = reconstruct_stage_output(stage.return_type, outputs, meta, store=self.store)
             return val, prov
         finally:
             safe_rmtree(work_dir)

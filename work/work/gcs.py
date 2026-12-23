@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from .config import _validate_gcp_ident
+from .config import _validate_gcp_ident, _validate_gcs_prefix
 from .hashing import canonical_json, sha256_bytes, sha256_file
 from .io import check_manifest_relpath, walk_regular_files
 from .store import (
@@ -128,6 +128,7 @@ class GcsTransport(Protocol):
         self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
     ) -> bool: ...
     def download_file(self, bucket: str, object_path: str, dest: Path) -> None: ...
+    def list_objects(self, bucket: str, prefix: str) -> list[str]: ...
 
 
 class GoogleCloudStorageTransport:
@@ -190,6 +191,29 @@ class GoogleCloudStorageTransport:
             self._blob(bucket, object_path).download_to_filename(str(dest_p))
         except self._not_found as exc:
             raise CasMissError(f"gs://{bucket}/{object_path}") from exc
+
+    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+        norm = _validate_list_args(bucket, prefix)
+        return sorted(str(blob.name) for blob in self._client.list_blobs(bucket, prefix=norm))
+
+
+def _validate_list_args(bucket: str, prefix: str) -> str:
+    """Validate GCS bucket and list prefix (reject '/', glob metacharacters, and control chars)."""
+    if (
+        not isinstance(bucket, str)
+        or not bucket
+        or "/" in bucket
+        or any(ch in "*?[]" or ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in bucket)
+    ):
+        raise ValueError(f"Invalid GCS bucket: {bucket!r}")
+    if not isinstance(prefix, str):
+        raise ValueError(f"Invalid GCS prefix: {prefix!r}")
+    norm = prefix.lstrip("/")
+    if ".." in norm.split("/") or any(
+        ch in "*?[]" or ord(ch) < 32 or ord(ch) == 127 for ch in norm
+    ):
+        raise ValueError(f"Invalid GCS prefix: {prefix!r}")
+    return norm
 
 
 class GcloudCliTransport:
@@ -292,6 +316,30 @@ class GcloudCliTransport:
             f"gcloud storage cp download failed ({proc.returncode}): {proc.stderr.strip()}"
         )
 
+    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+        norm = _validate_list_args(bucket, prefix)
+        target_uri = f"gs://{bucket}/{norm}**" if norm else f"gs://{bucket}/**"
+        cmd, _ = self._storage_cmd("ls")
+        proc = subprocess.run(
+            [*cmd, "--", target_uri], capture_output=True, text=True, check=False
+        )
+        if proc.returncode != 0:
+            if is_gcs_not_found(proc.stderr):
+                return []
+            raise RuntimeError(
+                f"gcloud storage ls failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        base = f"gs://{bucket}/"
+        out: list[str] = []
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line.startswith(base) or line.endswith((":", "/")):
+                continue
+            obj = line[len(base):]
+            if obj.startswith(norm):
+                out.append(obj)
+        return sorted(set(out))
+
 
 def default_gcs_transport(*, project: str | None = None) -> GcsTransport:
     """Prefer native `google-cloud-storage` when installed; fall back cleanly to `gcloud` CLI."""
@@ -309,11 +357,13 @@ class GcsCasClient:
         bucket: str,
         cas_prefix: str = "staging/cas",
         *,
+        telemetry_prefix: str = "telemetry/runs",
         transport: GcsTransport | None = None,
         project: str | None = None,
     ) -> None:
         self.bucket = bucket
-        self.cas_prefix = cas_prefix.strip("/")
+        self.cas_prefix = _validate_gcs_prefix("cas_prefix", cas_prefix)
+        self.telemetry_prefix = _validate_gcs_prefix("telemetry_prefix", telemetry_prefix)
         self.project = project
         self.transport = (
             transport if transport is not None else default_gcs_transport(project=project)
@@ -529,7 +579,33 @@ class GcsCasClient:
     def read_json(self, object_path: str) -> dict[str, Any] | None:
         if (raw := self.transport.read_bytes(self.bucket, object_path)) is None:
             return None
-        parsed = json.loads(raw.decode("utf-8"))
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise IntegrityError(f"Malformed JSON at {object_path}: {exc}") from exc
         if not isinstance(parsed, dict):
             raise IntegrityError(f"Expected JSON object at {object_path}")
         return parsed
+
+    def telemetry_object(self, run_id: str) -> str:
+        return f"{self.telemetry_prefix}/{validate_run_id(run_id)}.json"
+
+    def write_telemetry(self, run_id: str, payload: Mapping[str, Any]) -> str:
+        obj = self.telemetry_object(run_id)
+        data = (json.dumps(dict(payload), indent=2, sort_keys=True) + "\n").encode("utf-8")
+        self.transport.write_bytes(self.bucket, obj, data, if_not_exists=True)
+        return obj
+
+    def read_telemetry(self, run_id: str) -> dict[str, Any] | None:
+        return self.read_json(self.telemetry_object(run_id))
+
+    def list_telemetry_run_ids(self) -> list[str]:
+        prefix = f"{self.telemetry_prefix}/"
+        run_ids: list[str] = []
+        for obj in self.transport.list_objects(self.bucket, prefix):
+            if not obj.startswith(prefix) or not obj.endswith(".json"):
+                continue
+            rel = obj[len(prefix):-5]
+            if "/" not in rel and _RUN_ID_RE.match(rel):
+                run_ids.append(rel)
+        return sorted(set(run_ids))

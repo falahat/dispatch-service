@@ -53,17 +53,21 @@ def _validate_gcp_ident(field_name: str, value: str) -> str:
     return value
 
 
-def _validate_cas_prefix(prefix: str) -> str:
+def _validate_gcs_prefix(field_name: str, prefix: str) -> str:
     cleaned = prefix.strip().strip("/")
     if (
         not cleaned
         or "\\" in cleaned
         or "//" in cleaned
-        or any(ord(c) < 0x20 for c in cleaned)
+        or any(ch in "*?[]" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
         or any(seg in (".", "..") for seg in cleaned.split("/"))
     ):
-        raise ValueError(f"Invalid Cloud Run cas_prefix: {prefix!r}")
+        raise ValueError(f"Invalid Cloud Run {field_name}: {prefix!r}")
     return cleaned
+
+
+def _validate_cas_prefix(prefix: str) -> str:
+    return _validate_gcs_prefix("cas_prefix", prefix)
 
 
 def _validate_mount_path(mount: str) -> str:
@@ -118,6 +122,7 @@ class CloudRunTargetSpec:
     bucket: str
     kind: Literal["cloudrun"] = "cloudrun"
     cas_prefix: str = "staging/cas"
+    telemetry_prefix: str = "telemetry/runs"
     vram_mb: int = 0
     ram_mb: int = 0
     egress: EgressPolicy = "none"
@@ -136,6 +141,11 @@ class CloudRunTargetSpec:
         _validate_gcp_ident("job", self.job)
         _validate_gcp_ident("bucket", self.bucket)
         object.__setattr__(self, "cas_prefix", _validate_cas_prefix(self.cas_prefix))
+        object.__setattr__(
+            self,
+            "telemetry_prefix",
+            _validate_gcs_prefix("telemetry_prefix", self.telemetry_prefix),
+        )
         object.__setattr__(self, "gcs_cas_mount", _validate_mount_path(self.gcs_cas_mount))
         if self.vram_mb < 0 or self.ram_mb < 0:
             raise ValueError(f"Negative hardware bounds in CloudRunTargetSpec: {self}")
@@ -267,6 +277,7 @@ def load_platform_config(path: Path) -> PlatformConfig:
             job=str(t.get("job", "")),
             bucket=str(t.get("bucket", "")),
             cas_prefix=str(t.get("cas_prefix", "staging/cas")),
+            telemetry_prefix=str(t.get("telemetry_prefix", "telemetry/runs")),
             vram_mb=int(t.get("vram_mb", 0)),
             ram_mb=int(t.get("ram_mb", 0)),
             egress="allowed" if str(t.get("egress", "none")) == "allowed" else "none",

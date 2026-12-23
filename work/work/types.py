@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ ArtifactKind = Literal["blob", "manifest"]
 GpuRequirement = Literal["none", "required"]
 GpuMode = Literal["shared", "mps", "exclusive"]
 EgressPolicy = Literal["none", "allowed"]
+StageRunStatus = Literal["ok", "cached", "error"]
 
 _DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _FILENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -255,6 +257,10 @@ class Provenance:
     cached: bool = False
     git_sha: str = ""
     upstream_pinned: bool = False
+    peak_rss_mb: int | None = None
+    peak_vram_mb: int | None = None
+    cpu_count: int = 0
+    cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -268,6 +274,10 @@ class Provenance:
             str(d.get("gpu_model", "")), str(d.get("driver_version", "")),
             float(d.get("wall_s", 0.0)), bool(d.get("cached", False)),
             str(d.get("git_sha", "")), bool(d.get("upstream_pinned", False)),
+            _strict_optional_int(d, "peak_rss_mb", owner="Provenance"),
+            _strict_optional_int(d, "peak_vram_mb", owner="Provenance"),
+            _strict_int(d, "cpu_count", owner="Provenance"),
+            _strict_float(d, "cost_usd", owner="Provenance"),
         )
 
 
@@ -311,6 +321,34 @@ class AckResult:
         )
 
 
+def _coerce_json_obj(raw: Any, field_name: str) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise IntegrityError(f"{field_name} must be a JSON object, got {type(raw).__name__}")
+    return {str(k): v for k, v in raw.items()}
+
+
+def _coerce_stats_map(raw: Any, field_name: str = "stats") -> dict[str, dict[str, int]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise IntegrityError(f"{field_name} must be a mapping, got {type(raw).__name__}")
+    out: dict[str, dict[str, int]] = {}
+    for slot, entry in raw.items():
+        if not isinstance(entry, Mapping):
+            raise IntegrityError(f"{field_name}[{slot!r}] must be a mapping")
+        cleaned: dict[str, int] = {}
+        for k, v in entry.items():
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise IntegrityError(
+                    f"{field_name}[{slot!r}][{k!r}] must be a non-negative int, got {v!r}"
+                )
+            cleaned[str(k)] = v
+        out[str(slot)] = cleaned
+    return out
+
+
 @dataclass(frozen=True)
 class ActionRecord:
     action_key: str
@@ -324,6 +362,9 @@ class ActionRecord:
     meta: dict[str, Any]
     provenance: Provenance
     code_files: dict[str, str] = field(default_factory=dict)
+    input_meta: dict[str, Any] = field(default_factory=dict)
+    input_stats: dict[str, dict[str, int]] = field(default_factory=dict)
+    output_stats: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         meta_len = len(json.dumps(self.meta, sort_keys=True, separators=(",", ":")).encode())
@@ -338,10 +379,212 @@ class ActionRecord:
         return cls(
             str(d["action_key"]), str(d["invocation_address"]), str(d["op"]),
             str(d["env_compat_key"]), str(d["stage_code_digest"]),
-            dict(d.get("semantic_params", {})),
-            {str(k): dict(v) for k, v in dict(d.get("inputs", {})).items()},
-            {str(k): dict(v) for k, v in dict(d.get("outputs", {})).items()},
-            dict(d.get("meta", {})),
+            _coerce_json_obj(d.get("semantic_params"), "semantic_params"),
+            {str(k): dict(v) for k, v in _coerce_json_obj(d.get("inputs"), "inputs").items()},
+            {str(k): dict(v) for k, v in _coerce_json_obj(d.get("outputs"), "outputs").items()},
+            _coerce_json_obj(d.get("meta"), "meta"),
             Provenance.from_dict(prov_raw),
-            {str(k): str(v) for k, v in dict(d.get("code_files", {})).items()},
+            {
+                str(k): str(v)
+                for k, v in _coerce_json_obj(d.get("code_files"), "code_files").items()
+            },
+            _coerce_json_obj(d.get("input_meta"), "input_meta"),
+            _coerce_stats_map(d.get("input_stats"), "input_stats"),
+            _coerce_stats_map(d.get("output_stats"), "output_stats"),
+        )
+
+
+def _strict_int(
+    d: Mapping[str, Any],
+    key: str,
+    *,
+    required: bool = False,
+    default: int = 0,
+    owner: str = "StageRunRecord",
+) -> int:
+    if key not in d:
+        if required:
+            raise IntegrityError(f"{owner} missing required field {key!r}")
+        return default
+    val = d[key]
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        raise IntegrityError(f"{owner}.{key} must be a non-negative int, got {val!r}")
+    return val
+
+
+def _strict_float(
+    d: Mapping[str, Any],
+    key: str,
+    *,
+    required: bool = False,
+    default: float = 0.0,
+    owner: str = "StageRunRecord",
+) -> float:
+    if key not in d:
+        if required:
+            raise IntegrityError(f"{owner} missing required field {key!r}")
+        return default
+    val = d[key]
+    if not isinstance(val, int | float) or isinstance(val, bool):
+        raise IntegrityError(f"{owner}.{key} must be a finite number, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        raise IntegrityError(f"{owner}.{key} must be finite >= 0.0, got {val!r}")
+    return f
+
+
+def _strict_str(
+    d: Mapping[str, Any],
+    key: str,
+    *,
+    required: bool = False,
+    non_empty: bool = False,
+    default: str = "",
+) -> str:
+    if key not in d:
+        if required:
+            raise IntegrityError(f"StageRunRecord missing required field {key!r}")
+        return default
+    val = d[key]
+    if not isinstance(val, str):
+        raise IntegrityError(f"StageRunRecord.{key} must be str, got {type(val).__name__}")
+    if non_empty and not val.strip():
+        raise IntegrityError(f"StageRunRecord.{key} must be a non-empty str")
+    return val
+
+
+def _strict_optional_int(
+    d: Mapping[str, Any], key: str, *, owner: str = "StageRunRecord"
+) -> int | None:
+    if key not in d or d[key] is None:
+        return None
+    val = d[key]
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        raise IntegrityError(
+            f"{owner}.{key} must be a non-negative int or null, got {val!r}"
+        )
+    return val
+
+
+@dataclass(frozen=True)
+class StageRunRecord:
+    """Append-only stage execution telemetry row persisted in `stage_runs` & GCS telemetry."""
+
+    run_id: str
+    ts_ms: int
+    action_key: str
+    op: str
+    status: StageRunStatus
+    runner_node: str = "local"
+    gpu_model: str = ""
+    cpu_count: int = 0
+    wall_s: float = 0.0
+    cost_usd: float = 0.0
+    peak_rss_mb: int | None = None
+    peak_vram_mb: int | None = None
+    dirty: bool = False
+    git_sha: str = ""
+    semantic_params: dict[str, Any] = field(default_factory=dict)
+    input_meta: dict[str, Any] = field(default_factory=dict)
+    output_meta: dict[str, Any] = field(default_factory=dict)
+    input_stats: dict[str, dict[str, int]] = field(default_factory=dict)
+    output_stats: dict[str, dict[str, int]] = field(default_factory=dict)
+    error_type: str = ""
+    error_message: str = ""
+    seq: int = 0
+
+    def __post_init__(self) -> None:
+        for fname, sval in (
+            ("run_id", self.run_id),
+            ("op", self.op),
+            ("runner_node", self.runner_node),
+        ):
+            if not isinstance(sval, str) or not sval.strip():
+                raise ValueError(f"StageRunRecord.{fname} must be a non-empty str, got {sval!r}")
+        if self.status not in ("ok", "cached", "error"):
+            raise ValueError(f"Invalid StageRunRecord.status: {self.status!r}")
+        if not isinstance(self.dirty, bool):
+            raise ValueError(
+                f"StageRunRecord.dirty must be bool, got {type(self.dirty).__name__}"
+            )
+        for fname, ival in (
+            ("seq", self.seq),
+            ("ts_ms", self.ts_ms),
+            ("cpu_count", self.cpu_count),
+        ):
+            if isinstance(ival, bool) or not isinstance(ival, int) or ival < 0:
+                raise ValueError(
+                    f"StageRunRecord.{fname} must be a non-negative int, got {ival!r}"
+                )
+        for fname, opt_i in (
+            ("peak_rss_mb", self.peak_rss_mb),
+            ("peak_vram_mb", self.peak_vram_mb),
+        ):
+            if opt_i is not None and (
+                isinstance(opt_i, bool) or not isinstance(opt_i, int) or opt_i < 0
+            ):
+                raise ValueError(
+                    f"StageRunRecord.{fname} must be a non-negative int or None, got {opt_i!r}"
+                )
+        for fname, fval in (("wall_s", self.wall_s), ("cost_usd", self.cost_usd)):
+            if (
+                isinstance(fval, bool)
+                or not isinstance(fval, int | float)
+                or not math.isfinite(float(fval))
+                or float(fval) < 0.0
+            ):
+                raise ValueError(
+                    f"StageRunRecord.{fname} must be a finite number >= 0.0, got {fval!r}"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> StageRunRecord:
+        if not isinstance(d, Mapping):
+            raise IntegrityError(f"StageRunRecord must be a mapping, got {type(d).__name__}")
+        run_id = _strict_str(d, "run_id", required=True, non_empty=True)
+        seq = _strict_int(d, "seq", required=True)
+        ts_ms = _strict_int(d, "ts_ms", required=True)
+        action_key = _strict_str(d, "action_key", required=True)
+        op = _strict_str(d, "op", required=True, non_empty=True)
+        runner_node = _strict_str(d, "runner_node", required=True, non_empty=True)
+        wall_s = _strict_float(d, "wall_s", required=True)
+        if "status" not in d:
+            raise IntegrityError("StageRunRecord missing required field 'status'")
+        st_raw = d["status"]
+        if st_raw not in ("ok", "cached", "error"):
+            raise IntegrityError(f"Invalid StageRunRecord status: {st_raw!r}")
+        st: StageRunStatus = (
+            "ok" if st_raw == "ok" else ("cached" if st_raw == "cached" else "error")
+        )
+        dirty_raw = d.get("dirty", False)
+        if not isinstance(dirty_raw, bool):
+            raise IntegrityError(
+                f"StageRunRecord.dirty must be bool, got {type(dirty_raw).__name__}"
+            )
+        return cls(
+            run_id=run_id,
+            ts_ms=ts_ms,
+            action_key=action_key,
+            op=op,
+            status=st,
+            runner_node=runner_node,
+            gpu_model=_strict_str(d, "gpu_model"),
+            cpu_count=_strict_int(d, "cpu_count"),
+            wall_s=wall_s,
+            cost_usd=_strict_float(d, "cost_usd"),
+            peak_rss_mb=_strict_optional_int(d, "peak_rss_mb"),
+            peak_vram_mb=_strict_optional_int(d, "peak_vram_mb"),
+            dirty=dirty_raw,
+            git_sha=_strict_str(d, "git_sha"),
+            semantic_params=_coerce_json_obj(d.get("semantic_params"), "semantic_params"),
+            input_meta=_coerce_json_obj(d.get("input_meta"), "input_meta"),
+            output_meta=_coerce_json_obj(d.get("output_meta"), "output_meta"),
+            input_stats=_coerce_stats_map(d.get("input_stats"), "input_stats"),
+            output_stats=_coerce_stats_map(d.get("output_stats"), "output_stats"),
+            error_type=_strict_str(d, "error_type"),
+            error_message=_strict_str(d, "error_message"),
+            seq=seq,
         )

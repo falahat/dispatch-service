@@ -25,6 +25,8 @@ from .cloudrun import (
     execute_run_spec,
     extract_dirty_overlay,
     pack_git_dirty_bundle,
+    parse_telemetry_run,
+    sync_telemetry_from_target,
     validate_target_ref,
 )
 from .config import (
@@ -58,6 +60,7 @@ from .executor import (
     TargetSpec,
     check_git_state,
     ensure_clean_or_warn,
+    probe_local_gpu_info,
     select_target,
     validate_clean_env,
 )
@@ -121,6 +124,8 @@ from .types import (
     NotMaterializedError,
     Provenance,
     Resources,
+    StageRunRecord,
+    StageRunStatus,
     SubmittedJob,
     WorkError,
     parse_gpu_spec,
@@ -140,6 +145,7 @@ __all__ = [
     "NoQualifiedTargetError", "NotMaterializedError", "OutputArtifact",
     "PlaneClientProtocol", "PlannedStageEntry", "PlatformConfig", "Provenance",
     "Resources", "RunResult", "RunSpec", "Stage", "StageEstimate", "StageRouteRecord",
+    "StageRunRecord", "StageRunStatus",
     "Store", "SubmittedJob", "TargetSpec", "WorkError", "Workflow", "active_executor",
     "canonical_json", "canonicalize_param", "check_ancestor_inits", "check_git_state",
     "check_registered_layout", "check_stage_layout", "collect_stage_files",
@@ -149,8 +155,9 @@ __all__ = [
     "extract_dirty_overlay", "hash_lockfiles", "hash_manifest_dir", "hash_python_file",
     "hash_uv_lock_slice", "io", "load_client_config", "load_env_lock", "load_models_lock",
     "load_platform_config", "normalize_op", "output_dir", "pack_git_dirty_bundle",
-    "parse_gpu_spec", "resolve_model_ref", "safe_link_or_copy", "safe_rmtree",
-    "select_target", "stage", "stage_code_digest", "sync_models",
+    "parse_gpu_spec", "parse_telemetry_run", "probe_local_gpu_info", "resolve_model_ref",
+    "safe_link_or_copy", "safe_rmtree", "select_target", "stage", "stage_code_digest",
+    "sync_models", "sync_telemetry_from_target",
     "transitive_module_paths", "use_executor", "use_output_dir", "validate_clean_env",
     "validate_git_revision", "validate_target_ref", "workflow", "write_env_lock",
 ]

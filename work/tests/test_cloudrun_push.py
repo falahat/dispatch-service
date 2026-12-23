@@ -130,6 +130,17 @@ class FsGcsTransport:
         shutil.copy2(p, dest)
         self.downloads.append(object_path)
 
+    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+        broot = self.root / bucket
+        if not broot.is_dir():
+            return []
+        norm = prefix.lstrip("/")
+        return sorted(
+            rel
+            for fp in broot.rglob("*")
+            if fp.is_file() and (rel := fp.relative_to(broot).as_posix()).startswith(norm)
+        )
+
 
 class SimulatedCloudRunTransport:
     """In-process Cloud Run Job transport calling real `execute_run_spec` on shared GCS dir."""

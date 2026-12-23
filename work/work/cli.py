@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, TextIO, get_origin
@@ -22,10 +23,12 @@ from .cloudrun import (
     AutoRoutingExecutor,
     CloudRunPushExecutor,
     DryRunPlanExecutor,
+    GcsCasClient,
     PlannedStageEntry,
     _unmaterialized_output,
     compute_task_timeout_s,
     execute_run_spec,
+    sync_telemetry_from_target,
 )
 from .config import (
     CloudRunTargetSpec,
@@ -297,7 +300,17 @@ def _open_local_store(
     async_backing: bool = False,
 ) -> LocalStore:
     cfg = load_client_config()
-    cas_path = Path(cas_dir) if cas_dir else cfg.local_cas_dir
+    if (
+        cas_dir is not None
+        and Path(cas_dir).expanduser().resolve() != cfg.local_cas_dir.expanduser().resolve()
+        and os.environ.get("WORK_ALLOW_EPHEMERAL_CAS", "") != "1"
+    ):
+        raise ValueError(
+            f"Refusing non-default --cas-dir {cas_dir!r} (fragments shared cache). "
+            f"Omit --cas-dir to share {cfg.local_cas_dir}, or set "
+            "WORK_ALLOW_EPHEMERAL_CAS=1 inside containers/isolated tests."
+        )
+    cas_path = Path(cas_dir).expanduser() if cas_dir else cfg.local_cas_dir
     raw_backing = backing_cas_dir or os.environ.get("WORK_BACKING_CAS_DIR") or ""
     backing = Path(raw_backing).expanduser() if raw_backing.strip() else None
     return LocalStore(
@@ -358,6 +371,15 @@ def _load_env_lock_for_cli(
         if cand.is_file():
             return load_env_lock(cand)
     return None
+
+
+def _make_gcs_cas_client(cr_target: CloudRunTargetSpec) -> GcsCasClient:
+    return GcsCasClient(
+        cr_target.bucket,
+        cr_target.cas_prefix,
+        telemetry_prefix=cr_target.telemetry_prefix,
+        project=cr_target.project,
+    )
 
 
 def _make_cloudrun_executor(
@@ -924,6 +946,66 @@ def _cmd_models_sync(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) 
     return 0
 
 
+def _cmd_history(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
+    limit = int(args.limit)
+    if limit < 1:
+        raise ValueError(f"--limit must be >= 1, got {args.limit!r}")
+    with _open_local_store(args.cas_dir, args.backing_cas_dir) as store:
+        sync_notes: list[str] = []
+        sync_targets: list[str] = list(args.sync_target)
+        if sync_targets:
+            platform = _load_platform_for_cli(args.platform)
+            resolved_targets: list[CloudRunTargetSpec] = []
+            seen: set[str] = set()
+            for raw_t in sync_targets:
+                t_name = raw_t.strip()
+                if t_name == "all" and "all" not in platform.targets:
+                    if not platform.targets:
+                        raise KeyError("No targets declared in platform.toml for --sync-target all")
+                    for key in sorted(platform.targets):
+                        if key not in seen:
+                            seen.add(key)
+                            resolved_targets.append(platform.targets[key])
+                else:
+                    spec = platform.target_for(t_name)
+                    if spec.name not in seen:
+                        seen.add(spec.name)
+                        resolved_targets.append(spec)
+            for cr_t in resolved_targets:
+                n_ins = sync_telemetry_from_target(_make_gcs_cas_client(cr_t), store)
+                sync_notes.append(f"Synced {n_ins} stage run(s) from {cr_t.name}")
+        rows = store.query_stage_runs(
+            op_substr=args.op,
+            runner_node=args.node,
+            status=args.status,
+            limit=limit,
+        )
+    if args.as_json:
+        stdout.write(json.dumps([r.to_dict() for r in rows], indent=2, sort_keys=True) + "\n")
+        return 0
+    for note in sync_notes:
+        stdout.write(f"{note}\n")
+    if not rows:
+        stdout.write("No stage runs recorded.\n")
+        return 0
+    for r in rows:
+        ts_str = (
+            datetime.fromtimestamp(r.ts_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+            if r.ts_ms > 0
+            else "-"
+        )
+        gpu_s = r.gpu_model or "-"
+        vram_s = f"{r.peak_vram_mb:5d}MB" if r.peak_vram_mb is not None else "    -  "
+        rss_s = f"{r.peak_rss_mb:5d}MB" if r.peak_rss_mb is not None else "    -  "
+        err_s = f"  err={r.error_type}: {r.error_message}" if r.status == "error" else ""
+        stdout.write(
+            f"{ts_str}  {r.status:<6}  {r.runner_node:<18}  {r.wall_s:7.2f}s  "
+            f"${r.cost_usd:6.2f}  vram={vram_s}  rss={rss_s}  "
+            f"{gpu_s:<20}  {r.op}  run={r.run_id}:{r.seq}{err_s}\n"
+        )
+    return 0
+
+
 def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     t0 = time.monotonic()
     store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
@@ -958,7 +1040,8 @@ def _opts(p: argparse.ArgumentParser, *items: tuple[str, str | None]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     cas_p, io_p, mode_p = (argparse.ArgumentParser(add_help=False) for _ in range(3))
-    _opts(cas_p, ("--cas-dir", None), ("--backing-cas-dir", None))
+    cas_p.add_argument("--cas-dir", default=None, help=argparse.SUPPRESS)
+    cas_p.add_argument("--backing-cas-dir", default=None)
     for n in ("--input", "--param"):
         io_p.add_argument(n, action="append", default=[])
     mode_p.add_argument("--target", dest="exec_target", default="auto")
@@ -1029,6 +1112,18 @@ def build_parser() -> argparse.ArgumentParser:
     _opts(p_msync, ("--lock", "models.lock.json"))
     p_msync.add_argument("--dest", required=True)
     p_msync.add_argument("names", nargs="*")
+
+    p_hist = _add_sub(sub, "history", _cmd_history, [cas_p])
+    _opts(
+        p_hist,
+        ("--op", None),
+        ("--node", None),
+        ("--platform", None),
+    )
+    p_hist.add_argument("--status", choices=("ok", "cached", "error"), default=None)
+    p_hist.add_argument("--limit", type=int, default=50)
+    p_hist.add_argument("--json", dest="as_json", action="store_true", default=False)
+    p_hist.add_argument("--sync-target", action="append", default=[])
 
     p_smoke = _add_sub(sub, "smoke", _cmd_smoke, [cas_p, io_p])
     p_smoke.add_argument("spec")

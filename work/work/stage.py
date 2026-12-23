@@ -32,13 +32,15 @@ from typing import (
 )
 
 from .hashing import canonical_json, canonicalize_param, check_stage_layout, normalize_op
-from .store import Store
+from .io import walk_regular_files
+from .store import Store, _validate_manifest
 from .types import (
     MAX_META_BYTES,
     ArtifactKind,
     ArtifactRef,
     BatchSize,
     CacheHit,
+    CasMissError,
     Dir,
     File,
     MaterializeStore,
@@ -348,6 +350,236 @@ def extract_stage_inputs(
         else:
             params[name] = _enc(name, val)
     return cas_in, params, models
+
+
+class ManifestBlobReader(Protocol):
+    """Minimal read-only blob lookup interface for sizing `Dir` manifests."""
+
+    def has_blob(self, digest: str) -> bool: ...
+    def get_bytes(self, digest: str) -> bytes: ...
+
+
+def _canonicalize_meta_value(val: Any) -> Any:
+    """Recursively canonicalize metadata without ever leaking `ModelRef._local_path`."""
+    if val is None:
+        return None
+    if isinstance(val, ModelRef):
+        return {"name": val.name, "digest": val.digest}
+    if isinstance(val, (File, Dir)):
+        return _canonicalize_meta_value(val.meta) if val.meta is not None else None
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_meta_value(item) for item in val]
+    if isinstance(val, Mapping):
+        return {
+            str(k): _canonicalize_meta_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {
+            f.name: _canonicalize_meta_value(getattr(val, f.name))
+            for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
+        }
+    return canonicalize_param(val)
+
+
+def _extract_input_meta_node(val: Any) -> Any:
+    if isinstance(val, (File, Dir)):
+        return _canonicalize_meta_value(val.meta) if val.meta is not None else None
+    if isinstance(val, ModelRef):
+        return None
+    if isinstance(val, (list, tuple)):
+        items = [_extract_input_meta_node(x) for x in val]
+        return items if any(x is not None for x in items) else None
+    if isinstance(val, Mapping):
+        mapped = {
+            str(k): sub
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            if (sub := _extract_input_meta_node(v)) is not None
+        }
+        return mapped or None
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        fields_meta = {
+            f.name: sub
+            for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
+            if (sub := _extract_input_meta_node(getattr(val, f.name))) is not None
+        }
+        return fields_meta or None
+    return None
+
+
+def extract_input_meta(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract canonical `.meta` trees from all input `File`/`Dir` handles."""
+    out: dict[str, Any] = {}
+    for name, val in sorted(values.items()):
+        if (sub := _extract_input_meta_node(val)) is not None:
+            out[str(name)] = sub
+    return out
+
+
+def _extract_output_meta_elem(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, (File, Dir)):
+        return _canonicalize_meta_value(val.meta) if val.meta is not None else None
+    if isinstance(val, ModelRef):
+        return {"name": val.name, "digest": val.digest}
+    if isinstance(val, tuple):
+        tupled = {
+            f"out_{i}": sub
+            for i, item in enumerate(val)
+            if (sub := _extract_output_meta_elem(item)) is not None
+        }
+        return tupled or None
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        dc_meta = {
+            f.name: sub
+            for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
+            if (sub := _extract_output_meta_elem(getattr(val, f.name))) is not None
+        }
+        return dc_meta or None
+    return _canonicalize_meta_value(val)
+
+
+def extract_output_meta(result: Any) -> dict[str, Any]:
+    """Extract canonical output metadata (handles, dataclasses, tuples, ModelRefs, scalars)."""
+    if result is None:
+        return {}
+    if isinstance(result, (File, Dir)):
+        if result.meta is None:
+            return {}
+        canon = _canonicalize_meta_value(result.meta)
+        return dict(canon) if isinstance(canon, Mapping) else {"value": canon}
+    if isinstance(result, ModelRef):
+        return {"name": result.name, "digest": result.digest}
+    if isinstance(result, tuple):
+        return {
+            f"out_{i}": sub
+            for i, item in enumerate(result)
+            if (sub := _extract_output_meta_elem(item)) is not None
+        }
+    if dataclasses.is_dataclass(result) and not isinstance(result, type):
+        return {
+            f.name: sub
+            for f in sorted(dataclasses.fields(result), key=lambda x: x.name)
+            if (sub := _extract_output_meta_elem(getattr(result, f.name))) is not None
+        }
+    if isinstance(result, Mapping):
+        return {
+            str(k): _canonicalize_meta_value(v)
+            for k, v in sorted(result.items(), key=lambda kv: str(kv[0]))
+        }
+    return {"value": _canonicalize_meta_value(result)}
+
+
+def _single_handle_stats(
+    handle: File[Any] | Dir[Any],
+    reader: ManifestBlobReader | None,
+) -> dict[str, int] | None:
+    if isinstance(handle, File):
+        if handle.ref is not None:
+            sz = handle.ref.size_bytes
+        elif handle._local_path is not None and handle._local_path.is_file():
+            sz = handle._local_path.stat().st_size
+        else:
+            return None
+        return {"total_bytes": sz, "file_count": 1, "max_file_bytes": sz}
+    if handle.ref is not None and reader is not None:
+        try:
+            raw_manifest = reader.get_bytes(handle.ref.digest)
+        except CasMissError:
+            raw_manifest = None
+        if raw_manifest is not None:
+            entries = _validate_manifest(json.loads(raw_manifest.decode()))
+            sizes = [int(e["size"]) for e in entries]
+            return {
+                "total_bytes": sum(sizes),
+                "file_count": len(sizes),
+                "max_file_bytes": max(sizes, default=0),
+            }
+    if handle._local_path is not None and handle._local_path.is_dir():
+        sizes = [fp.stat().st_size for _, fp in walk_regular_files(handle._local_path)]
+        return {
+            "total_bytes": sum(sizes),
+            "file_count": len(sizes),
+            "max_file_bytes": max(sizes, default=0),
+        }
+    return None
+
+
+def _collect_handles_in_collection(val: Any) -> list[File[Any] | Dir[Any]]:
+    if isinstance(val, (File, Dir)):
+        return [val]
+    out: list[File[Any] | Dir[Any]] = []
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            out.extend(_collect_handles_in_collection(item))
+    elif isinstance(val, Mapping):
+        for _, item in sorted(val.items(), key=lambda kv: str(kv[0])):
+            out.extend(_collect_handles_in_collection(item))
+    elif (
+        dataclasses.is_dataclass(val)
+        and not isinstance(val, type)
+        and not isinstance(val, ModelRef)
+    ):
+        for f in dataclasses.fields(val):
+            out.extend(_collect_handles_in_collection(getattr(val, f.name)))
+    return out
+
+
+def compute_handle_stats_map(
+    values: Mapping[str, Any],
+    *,
+    reader: ManifestBlobReader | None = None,
+) -> dict[str, dict[str, int]]:
+    """Compute payload byte & file-count stats for every File, Dir, and collection of handles."""
+    stats: dict[str, dict[str, int]] = {}
+
+    def _visit(prefix: str, val: Any) -> None:
+        if isinstance(val, (File, Dir)):
+            if (st := _single_handle_stats(val, reader)) is not None:
+                stats[_slot_key(prefix)] = st
+            return
+        if isinstance(val, (list, tuple, Mapping)):
+            handles = _collect_handles_in_collection(val)
+            if not handles:
+                return
+            resolved = [st for h in handles if (st := _single_handle_stats(h, reader)) is not None]
+            if resolved:
+                stats[_slot_key(prefix)] = {
+                    "handle_count": len(handles),
+                    "total_bytes": sum(s["total_bytes"] for s in resolved),
+                    "file_count": sum(s["file_count"] for s in resolved),
+                    "max_file_bytes": max((s["max_file_bytes"] for s in resolved), default=0),
+                }
+            return
+        if (
+            dataclasses.is_dataclass(val)
+            and not isinstance(val, type)
+            and not isinstance(val, ModelRef)
+        ):
+            for f in sorted(dataclasses.fields(val), key=lambda x: x.name):
+                _visit(f"{prefix}__{f.name}", getattr(val, f.name))
+
+    for name, val in sorted(values.items()):
+        _visit(name, val)
+    return stats
+
+
+def compute_output_stats(
+    result: Any, *, reader: ManifestBlobReader | None = None
+) -> dict[str, dict[str, int]]:
+    if isinstance(result, tuple):
+        return compute_handle_stats_map(
+            {f"out_{i}": item for i, item in enumerate(result)}, reader=reader
+        )
+    if (
+        dataclasses.is_dataclass(result)
+        and not isinstance(result, type)
+        and not isinstance(result, (File, Dir, ModelRef))
+    ):
+        fields_map = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
+        return compute_handle_stats_map(fields_map, reader=reader)
+    return compute_handle_stats_map({"out": result}, reader=reader)
 
 
 def materialize_stage_inputs(

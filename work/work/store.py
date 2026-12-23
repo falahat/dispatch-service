@@ -22,7 +22,15 @@ from typing import Any, Protocol
 
 from .hashing import canonical_json, sha256_bytes, sha256_file
 from .io import check_manifest_relpath, walk_regular_files
-from .types import ActionRecord, ArtifactRef, CasMissError, IntegrityError, validate_digest
+from .types import (
+    ActionRecord,
+    ArtifactRef,
+    CasMissError,
+    IntegrityError,
+    StageRunRecord,
+    StageRunStatus,
+    validate_digest,
+)
 
 _OCTET = "application/octet-stream"
 _MANIFEST_MT = "application/vnd.dispatch.manifest+json"
@@ -227,6 +235,19 @@ class Store(Protocol):
     def ref_rm(self, uri: str) -> bool: ...
     def record_invocation(self, job_id: str, invocation: Mapping[str, Any]) -> None: ...
     def get_invocation(self, job_id: str) -> dict[str, Any] | None: ...
+    def record_stage_run(self, record: StageRunRecord) -> bool: ...
+    def record_stage_runs(self, records: Sequence[StageRunRecord]) -> int: ...
+    def query_stage_runs(
+        self,
+        *,
+        exact_op: str | None = None,
+        op_substr: str | None = None,
+        runner_node: str | None = None,
+        gpu_model: str | None = None,
+        status: StageRunStatus | None = None,
+        limit: int = 100,
+    ) -> list[StageRunRecord]: ...
+    def known_stage_run_ids(self) -> set[str]: ...
 
 
 _SCHEMA = (
@@ -239,7 +260,95 @@ _SCHEMA = (
     "media_type TEXT NOT NULL DEFAULT '', updated_ts INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS invocations (job_id TEXT PRIMARY KEY,"
     "invocation_json TEXT NOT NULL, created_ts INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS stage_runs ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "run_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,"
+    "ts_ms INTEGER NOT NULL, action_key TEXT NOT NULL DEFAULT '',"
+    "op TEXT NOT NULL, status TEXT NOT NULL,"
+    "runner_node TEXT NOT NULL DEFAULT 'local', gpu_model TEXT NOT NULL DEFAULT '',"
+    "cpu_count INTEGER NOT NULL DEFAULT 0, wall_s REAL NOT NULL DEFAULT 0.0,"
+    "cost_usd REAL NOT NULL DEFAULT 0.0, peak_rss_mb INTEGER,"
+    "peak_vram_mb INTEGER, dirty INTEGER NOT NULL DEFAULT 0,"
+    "git_sha TEXT NOT NULL DEFAULT '', semantic_params_json TEXT NOT NULL DEFAULT '{}',"
+    "input_meta_json TEXT NOT NULL DEFAULT '{}', output_meta_json TEXT NOT NULL DEFAULT '{}',"
+    "input_stats_json TEXT NOT NULL DEFAULT '{}', output_stats_json TEXT NOT NULL DEFAULT '{}',"
+    "error_type TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '',"
+    "UNIQUE(run_id, seq));"
+    "CREATE INDEX IF NOT EXISTS idx_stage_runs_op_node_ts "
+    "ON stage_runs (op, runner_node, status, ts_ms DESC);"
+    "CREATE INDEX IF NOT EXISTS idx_stage_runs_op_gpu_ts "
+    "ON stage_runs (op, gpu_model, status, ts_ms DESC);"
+    "CREATE INDEX IF NOT EXISTS idx_stage_runs_ts ON stage_runs (ts_ms DESC);"
 )
+
+_STAGE_RUN_INSERT_SQL = (
+    "INSERT OR IGNORE INTO stage_runs ("
+    "run_id, seq, ts_ms, action_key, op, status, runner_node, gpu_model, cpu_count,"
+    "wall_s, cost_usd, peak_rss_mb, peak_vram_mb, dirty, git_sha,"
+    "semantic_params_json, input_meta_json, output_meta_json,"
+    "input_stats_json, output_stats_json, error_type, error_message"
+    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+
+
+def _stage_run_params(record: StageRunRecord) -> tuple[Any, ...]:
+    return (
+        record.run_id,
+        record.seq,
+        record.ts_ms,
+        record.action_key,
+        record.op,
+        record.status,
+        record.runner_node,
+        record.gpu_model,
+        record.cpu_count,
+        record.wall_s,
+        record.cost_usd,
+        record.peak_rss_mb,
+        record.peak_vram_mb,
+        1 if record.dirty else 0,
+        record.git_sha,
+        canonical_json(record.semantic_params),
+        canonical_json(record.input_meta),
+        canonical_json(record.output_meta),
+        canonical_json(record.input_stats),
+        canonical_json(record.output_stats),
+        record.error_type,
+        record.error_message,
+    )
+
+
+def _stage_run_from_row(row: sqlite3.Row) -> StageRunRecord:
+    return StageRunRecord.from_dict(
+        {
+            "run_id": str(row["run_id"]),
+            "seq": int(row["seq"]),
+            "ts_ms": int(row["ts_ms"]),
+            "action_key": str(row["action_key"]),
+            "op": str(row["op"]),
+            "status": str(row["status"]),
+            "runner_node": str(row["runner_node"]),
+            "gpu_model": str(row["gpu_model"]),
+            "cpu_count": int(row["cpu_count"]),
+            "wall_s": float(row["wall_s"]),
+            "cost_usd": float(row["cost_usd"]),
+            "peak_rss_mb": (
+                None if row["peak_rss_mb"] is None else int(row["peak_rss_mb"])
+            ),
+            "peak_vram_mb": (
+                None if row["peak_vram_mb"] is None else int(row["peak_vram_mb"])
+            ),
+            "dirty": bool(row["dirty"]),
+            "git_sha": str(row["git_sha"]),
+            "semantic_params": json.loads(str(row["semantic_params_json"])),
+            "input_meta": json.loads(str(row["input_meta_json"])),
+            "output_meta": json.loads(str(row["output_meta_json"])),
+            "input_stats": json.loads(str(row["input_stats_json"])),
+            "output_stats": json.loads(str(row["output_stats_json"])),
+            "error_type": str(row["error_type"]),
+            "error_message": str(row["error_message"]),
+        }
+    )
 
 
 class _SqliteAcIndex:
@@ -351,6 +460,57 @@ class _SqliteAcIndex:
         rows = self._rows("SELECT invocation_json FROM invocations WHERE job_id=?", (job_id,))
         return dict(json.loads(str(rows[0][0]))) if rows else None
 
+    def record_stage_run(self, record: StageRunRecord) -> bool:
+        return self._run(_STAGE_RUN_INSERT_SQL, _stage_run_params(record)) > 0
+
+    def record_stage_runs(self, records: Sequence[StageRunRecord]) -> int:
+        if not records:
+            return 0
+        inserted = 0
+        with self._connect() as conn:
+            for rec in records:
+                rc = conn.execute(_STAGE_RUN_INSERT_SQL, _stage_run_params(rec)).rowcount
+                inserted += max(0, rc)
+        return inserted
+
+    def query_stage_runs(
+        self,
+        *,
+        exact_op: str | None = None,
+        op_substr: str | None = None,
+        runner_node: str | None = None,
+        gpu_model: str | None = None,
+        status: StageRunStatus | None = None,
+        limit: int = 100,
+    ) -> list[StageRunRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if exact_op is not None:
+            clauses.append("op = ?")
+            params.append(exact_op)
+        if op_substr is not None:
+            esc = op_substr.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("op LIKE ? ESCAPE '\\'")
+            params.append(f"%{esc}%")
+        if runner_node is not None:
+            clauses.append("runner_node = ?")
+            params.append(runner_node)
+        if gpu_model is not None:
+            clauses.append("gpu_model = ?")
+            params.append(gpu_model)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if isinstance(limit, bool) or limit <= 0:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        sql = f"SELECT * FROM stage_runs {where}ORDER BY ts_ms DESC, id DESC LIMIT ?"
+        params.append(int(limit))
+        return [_stage_run_from_row(r) for r in self._rows(sql, tuple(params))]
+
+    def known_stage_run_ids(self) -> set[str]:
+        return {str(r[0]) for r in self._rows("SELECT DISTINCT run_id FROM stage_runs")}
+
 
 class _IndexedStoreMixin:
     _index: _SqliteAcIndex
@@ -387,6 +547,34 @@ class _IndexedStoreMixin:
 
     def ref_rm(self, uri: str) -> bool:
         return self._index.ref_rm(uri)
+
+    def record_stage_run(self, record: StageRunRecord) -> bool:
+        return self._index.record_stage_run(record)
+
+    def record_stage_runs(self, records: Sequence[StageRunRecord]) -> int:
+        return self._index.record_stage_runs(records)
+
+    def query_stage_runs(
+        self,
+        *,
+        exact_op: str | None = None,
+        op_substr: str | None = None,
+        runner_node: str | None = None,
+        gpu_model: str | None = None,
+        status: StageRunStatus | None = None,
+        limit: int = 100,
+    ) -> list[StageRunRecord]:
+        return self._index.query_stage_runs(
+            exact_op=exact_op,
+            op_substr=op_substr,
+            runner_node=runner_node,
+            gpu_model=gpu_model,
+            status=status,
+            limit=limit,
+        )
+
+    def known_stage_run_ids(self) -> set[str]:
+        return self._index.known_stage_run_ids()
 
 
 class LocalStore(_IndexedStoreMixin):

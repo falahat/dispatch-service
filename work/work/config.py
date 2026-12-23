@@ -26,14 +26,25 @@ _GIT_REV_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 
 def validate_git_revision(revision: str) -> str:
-    """Validate a git commit OID (`7..64` hex chars; empty allowed when unpinned)."""
+    """Validate a git commit OID (`7..64` hex chars; empty allowed) and normalize lowercase."""
     if revision == "":
         return ""
     if not isinstance(revision, str) or not _GIT_REV_RE.match(revision):
         raise ValueError(
             f"Invalid git revision {revision!r}; expected 7-64 hex commit OID"
         )
-    return revision
+    return revision.lower()
+
+
+def git_revision_matches(head_sha: str, image_revision: str) -> bool:
+    """Return True if full `head_sha` matches a full or abbreviated hex `image_revision`."""
+    rev = validate_git_revision(image_revision)
+    if not rev:
+        return True
+    head = head_sha.strip().lower()
+    if not head or len(rev) > len(head):
+        return False
+    return head.startswith(rev)
 
 
 def _validate_gcp_ident(field_name: str, value: str) -> str:
@@ -176,7 +187,7 @@ class EnvLockEntry:
     image_ref: str = ""
 
     def __post_init__(self) -> None:
-        validate_git_revision(self.image_revision)
+        object.__setattr__(self, "image_revision", validate_git_revision(self.image_revision))
 
     def to_dict(self) -> dict[str, Any]:
         d = dataclasses.asdict(self)

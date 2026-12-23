@@ -16,10 +16,21 @@ import types
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Protocol, TextIO, TypeVar, Union, cast, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Protocol,
+    TextIO,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 
 from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
 from .executor import (
@@ -47,11 +58,9 @@ from .overlay import extract_dirty_overlay, pack_git_dirty_bundle, resolve_git_t
 from .stage import (
     Stage,
     Workflow,
-    _coerce_value,
     _decode_dc,
     _decode_seq,
     _safe_hints,
-    _unwrap_opt,
     collect_output_handles,
     extract_stage_inputs,
     reconstruct_stage_output,
@@ -353,21 +362,54 @@ def _encode_spec_value(
     raise TypeError(f"Unsupported type for RunSpec: {type(val).__name__}")
 
 
+def _strip_annotated(tp: Any) -> Any:
+    while get_origin(tp) is Annotated:
+        tp = get_args(tp)[0]
+    return tp
+
+
+def _decode_mapping_key(key: Any, k_t: Any) -> Any:
+    inner = _strip_annotated(k_t)
+    if not isinstance(key, str):
+        raise TypeError(f"JSON mapping key must be str, got {type(key).__name__}")
+    if inner in (Any, object, str):
+        return key
+    if get_origin(inner) is Literal:
+        return _decode_spec_value(key, inner)
+    if inner is int:
+        return int(key)
+    if isinstance(inner, type) and issubclass(inner, Enum):
+        for member in inner:
+            if type(member.value) is str and member.value == key:
+                return member
+        raise ValueError(f"{key!r} is not a valid {inner.__name__}")
+    raise TypeError(f"Cannot decode mapping key {key!r} as {inner!r}")
+
+
 def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any]:
     kind = node.get("__handle__")
     if kind not in ("file", "dir"):
         raise ValueError(f"Unknown handle kind in RunSpec: {kind!r}")
-    ref = ArtifactRef.from_dict(node["ref"])
-    fname = validate_filename(str(node["filename"]))
-    inner = _unwrap_opt(tp)
+    inner = _strip_annotated(tp)
     origin = get_origin(inner) or inner
+    if inner not in (Any, object):
+        if origin not in (File, Dir):
+            raise TypeError(f"Expected {inner!r}, got RunSpec {kind} handle")
+        if origin is File and kind != "file":
+            raise TypeError(f"Expected File handle, got {kind!r}")
+        if origin is Dir and kind != "dir":
+            raise TypeError(f"Expected Dir handle, got {kind!r}")
+    ref_raw = node.get("ref")
+    if not isinstance(ref_raw, Mapping):
+        raise IntegrityError(f"Handle ref must be a mapping, got {type(ref_raw).__name__}")
+    ref = ArtifactRef.from_dict(ref_raw)
+    fname_raw = node.get("filename")
+    if not isinstance(fname_raw, str):
+        raise IntegrityError(f"Handle filename must be str, got {type(fname_raw).__name__}")
+    fname = validate_filename(fname_raw)
     meta_t = get_args(inner)[0] if (origin in (File, Dir) and get_args(inner)) else Any
     raw_meta = node.get("meta")
-    meta = (
-        None
-        if (raw_meta is None or meta_t is type(None))
-        else _decode_spec_value(raw_meta, meta_t)
-    )
+    meta = None if raw_meta is None else _decode_spec_value(raw_meta, meta_t)
     return (
         Dir(ref, filename=fname, meta=meta)
         if kind == "dir"
@@ -376,65 +418,132 @@ def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any
 
 
 def _decode_spec_value(node: Any, tp: Any = Any) -> Any:
-    """Recursively decode RunSpec values back into typed handles, `.meta`, dataclasses, tuples."""
-    if node is None or tp is type(None):
-        return None
-    inner = _unwrap_opt(tp)
+    """Strictly decode RunSpec JSON values into typed handles, `.meta`, dataclasses, and scalars."""
+    inner = _strip_annotated(tp)
     origin = get_origin(inner)
+
+    if origin in (Union, types.UnionType):
+        arms = get_args(inner)
+        if node is None:
+            if type(None) in arms:
+                return None
+            raise TypeError(f"Expected {inner!r}, got None")
+        for arm in arms:
+            if arm is type(None):
+                continue
+            try:
+                return _decode_spec_value(node, arm)
+            except (TypeError, ValueError):
+                continue
+        raise TypeError(f"Cannot decode RunSpec value {node!r} as {inner!r}")
+
+    if inner is type(None):
+        if node is None:
+            return None
+        raise TypeError(f"Expected None, got {type(node).__name__}")
+    if node is None:
+        if inner in (Any, object):
+            return None
+        raise TypeError(f"Expected {inner!r}, got None")
+
+    if origin is Literal:
+        allowed = get_args(inner)
+        for cand in allowed:
+            if type(node) is type(cand) and node == cand:
+                return node
+        raise ValueError(f"Expected one of {allowed!r}, got {node!r}")
 
     if isinstance(node, Mapping):
         if "__handle__" in node:
             return _decode_handle_node(node, inner)
         if len(node) == 1 and "__model__" in node:
-            return ModelRef(name=str(node["__model__"]))
+            if inner not in (Any, object, ModelRef):
+                raise TypeError(f"Expected {inner!r}, got RunSpec ModelRef")
+            m_name = node["__model__"]
+            if not isinstance(m_name, str) or not m_name:
+                raise IntegrityError(f"Invalid ModelRef name in RunSpec: {m_name!r}")
+            return ModelRef(name=m_name)
         if len(node) == 1 and "__tuple__" in node:
-            items = list(node["__tuple__"])
+            raw_items = node["__tuple__"]
+            if not isinstance(raw_items, list):
+                raise IntegrityError(
+                    f"__tuple__ payload must be list, got {type(raw_items).__name__}"
+                )
+            if inner in (Any, object, tuple):
+                return tuple(_decode_spec_value(x, Any) for x in raw_items)
             if origin is tuple:
-                return _decode_seq(inner, items, lambda t, x: _decode_spec_value(x, t), strict=True)
-            if origin in (Union, types.UnionType):
-                for member in [a for a in get_args(inner) if a is not type(None)]:
-                    if get_origin(_unwrap_opt(member)) is tuple:
-                        try:
-                            return _decode_spec_value(node, member)
-                        except (TypeError, ValueError):
-                            continue
-            return tuple(_decode_spec_value(x, Any) for x in items)
-        if "__seq__" in node:
-            items = list(node["__seq__"])
-            if origin in (list, Sequence, tuple):
-                return _decode_seq(inner, items, lambda t, x: _decode_spec_value(x, t), strict=True)
-            decoded = [_decode_spec_value(x, Any) for x in items]
-            return tuple(decoded) if bool(node.get("is_tuple", False)) else decoded
-        if len(node) == 1 and "__map__" in node:
-            return _decode_spec_value(node["__map__"], inner)
+                return _decode_seq(
+                    inner, raw_items, lambda t, x: _decode_spec_value(x, t), strict=True
+                )
+            if origin is Sequence:
+                elem_t = get_args(inner)[0] if get_args(inner) else Any
+                return tuple(_decode_spec_value(x, elem_t) for x in raw_items)
+            raise TypeError(f"Expected {inner!r}, got tuple")
+        if inner in (File, Dir, ModelRef) or origin in (File, Dir):
+            raise TypeError(f"Expected {inner!r}, got plain dict")
         if isinstance(inner, type) and dataclasses.is_dataclass(inner):
             return _decode_dc(inner, node, lambda t, x: _decode_spec_value(x, t), strict=True)
+        if inner in (Any, object, dict, Mapping):
+            return {str(k): _decode_spec_value(v, Any) for k, v in node.items()}
         if origin in (dict, Mapping):
-            k_t, v_t = get_args(inner) if len(get_args(inner)) == 2 else (Any, Any)
+            t_args = get_args(inner)
+            k_t, v_t = t_args if len(t_args) == 2 else (Any, Any)
             return {
-                _coerce_value(k_t, k, strict=True): _decode_spec_value(v, v_t)
+                _decode_mapping_key(k, k_t): _decode_spec_value(v, v_t)
                 for k, v in node.items()
             }
-        if origin in (Union, types.UnionType):
-            for member in [a for a in get_args(inner) if a is not type(None)]:
-                try:
-                    return _decode_spec_value(node, member)
-                except (TypeError, ValueError):
-                    continue
-        return {str(k): _decode_spec_value(v, Any) for k, v in node.items()}
+        raise TypeError(f"Expected {inner!r}, got dict")
 
     if isinstance(node, list):
-        if origin in (list, Sequence, tuple):
+        if inner in (Any, object, list, Sequence):
+            return [_decode_spec_value(x, Any) for x in node]
+        if origin in (list, Sequence):
             return _decode_seq(inner, node, lambda t, x: _decode_spec_value(x, t), strict=True)
-        if origin in (Union, types.UnionType):
-            for member in [a for a in get_args(inner) if a is not type(None)]:
-                try:
-                    return _decode_spec_value(node, member)
-                except (TypeError, ValueError):
-                    continue
-        return [_decode_spec_value(x, Any) for x in node]
+        raise TypeError(f"Expected {inner!r}, got list")
 
-    return _coerce_value(tp, node, strict=True)
+    if inner in (Any, object):
+        if isinstance(node, bool | int | float | str):
+            return node
+        raise TypeError(f"Unsupported RunSpec scalar type: {type(node).__name__}")
+    if inner is bool:
+        if isinstance(node, bool):
+            return node
+        raise TypeError(f"Expected bool, got {type(node).__name__}")
+    if inner is int:
+        if isinstance(node, int) and not isinstance(node, bool):
+            return node
+        raise TypeError(f"Expected int, got {type(node).__name__}")
+    if inner is float:
+        if isinstance(node, int | float) and not isinstance(node, bool):
+            fval = float(node)
+            if math.isnan(fval) or math.isinf(fval):
+                raise ValueError(f"Non-finite float not allowed in RunSpec: {node!r}")
+            return fval
+        raise TypeError(f"Expected float, got {type(node).__name__}")
+    if inner is str:
+        if isinstance(node, str):
+            return node
+        raise TypeError(f"Expected str, got {type(node).__name__}")
+    if inner is Decimal:
+        if isinstance(node, str) or (isinstance(node, int | float) and not isinstance(node, bool)):
+            try:
+                dval = Decimal(str(node))
+            except InvalidOperation as exc:
+                raise ValueError(f"Invalid Decimal value in RunSpec: {node!r}") from exc
+            if dval.is_nan() or dval.is_infinite():
+                raise ValueError(f"Non-finite Decimal not allowed in RunSpec: {node!r}")
+            return dval
+        raise TypeError(f"Expected Decimal-compatible scalar, got {type(node).__name__}")
+    if inner is Path:
+        if isinstance(node, str):
+            return Path(node)
+        raise TypeError(f"Expected str for Path, got {type(node).__name__}")
+    if isinstance(inner, type) and issubclass(inner, Enum):
+        for member in inner:
+            if type(member.value) is type(node) and member.value == node:
+                return member
+        raise ValueError(f"{node!r} is not a valid {inner.__name__}")
+    raise TypeError(f"Cannot decode RunSpec value {node!r} ({type(node).__name__}) as {inner!r}")
 
 
 @dataclass(frozen=True)
@@ -517,18 +626,29 @@ class RunSpec:
                     f"RunSpec.dirty_deleted_paths entries must be str, got {item!r}"
                 )
             deleted_paths.append(item)
+        run_id_raw, target_ref_raw = data.get("run_id"), data.get("target_ref")
+        if not isinstance(run_id_raw, str) or not isinstance(target_ref_raw, str):
+            raise IntegrityError("RunSpec.run_id and target_ref must be str")
+        env_key_raw = data.get("env_compat_key", "local")
+        ident_raw = data.get("identity_hex", "local")
+        res_rel_raw = data.get("result_relpath", "")
+        t_name_raw = data.get("target_name", "cloudrun")
+        if not all(
+            isinstance(x, str) for x in (env_key_raw, ident_raw, res_rel_raw, t_name_raw)
+        ):
+            raise IntegrityError("RunSpec string metadata fields must be str")
         return cls(
-            run_id=str(data["run_id"]),
-            target_ref=str(data["target_ref"]),
+            run_id=run_id_raw,
+            target_ref=target_ref_raw,
             inputs=dict(inputs_raw),
             params=dict(params_raw),
             dirty=dirty_raw,
             dirty_bundle_ref=ArtifactRef.from_dict(b_raw) if b_raw is not None else None,
             dirty_deleted_paths=tuple(deleted_paths),
-            env_compat_key=str(data.get("env_compat_key", "local")),
-            identity_hex=str(data.get("identity_hex", "local")),
-            result_relpath=str(data.get("result_relpath", "")),
-            target_name=str(data.get("target_name", "cloudrun")),
+            env_compat_key=env_key_raw,
+            identity_hex=ident_raw,
+            result_relpath=res_rel_raw,
+            target_name=t_name_raw,
         )
 
 
@@ -647,10 +767,10 @@ def _load_target_from_ref(target_ref: str) -> Stage[Any, Any] | Workflow[Any, An
     return obj
 
 
-def _evict_modules_under(root: Path, root_pkg: str) -> None:
+def _evict_modules_under(root: Path, root_pkg: str = "") -> None:
     resolved = root.resolve()
     for name, mod in list(sys.modules.items()):
-        if name == root_pkg or name.startswith(f"{root_pkg}."):
+        if root_pkg and (name == root_pkg or name.startswith(f"{root_pkg}.")):
             del sys.modules[name]
             continue
         mod_file = getattr(mod, "__file__", None)
@@ -658,7 +778,7 @@ def _evict_modules_under(root: Path, root_pkg: str) -> None:
             if Path(mod_file).resolve().is_relative_to(resolved):
                 del sys.modules[name]
             continue
-        # Also evict PEP 420 namespace packages (`__file__ is None`) rooted under `base_src`.
+        # Also evict PEP 420 namespace packages (`__file__ is None`) rooted under `root`.
         mod_path = getattr(mod, "__path__", None)
         if mod_path is not None:
             for entry in list(mod_path):
@@ -693,6 +813,7 @@ def execute_run_spec(
     )
     result_dest = _entry_target(eff_backing, spec.result_relpath)
     base_src = Path(app_src).resolve() if app_src is not None else Path.cwd().resolve()
+    overlay_dir: Path | None = None
     overlay_created: Path | None = None
     old_sys_path, old_cwd = list(sys.path), Path.cwd()
     old_pythonpath = os.environ.get("PYTHONPATH")
@@ -716,6 +837,7 @@ def execute_run_spec(
                 eff_src = extract_dirty_overlay(
                     base_src, ov_dir, bundle_bytes=b_bytes, deleted_paths=spec.dirty_deleted_paths
                 )
+                overlay_dir = eff_src
                 overlay_created = eff_src if scratch_src is None else None
                 sys.path[:] = [
                     str(eff_src),
@@ -826,6 +948,8 @@ def execute_run_spec(
                 os.chdir(old_cwd)
             except OSError:
                 pass
+            if overlay_dir is not None:
+                _evict_modules_under(overlay_dir)
             if overlay_created is not None:
                 safe_rmtree(overlay_created)
 
@@ -894,7 +1018,9 @@ class CloudRunPushExecutor:
         self._remaining_budget_usd = eff_budget
         self._budget_lock = threading.Lock()
         self.cas_client = (
-            cas_client if cas_client is not None else GcsCasClient(target.bucket, target.cas_prefix)
+            cas_client
+            if cas_client is not None
+            else GcsCasClient(target.bucket, target.cas_prefix, project=target.project)
         )
         self.job_transport: CloudRunJobTransport = (
             job_transport if job_transport is not None else GcloudRunJobTransport()
@@ -1121,6 +1247,8 @@ class CloudRunPushExecutor:
             run_id = uuid.uuid4().hex
             spec_relpath = f"runs/{run_id}/request.json"
             result_relpath = f"runs/{run_id}/result.json"
+            spec_obj = self.cas_client.run_object(run_id, "request.json")
+            result_obj = self.cas_client.run_object(run_id, "result.json")
             spec = RunSpec(
                 run_id=run_id, target_ref=target_ref, inputs=spec_inputs, params=spec_params,
                 dirty=is_dirty, dirty_bundle_ref=dirty_bundle_ref,
@@ -1128,7 +1256,7 @@ class CloudRunPushExecutor:
                 identity_hex=self.identity_hex, result_relpath=result_relpath,
                 target_name=self.target.name,
             )
-            self.cas_client.write_json(f"{self.target.cas_prefix}/{spec_relpath}", spec.to_dict())
+            self.cas_client.write_json(spec_obj, spec.to_dict())
 
             container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
             t0 = time.monotonic()
@@ -1157,8 +1285,7 @@ class CloudRunPushExecutor:
                 if status.state == "failed":
                     confirmed_terminal = True
                     err_detail = status.message
-                    res_obj = f"{self.target.cas_prefix}/{result_relpath}"
-                    if (raw_r := self.cas_client.read_json(res_obj)) is not None:
+                    if (raw_r := self.cas_client.read_json(result_obj)) is not None:
                         if parsed_err := RunResult.from_dict(raw_r).error:
                             err_detail = parsed_err
                     raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
@@ -1169,7 +1296,7 @@ class CloudRunPushExecutor:
                         time.sleep(self.poll_interval_s)
 
             wall_s = round(time.monotonic() - t0, 4)
-            raw_result = self.cas_client.read_json(f"{self.target.cas_prefix}/{result_relpath}")
+            raw_result = self.cas_client.read_json(result_obj)
             if raw_result is None:
                 raise RuntimeError(
                     f"Cloud Run execution {exec_name} succeeded but missing result "

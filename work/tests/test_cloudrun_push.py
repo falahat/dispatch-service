@@ -10,9 +10,11 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from decimal import Decimal
+from enum import Enum, IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -24,6 +26,7 @@ from work import (
     CasMissError,
     CloudRunPushExecutor,
     CloudRunTargetSpec,
+    Dir,
     DirtyTreeError,
     EnvLock,
     EnvLockEntry,
@@ -34,6 +37,7 @@ from work import (
     GcloudRunJobTransport,
     GcsCasClient,
     IntegrityError,
+    ModelRef,
     NoQualifiedTargetError,
     OutputArtifact,
     PlatformConfig,
@@ -52,6 +56,8 @@ from work import (
     validate_target_ref,
 )
 from work.cloudrun import _decode_spec_value, _encode_spec_value, _win_to_wsl_path
+from work.config import git_revision_matches
+from work.executor import ensure_clean_or_warn
 from work.gcs import is_gcs_not_found, validate_identity, validate_run_id
 from work.hashing import sha256_bytes
 from work.overlay import _assert_no_symlink_inside, _git_dirty_paths, resolve_git_toplevel
@@ -1061,7 +1067,7 @@ def test_review_issue3_dataclass_handles_meta_optional_and_bad_handle_kind(tmp_p
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "nested.py").write_text(
         "from __future__ import annotations\n"
-        "from dataclasses import dataclass\n"
+        "from dataclasses import dataclass, replace\n"
         "import work\n"
         "from work import File, stage\n"
         "@dataclass(frozen=True)\n"
@@ -1819,6 +1825,283 @@ def test_round3_bug4_no_silent_fallbacks_in_exec_spec_and_run_spec_from_dict(
                 stderr=io.StringIO(),
             )
     finally:
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
+    @dataclass(frozen=True)
+    class MetaA:
+        fps: int
+
+    @dataclass(frozen=True)
+    class MetaB:
+        tag: str
+
+    class Mode(Enum):
+        FAST = "fast"
+
+    class Level(IntEnum):
+        ONE = 1
+
+    f_ref = ArtifactRef(sha256_bytes(b"f"), 1, "blob").to_dict()
+    d_ref = ArtifactRef(
+        sha256_bytes(b"d"), 1, "manifest", "application/vnd.dispatch.manifest+json"
+    ).to_dict()
+    file_node = {"__handle__": "file", "ref": f_ref, "filename": "a.bin", "meta": {"fps": 60}}
+    dir_node = {"__handle__": "dir", "ref": d_ref, "filename": "frames", "meta": {"tag": "ok"}}
+
+    # 1. Union dispatch runs FIRST for handles, tuples/lists, dicts, scalars, and None.
+    dec_f = _decode_spec_value(file_node, File[MetaA] | Dir[MetaB])
+    assert isinstance(dec_f, File) and dec_f.meta == MetaA(fps=60)
+    dec_d = _decode_spec_value(dir_node, File[MetaA] | Dir[MetaB])
+    assert isinstance(dec_d, Dir) and dec_d.meta == MetaB(tag="ok")
+    dec_f2 = _decode_spec_value(
+        {"__handle__": "file", "ref": f_ref, "filename": "a.bin", "meta": {"tag": "b"}},
+        File[MetaA] | File[MetaB],
+    )
+    assert isinstance(dec_f2, File) and dec_f2.meta == MetaB(tag="b")
+    assert _decode_spec_value("42", int | str) == "42"
+    assert _decode_spec_value(42, int | str) == 42
+    assert _decode_spec_value(None, int | None) is None
+    with pytest.raises(TypeError):
+        _decode_spec_value(None, int | str)
+    with pytest.raises(TypeError):
+        _decode_spec_value(True, int | str)
+    assert _decode_spec_value({"__tuple__": [1, 2]}, tuple[int, int] | list[str]) == (1, 2)
+    assert _decode_spec_value(["x"], tuple[int, int] | list[str]) == ["x"]
+    with pytest.raises(TypeError):
+        _decode_spec_value([1, 2], tuple[int, int] | list[str])
+
+    # 2. _decode_handle_node rejects mismatched handle kind, non-handle types, and bad meta.
+    with pytest.raises(TypeError):
+        _decode_spec_value(file_node, Dir[MetaA])
+    with pytest.raises(TypeError):
+        _decode_spec_value(dir_node, File[MetaB])
+    for bad_t in (int, str, MetaA, Path, Mode):
+        with pytest.raises(TypeError):
+            _decode_spec_value(file_node, bad_t)
+    with pytest.raises(TypeError):
+        _decode_spec_value(file_node, File[None])
+    assert isinstance(_decode_spec_value(file_node, Any), File)
+    for handle_t in (File[None], Dir[None], File, ModelRef):
+        with pytest.raises(TypeError):
+            _decode_spec_value({"filename": "x"}, handle_t)
+
+    # 3. No silent untyped dict/list/__tuple__ fallback for concrete non-matching types.
+    concrete_types: tuple[Any, ...] = (int, str, Path, Mode, Level, File[None], MetaA)
+    for concrete_t in concrete_types:
+        with pytest.raises((TypeError, ValueError)):
+            _decode_spec_value({"unknown": 1}, concrete_t)
+        with pytest.raises(TypeError):
+            _decode_spec_value([1, 2], concrete_t)
+        with pytest.raises(TypeError):
+            _decode_spec_value({"__tuple__": [1, 2]}, concrete_t)
+    with pytest.raises(TypeError):
+        _decode_spec_value({"__tuple__": [1, 2]}, list[int])
+    with pytest.raises(TypeError):
+        _decode_spec_value([1, 2], tuple[int, int])
+    assert _decode_spec_value({"k": 1}, Any) == {"k": 1}
+    assert _decode_spec_value([1, 2], Any) == [1, 2]
+    assert _decode_spec_value({"__tuple__": [1, 2]}, Any) == (1, 2)
+
+    # 4. Strict primitive scalar validation (bool != int/float/Decimal/Literal[1]/IntEnum).
+    for bad_val, target_t in (
+        (True, int),
+        (False, float),
+        (True, Decimal),
+        (True, Literal[1]),
+        (True, Level),
+        ("42", int),
+        (1, bool),
+        (123, str),
+        (123, Path),
+        (None, int),
+        ("x", type(None)),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            _decode_spec_value(bad_val, target_t)
+
+    assert _decode_spec_value(True, bool) is True
+    assert _decode_spec_value(7, int) == 7
+    assert _decode_spec_value(7, float) == 7.0
+    assert _decode_spec_value("1.25", Decimal) == Decimal("1.25")
+    assert _decode_spec_value("a/b", Path) == Path("a/b")
+    assert _decode_spec_value("fast", Mode) is Mode.FAST
+    assert _decode_spec_value(1, Level) is Level.ONE
+    assert _decode_spec_value("fast", Literal["fast", "slow"]) == "fast"
+    assert _decode_spec_value({"a": 1}, dict[str, int]) == {"a": 1}
+
+
+def test_round4_bug2_abbreviated_and_uppercase_image_revision_matching(tmp_path: Path) -> None:
+    repo = tmp_path / "r4b2_repo"
+    full_rev = _init_demo_repo(repo)
+    short_upper = full_rev[:8].upper()
+    assert validate_git_revision(short_upper) == full_rev[:8].lower()
+    assert git_revision_matches(full_rev, short_upper) is True
+    assert git_revision_matches(full_rev, full_rev.upper()) is True
+    assert git_revision_matches(full_rev, "0" * 7) is False
+    assert git_revision_matches(full_rev, full_rev + "0" * 24) is False
+
+    # EnvLockEntry normalizes image_revision to lowercase and passes --clean matching!
+    entry = EnvLockEntry(
+        "pose", "sha256:" + "1" * 64, "sha256:" + "2" * 64, "cu130", "sha256:" + "3" * 64,
+        image_revision=short_upper,
+    )
+    assert entry.image_revision == full_rev[:8].lower()
+    is_dirty, head = ensure_clean_or_warn(
+        repo_root=repo, clean_required=True, image_revision=short_upper, interactive=False
+    )
+    assert is_dirty is False and head == full_rev.lower()
+
+    bw = _make_target()
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        targets={bw.name: bw},
+    )
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=FsGcsTransport(tmp_path / "g"))
+    ex = CloudRunPushExecutor(
+        bw, platform, env_lock=EnvLock(envs={"pose": entry}), repo_root=repo,
+        clean=True, budget_usd=Decimal("1.00"), cas_client=cas,
+    )
+    _, eff_dirty, _, _, rev = ex._resolve_env_and_dirty("pose")
+    assert eff_dirty is False and rev == full_rev[:8].lower()
+
+
+def test_round4_bug3_gcs_client_threads_target_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_projects: list[str | None] = []
+
+    class _FakeStorageMod:
+        class Client:
+            def __init__(self, *, project: str | None = None) -> None:
+                seen_projects.append(project)
+
+    class _FakeExcMod:
+        class NotFound(Exception):
+            pass
+
+        class PreconditionFailed(Exception):
+            pass
+
+    real_import = importlib.import_module
+
+    def _fake_import(name: str, package: str | None = None) -> Any:
+        if name == "google.cloud.storage":
+            return _FakeStorageMod
+        if name == "google.api_core.exceptions":
+            return _FakeExcMod
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    bw = _make_target("cloudrun-blackwell")
+    platform = PlatformConfig("demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130")})
+    ex = CloudRunPushExecutor(bw, platform, budget_usd=Decimal("1.00"))
+    assert ex.cas_client.project == bw.project
+    assert seen_projects == [bw.project]
+
+
+def test_round4_bug4_exec_spec_evicts_overlay_modules_before_rmtree(tmp_path: Path) -> None:
+    repo = tmp_path / "r4b4_repo"
+    _init_demo_repo(repo)
+    gcs = FsGcsTransport(tmp_path / "gcs_r4b4")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    backing = gcs.root / "demo-bucket" / "staging" / "cas"
+
+    # Modify crdemo/s3.py to create a dirty bundle, then revert repo back to clean base_src!
+    s3_file = repo / "crdemo" / "s3.py"
+    orig_src = s3_file.read_text(encoding="utf-8")
+    assert "FINAL|" in orig_src
+    s3_file.write_text(orig_src.replace("FINAL|", "DIRTY_FINAL|"), encoding="utf-8")
+    bundle_ref, deleted = pack_git_dirty_bundle(repo, cas_client=cas, code_roots=("crdemo",))
+    assert bundle_ref is not None
+    s3_file.write_text(orig_src, encoding="utf-8")
+
+    in_ref = cas.put_bytes(b"hello")
+    in_node = {"__handle__": "file", "ref": in_ref.to_dict(), "filename": "in.bin", "meta": None}
+    dirty_spec = RunSpec(
+        run_id="r4b4dirty", target_ref="crdemo.s3:finish", inputs={"prev": in_node}, params={},
+        dirty=True, dirty_bundle_ref=bundle_ref, dirty_deleted_paths=deleted,
+    )
+    dirty_p = backing / "runs" / "r4b4dirty" / "request.json"
+    dirty_p.parent.mkdir(parents=True, exist_ok=True)
+    dirty_p.write_text(json.dumps(dirty_spec.to_dict()), encoding="utf-8")
+
+    cas_dir = tmp_path / "container_cas"
+    expected_overlay = (cas_dir.resolve().parent / "src_r4b4dirty").resolve()
+    try:
+        res1 = execute_run_spec(
+            dirty_p, cas_dir=cas_dir, backing_dir=backing, app_src=repo, stderr=io.StringIO()
+        )
+        assert res1.status == "succeeded"
+        assert cas.get_bytes(res1.outputs[0].ref.digest) == b"DIRTY_FINAL|hello"
+        assert not expected_overlay.exists()
+        # No sys.modules entry may still point into the deleted overlay directory!
+        for mod in sys.modules.values():
+            mf = getattr(mod, "__file__", None)
+            if isinstance(mf, str):
+                assert not Path(mf).resolve().is_relative_to(expected_overlay)
+            mp = getattr(mod, "__path__", None)
+            if mp is not None:
+                for entry in mp:
+                    if isinstance(entry, str):
+                        assert not Path(entry).resolve().is_relative_to(expected_overlay)
+
+        # Follow-up clean execution in the SAME process must cleanly load base_src (`FINAL|`).
+        clean_spec = RunSpec(
+            run_id="r4b4clean", target_ref="crdemo.s3:finish", inputs={"prev": in_node}, params={},
+            dirty=False,
+        )
+        clean_p = backing / "runs" / "r4b4clean" / "request.json"
+        clean_p.parent.mkdir(parents=True, exist_ok=True)
+        clean_p.write_text(json.dumps(clean_spec.to_dict()), encoding="utf-8")
+        res2 = execute_run_spec(
+            clean_p, cas_dir=cas_dir, backing_dir=backing, app_src=repo, stderr=io.StringIO()
+        )
+        assert res2.status == "succeeded"
+        assert cas.get_bytes(res2.outputs[0].ref.digest) == b"FINAL|hello"
+    finally:
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_round4_bug5_execute_target_uses_cas_client_run_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "r4b5_repo"
+    _init_demo_repo(repo)
+    gcs = FsGcsTransport(tmp_path / "gcs_r4b5")
+    cas = GcsCasClient("demo-bucket", "custom/prefix", transport=gcs)
+    run_obj_calls: list[tuple[str, str]] = []
+    orig_run_obj = cas.run_object
+
+    def _spy_run_object(run_id: str, relname: str) -> str:
+        run_obj_calls.append((run_id, relname))
+        return orig_run_obj(run_id, relname)
+
+    monkeypatch.setattr(cas, "run_object", _spy_run_object)
+    bw = replace(_make_target("cloudrun-blackwell"), cas_prefix="custom/prefix")
+    sim_jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "c5", app_src=repo)
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        targets={bw.name: bw},
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"abc")
+
+    sys.path.insert(0, str(repo))
+    try:
+        s3 = importlib.import_module("crdemo.s3")
+        ex = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        outcome = ex.execute_target("crdemo.s3:finish", s3.finish, {"prev": File.from_path(src)})
+        assert (outcome.run_id, "request.json") in run_obj_calls
+        assert (outcome.run_id, "result.json") in run_obj_calls
+    finally:
+        sys.path.remove(str(repo))
         for name in list(sys.modules):
             if name == "crdemo" or name.startswith("crdemo."):
                 del sys.modules[name]

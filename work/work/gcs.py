@@ -132,10 +132,14 @@ class GcsTransport(Protocol):
 class GoogleCloudStorageTransport:
     """Native `google-cloud-storage` Python transport (used when installed)."""
 
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(self, client: Any | None = None, *, project: str | None = None) -> None:
         gcs_mod: Any = importlib.import_module("google.cloud.storage")
         exc_mod: Any = importlib.import_module("google.api_core.exceptions")
-        self._client: Any = client if client is not None else gcs_mod.Client()
+        self._client: Any = (
+            client
+            if client is not None
+            else (gcs_mod.Client(project=project) if project is not None else gcs_mod.Client())
+        )
         self._not_found: type[Exception] = exc_mod.NotFound
         self._precond: type[Exception] = exc_mod.PreconditionFailed
 
@@ -272,10 +276,10 @@ class GcloudCliTransport:
         )
 
 
-def default_gcs_transport() -> GcsTransport:
+def default_gcs_transport(*, project: str | None = None) -> GcsTransport:
     """Prefer native `google-cloud-storage` when installed; fall back cleanly to `gcloud` CLI."""
     try:
-        return GoogleCloudStorageTransport()
+        return GoogleCloudStorageTransport(project=project)
     except ImportError:
         return GcloudCliTransport()
 
@@ -284,11 +288,19 @@ class GcsCasClient:
     """Content-addressed GCS CAS + AC client matching `LocalStore(backing_dir=...)` layout."""
 
     def __init__(
-        self, bucket: str, cas_prefix: str = "staging/cas", *, transport: GcsTransport | None = None
+        self,
+        bucket: str,
+        cas_prefix: str = "staging/cas",
+        *,
+        transport: GcsTransport | None = None,
+        project: str | None = None,
     ) -> None:
         self.bucket = bucket
         self.cas_prefix = cas_prefix.strip("/")
-        self.transport = transport if transport is not None else default_gcs_transport()
+        self.project = project
+        self.transport = (
+            transport if transport is not None else default_gcs_transport(project=project)
+        )
 
     def blob_object(self, digest: str) -> str:
         h = validate_digest(digest)

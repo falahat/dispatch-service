@@ -15,7 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Generic, Literal, TextIO, TypeVar, cast
 
-from .config import CloudRunTargetSpec
+from .config import CloudRunTargetSpec, git_revision_matches, validate_git_revision
 from .hashing import (
     canonical_json,
     compute_action_key,
@@ -131,7 +131,7 @@ def check_git_state(repo_root: Path) -> tuple[bool, str]:
     hd = subprocess.run(
         ["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
     )
-    return bool(st.stdout.strip()), (hd.stdout.strip() if hd.returncode == 0 else "")
+    return bool(st.stdout.strip()), (hd.stdout.strip().lower() if hd.returncode == 0 else "")
 
 
 def ensure_clean_or_warn(
@@ -139,7 +139,8 @@ def ensure_clean_or_warn(
     interactive: bool = True, identity_hex: str = "local", stderr: TextIO | None = None,
 ) -> tuple[bool, str]:
     is_dirty, head_sha = check_git_state(repo_root)
-    rev_mismatch = bool(image_revision and head_sha != image_revision)
+    norm_rev = validate_git_revision(image_revision)
+    rev_mismatch = bool(norm_rev and not git_revision_matches(head_sha, norm_rev))
     if clean_required:
         if is_dirty:
             raise DirtyTreeError(
@@ -148,7 +149,7 @@ def ensure_clean_or_warn(
         if rev_mismatch:
             raise DirtyTreeError(
                 f"Clean run refused (--clean): HEAD {head_sha!r} != "
-                f"image revision {image_revision!r}."
+                f"image revision {norm_rev!r}."
             )
         return False, head_sha
     effective_dirty = is_dirty or rev_mismatch
@@ -157,7 +158,7 @@ def ensure_clean_or_warn(
         reason = (
             "Dirty git tree detected"
             if is_dirty
-            else f"Git HEAD {head_sha[:12]} differs from image revision {image_revision[:12]}"
+            else f"Git HEAD {head_sha[:12]} differs from image revision {norm_rev[:12]}"
         )
         out.write(
             f"{_YELLOW}WARNING: {reason} — routing Action Cache to "

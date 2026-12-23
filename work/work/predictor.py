@@ -238,7 +238,7 @@ def _safe_mean(values: Sequence[float]) -> float:
 
 
 def _safe_exp(log_value: float) -> float:
-    """Exponentiate a log prediction with exact IEEE-754 semantics (NaN/inf -> NaN, overflow -> +inf)."""
+    """Exponentiate a log prediction with IEEE-754 semantics (NaN/inf -> NaN, overflow -> +inf)."""
     if not isfinite(log_value):
         return float("nan")
     try:
@@ -548,6 +548,26 @@ def _predict_nested_mapping(
     return predicted
 
 
+def _predict_nonneg_int_metric(
+    train_rows: Sequence[_ExtractedFeatures],
+    runs: Sequence[StageRunRecord],
+    metric: Literal["peak_vram_mb", "peak_rss_mb"],
+    query_row: _ExtractedFeatures,
+) -> int | None:
+    pairs = [
+        (row, float(val))
+        for row, run in zip(train_rows, runs, strict=True)
+        if (val := (run.peak_vram_mb if metric == "peak_vram_mb" else run.peak_rss_mb)) is not None
+    ]
+    if len(pairs) < MIN_HIST_RUNS:
+        return None
+    targets = [val for _, val in pairs]
+    raw = _predict_scalar([row for row, _ in pairs], targets, query_row)
+    if raw is None or raw < 0.0 or (min(targets) > 0.0 and raw <= 0.0):
+        return None
+    return int(round(raw))
+
+
 def predict_stage(
     store: Store,
     *,
@@ -580,37 +600,8 @@ def predict_stage(
         return None
     pred_wall_s = round(raw_wall_s, 4)
 
-    vram_pairs = [
-        (row, float(run.peak_vram_mb))
-        for row, run in zip(train_rows, runs, strict=True)
-        if run.peak_vram_mb is not None
-    ]
-    pred_vram_mb: int | None = None
-    if len(vram_pairs) >= MIN_HIST_RUNS:
-        vram_targets = [val for _, val in vram_pairs]
-        raw_vram = _predict_scalar([row for row, _ in vram_pairs], vram_targets, query_row)
-        if (
-            raw_vram is not None
-            and raw_vram >= 0.0
-            and not (min(vram_targets) > 0.0 and raw_vram <= 0.0)
-        ):
-            pred_vram_mb = int(round(raw_vram))
-
-    rss_pairs = [
-        (row, float(run.peak_rss_mb))
-        for row, run in zip(train_rows, runs, strict=True)
-        if run.peak_rss_mb is not None
-    ]
-    pred_rss_mb: int | None = None
-    if len(rss_pairs) >= MIN_HIST_RUNS:
-        rss_targets = [val for _, val in rss_pairs]
-        raw_rss = _predict_scalar([row for row, _ in rss_pairs], rss_targets, query_row)
-        if (
-            raw_rss is not None
-            and raw_rss >= 0.0
-            and not (min(rss_targets) > 0.0 and raw_rss <= 0.0)
-        ):
-            pred_rss_mb = int(round(raw_rss))
+    pred_vram_mb = _predict_nonneg_int_metric(train_rows, runs, "peak_vram_mb", query_row)
+    pred_rss_mb = _predict_nonneg_int_metric(train_rows, runs, "peak_rss_mb", query_row)
 
     pred_cost = (
         cost_usd_per_hour * Decimal(str(pred_wall_s)) / Decimal(3600)

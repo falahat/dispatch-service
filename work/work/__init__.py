@@ -107,16 +107,12 @@ from .stage import (
     workflow,
 )
 from .store import (
-    CasClientProtocol,
     LocalStore,
-    PlaneClientProtocol,
     Store,
     safe_link_or_copy,
     safe_rmtree,
 )
 from .types import (
-    AckDisposition,
-    AckResult,
     ActionRecord,
     ArtifactRef,
     BatchSize,
@@ -140,20 +136,19 @@ from .types import (
     WorkError,
     parse_gpu_spec,
 )
-from .worker import CompletionEvent, CompletionWorker
 
 __all__ = [
-    "AckDisposition", "AckResult", "ActionRecord", "ArtifactRef", "AutoRoutingExecutor",
-    "BatchSize", "BudgetExceededError", "BundleLimitError", "CacheHit", "CasClientProtocol",
+    "ActionRecord", "ArtifactRef", "AutoRoutingExecutor",
+    "BatchSize", "BudgetExceededError", "BundleLimitError", "CacheHit",
     "CasMissError", "ClientConfig", "CloudRunJobTransport", "CloudRunPushExecutor",
-    "CloudRunRunOutcome", "CloudRunTargetSpec", "CompletionEvent", "CompletionWorker",
+    "CloudRunRunOutcome", "CloudRunTargetSpec",
     "CostDecision", "DEFAULT_LINK_PROFILES", "Dir", "DirtyConfig", "DirtyTreeError",
     "DryRunPlanExecutor", "EnvLock", "EnvLockEntry", "EnvSpec", "ExecutionStatus",
     "Executor", "File", "GcloudCliTransport", "GcloudRunJobTransport", "GcsCasClient",
     "GcsTransport", "GoogleCloudStorageTransport", "IntegrityError", "LinkProfile",
     "LocalInProcExecutor", "LocalStore", "Model", "ModelLockEntry", "ModelRef",
     "NoQualifiedTargetError", "NotMaterializedError", "OutputArtifact",
-    "PinnedWorkflowEstimate", "PlaneClientProtocol", "PlannedStageEntry", "PlatformConfig",
+    "PinnedWorkflowEstimate", "PlannedStageEntry", "PlatformConfig",
     "Provenance",
     "Resources", "RunResult", "RunSpec", "Stage", "StageEstimate", "StagePrediction",
     "StageRouteRecord", "StageRunRecord", "StageRunStatus",

@@ -12,7 +12,6 @@ import pytest
 
 import work
 from work import (
-    AckDisposition,
     ArtifactRef,
     BatchSize,
     CacheHit,
@@ -254,7 +253,6 @@ def test_sequence_and_optional_roundtrip(tmp_path: Path) -> None:
         some_res: File[ViewsMeta] | None = maybe_emit.run(True)
         assert some_res is not None
         assert some_res.meta == ViewsMeta(num_views=3, width=320)
-        assert AckDisposition.PERSISTED.value == "persisted"
 
 
 def test_nested_models_mixed_seq_slot_collision_and_raw_wire_file_none(tmp_path: Path) -> None:

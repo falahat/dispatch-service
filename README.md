@@ -18,7 +18,7 @@ the decisions behind each contract change are in [docs/DISPATCH_PLANE.md](docs/D
 | `auth/` | Biscuit/PoP PEPs, nonce and revocation stores, and isolated signer |
 | `client/` | Application socket client and operator CLI |
 | `compute-py/` | Minimal `python -I` HTTP-to-subprocess compute shim (`INVOKE.md`) + opt-in `ModelHost` warm pool |
-| `work/` | Shared `mypy --strict` Python workflow SDK (`File[M]`/`Dir[M]`, `@stage`, `.submit()`, `CompletionWorker`) & `work` CLI |
+| `work/` | Shared `mypy --strict` Python workflow SDK (`File[M]`/`Dir[M]`, `@stage`, `.submit()`) & `work` CLI |
 | `deploy/smokescreen/` | Source-network egress roles and destination policy |
 | `deploy/remote-runner/` | Install an application's runner/compute pair on an approved tailworker machine |
 | `compute/echo/` | Credential-free fixture compute used by integration tests |

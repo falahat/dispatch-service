@@ -8,7 +8,6 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
 from typing import Any, Generic, Literal, Protocol, TypeVar, overload
 
@@ -296,29 +295,6 @@ class SubmittedJob(Generic[R]):
     created: bool = True
     lane: str = ""
     state: str = "QUEUED"
-
-
-class AckDisposition(Enum):
-    PERSISTED = "persisted"
-    REJECTED = "rejected"
-
-
-@dataclass(frozen=True)
-class AckResult:
-    disposition: AckDisposition | Literal["persisted", "rejected"] = AckDisposition.PERSISTED
-    reason: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.disposition, AckDisposition):
-            AckDisposition(self.disposition)
-
-    @property
-    def ack_disposition(self) -> AckDisposition:
-        return (
-            self.disposition
-            if isinstance(self.disposition, AckDisposition)
-            else AckDisposition(self.disposition)
-        )
 
 
 def _coerce_json_obj(raw: Any, field_name: str) -> dict[str, Any]:

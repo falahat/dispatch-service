@@ -1172,8 +1172,12 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert rc == 0, err
         assert "auto per-stage routing" in out
         assert "clihet__stages__s_a" in out and "-> local ($0.00)" in out
-        assert "clihet__stages__s_b" in out and "-> cloudrun-l4 ($0.12; $1.42/hr;" in out
-        assert "clihet__stages__s_c" in out and "-> cloudrun-blackwell ($0.27; $3.19/hr;" in out
+        assert "clihet__stages__s_b" in out and (
+            "-> cloudrun-l4 (est UNKNOWN; max <=$2.00; $1.42/hr; timeout<=" in out
+        )
+        assert "clihet__stages__s_c" in out and (
+            "-> cloudrun-blackwell (est UNKNOWN; max <=$2.00; $3.19/hr; timeout<=" in out
+        )
         assert "clihet__stages__s_d" in out and "-> local ($0.00)" in out
 
         #    - `work plan --clean` fails closed when secondary stage env `upscale` is unlocked!
@@ -1266,8 +1270,7 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert (out_local / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
 
         # 4a. Multi-env workflow (`pose` + `upscale`) pinned to single-container
-        #     `--target cloudrun-blackwell` MUST fail closed in BOTH `plan` (0 launches)
-        #     and `run` (enforced at runtime via `pinned_env` inside `execute_run_spec`)!
+        #     `--target cloudrun-blackwell` fails closed BEFORE launch in BOTH `plan` & `run`!
         rc, _, err = _run_cli(
             [
                 "plan", "clihet.stages:run_all", "--platform", str(plat),
@@ -1288,7 +1291,7 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
             ]
         )
         assert rc != 0 and "use --target auto" in err
-        assert len(jobs.starts) == 3
+        assert len(jobs.starts) == 2
 
         # 4b. Single-env 4-stage workflow pinned to `--target cloudrun-blackwell` executes in 1 job!
         out_pin = tmp_path / "out_pin"
@@ -1302,7 +1305,7 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
             ]
         )
         assert rc == 0, err
-        assert len(jobs.starts) == 4 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
+        assert len(jobs.starts) == 3 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
         assert (out_pin / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_POSE_BW->D_LOCAL"
     finally:
         sys.path.remove(str(repo))

@@ -25,8 +25,11 @@ from .cloudrun import (
     DryRunPlanExecutor,
     GcsCasClient,
     PlannedStageEntry,
+    _is_handle_type,
     _unmaterialized_output,
+    compute_max_cost_usd,
     compute_task_timeout_s,
+    estimate_pinned_workflow_cost,
     execute_run_spec,
     sync_telemetry_from_target,
 )
@@ -51,6 +54,7 @@ from .executor import (
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
 from .overlay import resolve_git_toplevel
+from .predictor import StagePrediction
 from .stage import (
     Stage,
     Workflow,
@@ -475,18 +479,20 @@ def _build_plan_call_kwargs(
     args: argparse.Namespace, store: Store, target: Any
 ) -> dict[str, Any]:
     kw = _parse_call_kwargs(args, store, target, stage_local_paths=False)
-    if isinstance(target, Stage):
-        return kw
-    fn = target.fn if isinstance(target, Workflow) else target
+    fn = target.fn if isinstance(target, Stage | Workflow) else target
     if not callable(fn):
         return kw
-    hints = _safe_hints(fn)
-    for name, param in inspect.signature(fn).parameters.items():
-        if name in kw or param.default is not inspect.Parameter.empty:
-            continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-            continue
-        kw[name] = _unmaterialized_output(hints.get(name, File[None]))
+    sig = inspect.signature(fn)
+    if not isinstance(target, Stage):
+        hints = _safe_hints(fn)
+        for name, param in sig.parameters.items():
+            if name in kw or param.default is not inspect.Parameter.empty:
+                continue
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue
+            if name in hints and _is_handle_type(hints[name]):
+                kw[name] = _unmaterialized_output(hints[name], slot_name=name)
+    sig.bind(**kw)
     return kw
 
 
@@ -630,6 +636,43 @@ def _emit_run_result(result: Any, store: Store, out_arg: str | None, stdout: Tex
         stdout.write(f"OK: {result!r}\n")
 
 
+def _format_pred_note(pred: StagePrediction | None) -> str:
+    if pred is None:
+        return ""
+    vram_s = f"vram~{pred.peak_vram_mb}MB" if pred.peak_vram_mb is not None else "vram~n/a"
+    rss_s = f"rss~{pred.peak_rss_mb}MB" if pred.peak_rss_mb is not None else "rss~n/a"
+    return (
+        f" [pred: ~{pred.wall_s:.2f}s, {vram_s}, {rss_s}, "
+        f"n={pred.n_samples}/{pred.matched_by}]"
+    )
+
+
+def _format_cloud_target_summary(
+    target_name: str,
+    *,
+    est_cost: Decimal | None,
+    cost_usd_per_hour: Decimal,
+    max_cost_usd: Decimal | None,
+    task_timeout_s: int | None,
+    is_lower_bound: bool = False,
+) -> str:
+    parts: list[str] = []
+    if est_cost is not None:
+        est_lbl = f"est >=${est_cost:.2f}" if is_lower_bound else f"est ~${est_cost:.2f}"
+        parts.append(est_lbl)
+        parts.append(f"${cost_usd_per_hour}/hr")
+        if max_cost_usd is not None:
+            parts.append(f"max <=${max_cost_usd:.2f}")
+    else:
+        parts.append("est UNKNOWN")
+        if max_cost_usd is not None:
+            parts.append(f"max <=${max_cost_usd:.2f}")
+        parts.append(f"${cost_usd_per_hour}/hr")
+    if task_timeout_s is not None:
+        parts.append(f"timeout<={task_timeout_s}s")
+    return f"{target_name} ({'; '.join(parts)})"
+
+
 def _emit_planned_entry(
     entry: PlannedStageEntry,
     *,
@@ -637,6 +680,7 @@ def _emit_planned_entry(
     local_has_backing: bool,
     stdout: TextIO,
 ) -> None:
+    pred_note = "" if entry.cached else _format_pred_note(entry.prediction)
     if entry.blocked_error is not None:
         res_s = (
             f"vram>={entry.resources.min_vram_mb}MB ram>={entry.resources.min_ram_mb}MB"
@@ -645,13 +689,15 @@ def _emit_planned_entry(
         )
         stdout.write(
             f"{indent}{entry.op:<32} {'BLOCKED':<34} "
-            f"{res_s} -> UNAVAILABLE ({entry.blocked_error})\n"
+            f"{res_s} -> UNAVAILABLE ({entry.blocked_error}){pred_note}\n"
         )
+        for reason in entry.miss_reasons:
+            stdout.write(f"{indent}  miss: {reason}\n")
         return
     if entry.resources is None:
         stdout.write(
             f"{indent}{entry.op:<32} {'MISS':<34} "
-            "dynamic resources -> auto (resolved at stage.run)\n"
+            f"dynamic resources -> auto (resolved at stage.run){pred_note}\n"
         )
         return
     link = DEFAULT_LINK_PROFILES[
@@ -663,18 +709,24 @@ def _emit_planned_entry(
     if entry.target_tier is None:
         tgt = entry.target_node
     elif entry.target_tier == "cloud":
-        if entry.cached:
-            tgt = f"{entry.target_node} ($0.00)"
-        else:
-            tgt = (
-                f"{entry.target_node} (${entry.estimated_cost_usd:.2f}; "
-                f"${entry.cost_usd_per_hour}/hr; timeout<={entry.task_timeout_s}s)"
+        tgt = (
+            f"{entry.target_node} ($0.00)"
+            if entry.cached
+            else _format_cloud_target_summary(
+                entry.target_node,
+                est_cost=entry.estimated_cost_usd,
+                cost_usd_per_hour=entry.cost_usd_per_hour,
+                max_cost_usd=entry.max_cost_usd,
+                task_timeout_s=entry.task_timeout_s,
             )
+        )
     else:
-        tgt = f"{entry.target_node} (${entry.estimated_cost_usd:.2f})"
+        loc_est = entry.estimated_cost_usd if entry.estimated_cost_usd is not None else _ZERO
+        tgt = f"{entry.target_node} (${loc_est:.2f})"
     stdout.write(
         f"{indent}{entry.op:<32} {cache_note:<34} "
-        f"vram>={entry.resources.min_vram_mb}MB ram>={entry.resources.min_ram_mb}MB -> {tgt}\n"
+        f"vram>={entry.resources.min_vram_mb}MB ram>={entry.resources.min_ram_mb}MB "
+        f"-> {tgt}{pred_note}\n"
     )
     for reason in entry.miss_reasons:
         stdout.write(f"{indent}  miss: {reason}\n")
@@ -706,13 +758,6 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                     f"Target {cr_target.name!r} egress={cr_target.egress!r} "
                     f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
                 )
-            est = TargetSpec.from_cloudrun_target(cr_target).estimated_cost_usd()
-            if budget <= _ZERO or est > budget:
-                raise BudgetExceededError(
-                    f"Target {cr_target.name!r} estimated cost ${est:.2f} "
-                    f"exceeds budget ${budget:.2f}"
-                )
-            timeout_s = compute_task_timeout_s(cr_target, budget)
             planner = _make_plan_executor(
                 exec_target,
                 platform,
@@ -726,13 +771,62 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             for entry in planner.entries:
                 if entry.blocked_error is not None:
                     raise entry.blocked_error
-            stdout.write(
-                f"  workflow {wf_name} (dynamic DAG) -> "
-                f"{cr_target.name} (~${est:.2f}; ${cr_target.cost_usd_per_hour}/hr; "
-                f"timeout<={timeout_s}s)\n"
+            wf_est = estimate_pinned_workflow_cost(
+                cr_target, planner.entries, planner.traced_complete
             )
+            est = wf_est.cost_usd
+            wf_pred_note = ""
+            if est is not None and wf_est.total_wall_s is not None:
+                v_s = (
+                    f"vram~{wf_est.max_vram_mb}MB"
+                    if wf_est.max_vram_mb is not None
+                    else "vram~n/a"
+                )
+                r_s = (
+                    f"rss~{wf_est.max_rss_mb}MB"
+                    if wf_est.max_rss_mb is not None
+                    else "rss~n/a"
+                )
+                partial_s = "+" if wf_est.is_lower_bound else ""
+                wf_pred_note = f" [pred: ~{wf_est.total_wall_s:.2f}s{partial_s}, {v_s}, {r_s}]"
+            wf_timeout: int | None = None
+            if budget > _ZERO and (est is None or est <= budget):
+                try:
+                    wf_timeout = compute_task_timeout_s(cr_target, budget)
+                except BudgetExceededError:
+                    wf_timeout = None
+            wf_max_cost = (
+                compute_max_cost_usd(cr_target, budget, wf_timeout)
+                if wf_timeout is not None
+                else None
+            )
+            wf_hdr = _format_cloud_target_summary(
+                cr_target.name,
+                est_cost=est,
+                cost_usd_per_hour=cr_target.cost_usd_per_hour,
+                max_cost_usd=wf_max_cost,
+                task_timeout_s=wf_timeout,
+                is_lower_bound=wf_est.is_lower_bound,
+            )
+            stdout.write(
+                f"  workflow {wf_name} (dynamic DAG) -> {wf_hdr}{wf_pred_note}\n"
+            )
+            for entry in planner.entries:
+                _emit_planned_entry(
+                    entry,
+                    indent="    ",
+                    local_has_backing=(store.backing_dir is not None),
+                    stdout=stdout,
+                )
             if not planner.traced_complete:
                 stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
+            if budget <= _ZERO or (est is not None and est > budget):
+                cost_s = f"${est:.2f}" if est is not None else "UNKNOWN"
+                raise BudgetExceededError(
+                    f"Target {cr_target.name!r} estimated cost {cost_s} "
+                    f"exceeds budget ${budget:.2f}"
+                )
+            compute_task_timeout_s(cr_target, budget)
             return 0
 
         planner = _make_plan_executor(
@@ -744,6 +838,8 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             stdout.write(
                 f"  workflow {wf_name} (auto per-stage routing; candidates: {cand_names}):\n"
             )
+        elif any(e.blocked_error is not None or e.target_tier is None for e in planner.entries):
+            stdout.write(f"  workflow {wf_name} (dynamic DAG):\n")
         else:
             stdout.write(f"  workflow {wf_name} (dynamic DAG) -> local ($0.00)\n")
         wf_failed: BudgetExceededError | NoQualifiedTargetError | None = None

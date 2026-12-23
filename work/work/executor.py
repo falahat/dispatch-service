@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import math
 import os
 import pdb
 import subprocess
@@ -298,12 +299,47 @@ class TargetSpec:
     egress: EgressPolicy = "none"
     cost_usd_per_hour: Decimal = _ZERO
     idle: bool = True
-    estimated_wall_s: int = 60
+    estimated_wall_s: float | None = None
 
-    def estimated_cost_usd(self) -> Decimal:
+    def __post_init__(self) -> None:
+        if not isinstance(self.node, str) or not self.node.strip():
+            raise ValueError(f"TargetSpec.node must be a non-empty str, got {self.node!r}")
+        if not isinstance(self.lane, str) or not self.lane.strip():
+            raise ValueError(f"TargetSpec.lane must be a non-empty str, got {self.lane!r}")
+        if self.tier not in ("local", "lan", "cloud"):
+            raise ValueError(f"Invalid TargetSpec.tier: {self.tier!r}")
+        if not isinstance(self.idle, bool):
+            raise ValueError(f"TargetSpec.idle must be bool, got {type(self.idle).__name__}")
+        for fname, ival in (("vram_mb", self.vram_mb), ("ram_mb", self.ram_mb)):
+            if isinstance(ival, bool) or not isinstance(ival, int) or ival < 0:
+                raise ValueError(f"TargetSpec.{fname} must be a non-negative int, got {ival!r}")
+        if (
+            not isinstance(self.cost_usd_per_hour, Decimal)
+            or self.cost_usd_per_hour.is_nan()
+            or self.cost_usd_per_hour.is_infinite()
+            or self.cost_usd_per_hour < _ZERO
+        ):
+            raise ValueError(
+                f"TargetSpec.cost_usd_per_hour must be finite >= 0, got {self.cost_usd_per_hour!r}"
+            )
+        if self.estimated_wall_s is not None and (
+            isinstance(self.estimated_wall_s, bool)
+            or not isinstance(self.estimated_wall_s, int | float)
+            or not math.isfinite(float(self.estimated_wall_s))
+            or float(self.estimated_wall_s) < 0.0
+        ):
+            raise ValueError(
+                "TargetSpec.estimated_wall_s must be finite >= 0.0 or None, "
+                f"got {self.estimated_wall_s!r}"
+            )
+
+    def estimated_cost_usd(self) -> Decimal | None:
+        """Return empirical predicted USD cost, `$0.00` for free targets, or `None` (UNKNOWN)."""
         if self.cost_usd_per_hour <= _ZERO:
             return _ZERO
-        cost = self.cost_usd_per_hour * Decimal(self.estimated_wall_s) / Decimal(3600)
+        if self.estimated_wall_s is None:
+            return None
+        cost = self.cost_usd_per_hour * Decimal(str(self.estimated_wall_s)) / Decimal(3600)
         return cost.quantize(Decimal("0.01"))
 
     @classmethod
@@ -317,7 +353,7 @@ class TargetSpec:
             egress=spec.egress,
             cost_usd_per_hour=spec.cost_usd_per_hour,
             idle=True,
-            estimated_wall_s=spec.est_wall_s,
+            estimated_wall_s=None,
         )
 
 
@@ -325,23 +361,40 @@ def select_target(
     resources: Resources, targets: Sequence[TargetSpec], *,
     budget_usd: Decimal | None = _ZERO, prefer_nodes: Sequence[str] = (),
 ) -> TargetSpec:
-    """Filter by hard predicates, then pick `idle free local > idle free LAN > cheapest cloud`."""
-    qualified, budget_blocked = list[TargetSpec](), False
+    """Filter by hard predicates & budget, then rank `local > LAN > cheapest cloud`.
+
+    When empirical predictions exist for ALL qualified paid targets, ranks paid targets by lowest
+    predicted total USD (`cost_usd_per_hour * estimated_wall_s / 3600`); otherwise ranks paid
+    targets cleanly by lowest declared `cost_usd_per_hour`.
+    """
+    qualified: list[TargetSpec] = []
+    est_blocked = False
+    min_timeout_blocked = False
     for t in targets:
         if resources.gpu == "required" and (t.vram_mb <= 0 or t.vram_mb < resources.min_vram_mb):
             continue
         if (t.ram_mb > 0 and t.ram_mb < resources.min_ram_mb) or t.egress != resources.egress:
             continue
-        if (
-            budget_usd is not None
-            and t.cost_usd_per_hour > _ZERO
-            and (budget_usd <= _ZERO or t.estimated_cost_usd() > budget_usd)
-        ):
-            budget_blocked = True
-            continue
+        if budget_usd is not None and t.cost_usd_per_hour > _ZERO:
+            est = t.estimated_cost_usd()
+            if est is not None and est > budget_usd:
+                est_blocked = True
+                continue
+            min_60s_ok = (
+                budget_usd > _ZERO
+                and int((budget_usd * Decimal(3600)) // t.cost_usd_per_hour) >= 60
+            )
+            if not min_60s_ok:
+                min_timeout_blocked = True
+                continue
         qualified.append(t)
     if not qualified:
-        if budget_blocked and budget_usd is not None:
+        if budget_usd is not None and (est_blocked or min_timeout_blocked):
+            if min_timeout_blocked and not est_blocked and budget_usd > _ZERO:
+                raise BudgetExceededError(
+                    f"Qualified targets exceed budget ${budget_usd:.2f} "
+                    "(below minimum 60s Cloud Run timeout); pass --budget to authorize"
+                )
             raise BudgetExceededError(
                 f"Qualified targets exceed budget ${budget_usd:.2f}; pass --budget to authorize"
             )
@@ -349,14 +402,33 @@ def select_target(
             f"No target satisfies {resources} (candidates: {[t.node for t in targets]})"
         )
     rank, pref = {"local": 0, "lan": 1, "cloud": 2}, list(prefer_nodes)
-    return min(
-        qualified,
-        key=lambda t: (
-            0 if t.cost_usd_per_hour <= _ZERO else 1, 0 if t.idle else 1,
-            pref.index(t.node) if t.node in pref else len(pref),
-            rank[t.tier], t.cost_usd_per_hour, t.vram_mb, t.node,
-        ),
+    paid_all_predicted = all(
+        t.estimated_wall_s is not None for t in qualified if t.cost_usd_per_hour > _ZERO
     )
+
+    def _rank_key(t: TargetSpec) -> tuple[Any, ...]:
+        use_pred = (
+            paid_all_predicted
+            and t.cost_usd_per_hour > _ZERO
+            and t.estimated_wall_s is not None
+        )
+        price_key = (
+            (t.cost_usd_per_hour * Decimal(str(t.estimated_wall_s)) / Decimal(3600))
+            if use_pred
+            else t.cost_usd_per_hour
+        )
+        return (
+            0 if t.cost_usd_per_hour <= _ZERO else 1,
+            0 if t.idle else 1,
+            pref.index(t.node) if t.node in pref else len(pref),
+            rank[t.tier],
+            price_key,
+            t.cost_usd_per_hour,
+            t.vram_mb,
+            t.node,
+        )
+
+    return min(qualified, key=_rank_key)
 
 
 def check_git_state(repo_root: Path) -> tuple[bool, str]:

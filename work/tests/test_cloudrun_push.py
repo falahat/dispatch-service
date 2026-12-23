@@ -51,6 +51,7 @@ from work import (
     RunResult,
     RunSpec,
     StageRouteRecord,
+    StageRunRecord,
     TargetSpec,
     cli,
     compute_task_timeout_s,
@@ -1250,13 +1251,25 @@ def test_review_issue4_resource_egress_validation_and_cumulative_budget_cap(
             )
         assert sim_jobs.starts == [] and gcs.uploads == []
 
-        # 3. Budget below estimated_cost_usd ($0.27) fails closed BEFORE launching!
+        # 3. Budget below minimum 60s ($0.04 on $3.19/hr) or below explicit cost_estimate_usd
+        #    fails closed BEFORE launching!
+        ex_tiny = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("0.04"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        with pytest.raises(BudgetExceededError, match="below minimum 60s"):
+            ex_tiny.execute_target("crdemo.s3:finish", s3_mod.finish, {"prev": File.from_path(f1)})
         ex_low = CloudRunPushExecutor(
             bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("0.15"),
             cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
         )
         with pytest.raises(BudgetExceededError):
-            ex_low.execute_target("crdemo.s3:finish", s3_mod.finish, {"prev": File.from_path(f1)})
+            ex_low.execute_target(
+                "crdemo.s3:finish",
+                s3_mod.finish,
+                {"prev": File.from_path(f1)},
+                cost_estimate_usd=Decimal("0.27"),
+            )
         assert sim_jobs.starts == []
 
         # 4. Cumulative cap & non-widening across sequential submit() calls ($0.60, $0.27/run):
@@ -1266,23 +1279,34 @@ def test_review_issue4_resource_egress_validation_and_cumulative_budget_cap(
         )
         with use_executor(ex_cum):
             # Per-call budget=$5.00 MUST NOT widen $0.60 cap (timeout == 677s, not 5642s)!
-            s3_mod.finish.submit(File.from_path(f1), job_key="j1", budget_usd=Decimal("5.00"))
+            s3_mod.finish.submit(
+                File.from_path(f1),
+                job_key="j1",
+                budget_usd=Decimal("5.00"),
+                cost_estimate_usd=Decimal("0.27"),
+            )
             assert sim_jobs.starts[-1]["task_timeout_s"] == 677
             assert ex_cum.remaining_budget_usd == Decimal("0.33")
 
             # Cache hit on f1 spends $0.00 of remaining budget!
-            s3_mod.finish.submit(File.from_path(f1), job_key="j1-hit")
+            s3_mod.finish.submit(
+                File.from_path(f1), job_key="j1-hit", cost_estimate_usd=Decimal("0.27")
+            )
             assert len(sim_jobs.starts) == 1
             assert ex_cum.remaining_budget_usd == Decimal("0.33")
 
             # Second uncached run fits remaining $0.33 (timeout == 372s) -> leaves $0.06!
-            s3_mod.finish.submit(File.from_path(f2), job_key="j2")
+            s3_mod.finish.submit(
+                File.from_path(f2), job_key="j2", cost_estimate_usd=Decimal("0.27")
+            )
             assert sim_jobs.starts[-1]["task_timeout_s"] == 372
             assert ex_cum.remaining_budget_usd == Decimal("0.06")
 
             # Third uncached run MUST fail BudgetExceededError ($0.06 < $0.27), ZERO 3rd launch!
             with pytest.raises(BudgetExceededError):
-                s3_mod.finish.submit(File.from_path(f3), job_key="j3")
+                s3_mod.finish.submit(
+                    File.from_path(f3), job_key="j3", cost_estimate_usd=Decimal("0.27")
+                )
             assert len(sim_jobs.starts) == 2
     finally:
         sys.path.remove(str(repo))
@@ -1450,7 +1474,12 @@ def test_round2_bug2_cancel_on_interrupt_and_unconfirmed_budget_charge(tmp_path:
             cas_client=cas, job_transport=tr_ok, poll_interval_s=0.0,
         )
         with pytest.raises(KeyboardInterrupt):
-            ex_a.execute_target("crdemo.s3:finish", s3.finish, {"prev": File.from_path(src)})
+            ex_a.execute_target(
+                "crdemo.s3:finish",
+                s3.finish,
+                {"prev": File.from_path(src)},
+                cost_estimate_usd=Decimal("0.27"),
+            )
         assert tr_ok.cancelled == ["exec-int-1"]
         assert ex_a.remaining_budget_usd == Decimal("1.73")
 
@@ -3053,8 +3082,8 @@ def test_auto_routing_heterogeneous_4stage_workflow_dir_cas_bridge_and_repeat_ca
                 s_a.stage_a_decode.op: 1,
                 s_d.stage_d_export.op: 1,
             }
-            # Cumulative budget deducted BOTH L4 ($0.12) and Blackwell ($0.27) = $0.39!
-            assert router1.remaining_budget_usd == Decimal("4.61")
+            # Without prior telemetry, no fake static charge is invented (only actual wall time).
+            assert Decimal("4.95") <= router1.remaining_budget_usd <= Decimal("5.00")
 
             # Verify Stage D materialized Stage C's GCS Dir and produced exact expected bytes!
             mat_d = out1.d.materialize(store, tmp_path / "verify_d")
@@ -3258,10 +3287,40 @@ def test_auto_routing_cumulative_budget_cap_and_multi_env_clean_enforcement(
     try:
         pipe_mod = importlib.import_module("hetdemo.pipe")
         me_mod = importlib.import_module("hetdemo.multi_env")
+        s_b = importlib.import_module("hetdemo.s_b")
+        s_c = importlib.import_module("hetdemo.s_c")
+
+        def _seed_300s_history(st: LocalStore, tag: str) -> None:
+            for i in range(3):
+                st.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"seed_{tag}_b_{i}",
+                        seq=0,
+                        ts_ms=1700000000000 + i,
+                        action_key=f"sha256:{i + 1:064x}",
+                        op=s_b.stage_b_l4.op,
+                        status="ok",
+                        runner_node="cloudrun-l4",
+                        wall_s=300.0,
+                    )
+                )
+                st.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"seed_{tag}_c_{i}",
+                        seq=0,
+                        ts_ms=1700000001000 + i,
+                        action_key=f"sha256:{i + 101:064x}",
+                        op=s_c.stage_c_blackwell.op,
+                        status="ok",
+                        runner_node="cloudrun-blackwell",
+                        wall_s=300.0,
+                    )
+                )
 
         with LocalStore(tmp_path / "cas_bud") as store:
-            # 1. Budget $0.20 allows Stage A ($0) + Stage B on L4 ($0.12 -> $0.08 left),
-            #    then FAILS CLOSED on Stage C (Blackwell est $0.27 > $0.08) with ZERO BW launch!
+            _seed_300s_history(store, "tight")
+            # 1. Budget $0.20 allows Stage A ($0) + Stage B on L4 (pred $0.12 -> $0.08 left),
+            #    then FAILS CLOSED on Stage C (Blackwell pred $0.27 > $0.08) with ZERO BW launch!
             r_tight = _router(store, "0.20")
             with pytest.raises(BudgetExceededError, match="exceed budget \\$0\\.08"):
                 with use_executor(r_tight):
@@ -3271,7 +3330,7 @@ def test_auto_routing_cumulative_budget_cap_and_multi_env_clean_enforcement(
             assert r_tight.remaining_budget_usd == Decimal("0.08")
 
             # 2. Re-running with $0.30 hits cache on Stage A ($0) & Stage B ($0), keeping full
-            #    $0.30 available so Stage C (Blackwell est $0.27 <= $0.30, timeout=338s) succeeds!
+            #    $0.30 available so Stage C (Blackwell pred $0.27 <= $0.30, timeout=338s) succeeds!
             r_resume = _router(store, "0.30")
             with use_executor(r_resume):
                 res_ok = pipe_mod.run_het_scan(File.from_path(raw), steps=10)
@@ -3283,19 +3342,21 @@ def test_auto_routing_cumulative_budget_cap_and_multi_env_clean_enforcement(
             assert r_resume.remaining_budget_usd == Decimal("0.03")
             assert res_ok.d.ref is not None
 
-            # 3. Fresh input at $0.50 uncached: Stage B spends $0.12 -> Stage C timeout is
-            #    tightened to remaining $0.38 (428s, NOT $0.50's 564s)!
+            # 3. Fresh input at $0.50 uncached (with clean 300s telemetry): Stage B spends $0.12 ->
+            #    Stage C timeout is tightened to remaining $0.38 (428s, NOT $0.50's 564s)!
             raw2 = tmp_path / "clip2.mov"
             raw2.write_bytes(b"FRESH_CLIP")
-            r_full = _router(store, "0.50")
-            with use_executor(r_full):
-                pipe_mod.run_het_scan(File.from_path(raw2), steps=20)
-            assert len(sim_jobs.starts) == 4
-            assert sim_jobs.starts[3]["target"].name == "cloudrun-blackwell"
-            assert sim_jobs.starts[3]["task_timeout_s"] == compute_task_timeout_s(
-                bw_target, Decimal("0.38")
-            )
-            assert r_full.remaining_budget_usd == Decimal("0.11")
+            with LocalStore(tmp_path / "cas_bud_full") as store_full:
+                _seed_300s_history(store_full, "full")
+                r_full = _router(store_full, "0.50")
+                with use_executor(r_full):
+                    pipe_mod.run_het_scan(File.from_path(raw2), steps=20)
+                assert len(sim_jobs.starts) == 4
+                assert sim_jobs.starts[3]["target"].name == "cloudrun-blackwell"
+                assert sim_jobs.starts[3]["task_timeout_s"] == compute_task_timeout_s(
+                    bw_target, Decimal("0.38")
+                )
+                assert r_full.remaining_budget_usd == Decimal("0.11")
 
             # 4. Multi-env --clean enforcement across dispatched stages:
             #    `pose` locked to HEAD (rev2), `upscale` stale at rev1 -> DirtyTreeError!
@@ -3490,6 +3551,31 @@ def test_reviewer_zero_budget_cached_cloud_stages_with_cold_local_downstream(
                 _unlink_force(ac_json)
 
         with LocalStore(tmp_path / "cas_partial") as store_part:
+            for i in range(3):
+                store_part.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"seed_part_b_{i}",
+                        seq=0,
+                        ts_ms=1700000000000 + i,
+                        action_key=f"sha256:{i + 201:064x}",
+                        op=s_b.stage_b_l4.op,
+                        status="ok",
+                        runner_node="cloudrun-l4",
+                        wall_s=300.0,
+                    )
+                )
+                store_part.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"seed_part_c_{i}",
+                        seq=0,
+                        ts_ms=1700000001000 + i,
+                        action_key=f"sha256:{i + 301:064x}",
+                        op=s_c.stage_c_blackwell.op,
+                        status="ok",
+                        runner_node="cloudrun-blackwell",
+                        wall_s=300.0,
+                    )
+                )
             r_part = _router(store_part, "0.20")
             with use_executor(r_part):
                 out_part = pipe_mod.run_het_scan(File.from_path(raw_alt), steps=999)
@@ -3759,10 +3845,10 @@ def test_r2_dry_run_plan_submit_forwards_budget_and_cost_estimate(tmp_path: Path
                     ),
                 )
 
-            # 1. Per-call `budget_usd=Decimal("0.05")` < L4 est `$0.12` blocks even with $5 cap!
+            # 1. Per-call `budget_usd=Decimal("0.02")` buys < 60s on L4 -> blocks even with $5 cap!
             p1 = _planner("5.00")
             with use_executor(p1):
-                s_b.stage_b_l4.submit(a_out, job_key="k1", budget_usd=Decimal("0.05"))
+                s_b.stage_b_l4.submit(a_out, job_key="k1", budget_usd=Decimal("0.02"))
             assert len(p1.entries) == 1
             assert isinstance(p1.entries[0].blocked_error, BudgetExceededError)
 
@@ -4443,25 +4529,24 @@ def test_r4_pre_hydration_timeout_check_and_alt_target_parity_without_spurious_m
 ) -> None:
     repo = tmp_path / "r4_alt_repo"
     _init_heterogeneous_4stage_repo(repo)
-    # Target A: cheaper $/hr ($1.42/hr) with huge est_wall_s (est=$1.42) -> hw_chosen prefers A!
-    # Target B: $2.00/hr with est_wall_s=300 (est=$0.17) -> under budget=$0.50, select_target
+    # Target A: cheaper $/hr ($1.42/hr), seeded telemetry 3600s (est=$1.42) -> hw_chosen prefers A!
+    # Target B: $2.00/hr, seeded telemetry 300s (est=$0.17) -> under budget=$0.50, select_target
     #           picks B (and B's bucket ALREADY holds the cached ActionRecord!).
-    # Target C: $3.60/hr with est_wall_s=10 (est=$0.01) -> under budget=$0.02, select_target
-    #           accepts C ($0.01 <= $0.02), but compute_task_timeout_s buys only 20s < 60s!
+    # Target C: $3.60/hr -> under budget=$0.02, budget buys only 20s < 60s minimum timeout!
     target_a = CloudRunTargetSpec(
         name="cloudrun-a", kind="cloudrun", project="demo-proj", region="us-east4",
         job="job-a", bucket="bucket-a", vram_mb=22528, ram_mb=32768,
-        cost_usd_per_hour=Decimal("1.42"), est_wall_s=3600,
+        cost_usd_per_hour=Decimal("1.42"),
     )
     target_b = CloudRunTargetSpec(
         name="cloudrun-b", kind="cloudrun", project="demo-proj", region="us-central1",
         job="job-b", bucket="bucket-b", vram_mb=22528, ram_mb=32768,
-        cost_usd_per_hour=Decimal("2.00"), est_wall_s=300,
+        cost_usd_per_hour=Decimal("2.00"),
     )
     target_c = CloudRunTargetSpec(
         name="cloudrun-c", kind="cloudrun", project="demo-proj", region="us-central1",
         job="job-c", bucket="bucket-c", vram_mb=91136, ram_mb=81920,
-        cost_usd_per_hour=Decimal("3.60"), est_wall_s=10,
+        cost_usd_per_hour=Decimal("3.60"),
     )
     platform = PlatformConfig(
         project_name="r4alt", default_env="pose",
@@ -4511,6 +4596,31 @@ def test_r4_pre_hydration_timeout_check_and_alt_target_parity_without_spurious_m
                     ),
                 )
                 st_test.ac_put(old_rec, dirty=False, components={"stage_code_digest": "old"})
+                for idx in range(3):
+                    st_test.record_stage_run(
+                        StageRunRecord(
+                            run_id=f"r4_seed_a_{idx}",
+                            seq=0,
+                            ts_ms=1700000000000 + idx,
+                            action_key=f"sha256:{idx + 401:064x}",
+                            op=s_b.stage_b_l4.op,
+                            status="ok",
+                            runner_node="cloudrun-a",
+                            wall_s=3600.0,
+                        )
+                    )
+                    st_test.record_stage_run(
+                        StageRunRecord(
+                            run_id=f"r4_seed_b_{idx}",
+                            seq=0,
+                            ts_ms=1700000001000 + idx,
+                            action_key=f"sha256:{idx + 501:064x}",
+                            op=s_b.stage_b_l4.op,
+                            status="ok",
+                            runner_node="cloudrun-b",
+                            wall_s=300.0,
+                        )
+                    )
                 # Also put `a_out`'s manifest & blobs into `st_test`? No, keep `a_out` via
                 # `st_seed`'s local path? `a_out` has `ref` in `st_seed`, so pass a fresh
                 # local `a_out_test` with identical content!

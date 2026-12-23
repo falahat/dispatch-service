@@ -19,21 +19,56 @@ import pytest
 
 from work import cli as cli_mod
 from work import executor as executor_mod
+from work import hashing as hashing_mod
+from work import models as models_mod
 from work.cloudrun import (
     AutoRoutingExecutor,
     CloudRunPushExecutor,
+    DryRunPlanExecutor,
     ExecutionStatus,
+    PinnedWorkflowEstimate,
+    _extract_stage_features_stateless,
+    _has_symbolic_value,
+    _unmaterialized_output,
+    compute_max_cost_usd,
+    estimate_pinned_workflow_cost,
+    estimate_stage_candidates,
     execute_run_spec,
     parse_telemetry_run,
     sync_telemetry_from_target,
 )
-from work.config import ClientConfig, CloudRunTargetSpec, EnvLock, EnvSpec, PlatformConfig
-from work.executor import LocalInProcExecutor, TargetSpec, probe_local_gpu_info
+from work.config import (
+    ClientConfig,
+    CloudRunTargetSpec,
+    EnvLock,
+    EnvSpec,
+    PlatformConfig,
+    load_platform_config,
+)
+from work.executor import LocalInProcExecutor, TargetSpec, probe_local_gpu_info, select_target
 from work.gcs import GcloudCliTransport, GcsCasClient
-from work.stage import extract_output_meta, output_dir, stage, use_executor, workflow
+from work.predictor import (
+    extract_features,
+    predict_stage,
+    predict_stage_outputs,
+)
+from work.stage import (
+    _SymbolicFile,
+    _UnmaterializedProxy,
+    compute_handle_stats_map,
+    compute_output_stats,
+    extract_input_meta,
+    extract_output_meta,
+    output_dir,
+    stage,
+    use_executor,
+    workflow,
+)
 from work.store import LocalStore
 from work.types import (
+    BudgetExceededError,
     CasMissError,
+    Dir,
     File,
     IntegrityError,
     ModelRef,
@@ -489,7 +524,6 @@ def wf(tag: str, boom: bool = False) -> File[None]:
             vram_mb=24576,
             ram_mb=32768,
             cost_usd_per_hour=Decimal("1.20"),
-            est_wall_s=60,
         )
         platform = PlatformConfig(
             project_name="demo",
@@ -1050,3 +1084,2348 @@ def test_r5_torch_cuda_lazy_init_guard_and_fail_loud_validators(
             stage_runs=(dup_rec, dup_rec),
         )
     assert pub_gcs.written_paths == []
+
+
+def test_predictor_stage_agnostic_additive_powerlaw_overflow_collections_and_fallback(
+    tmp_path: Path,
+) -> None:
+    """Verify stage-agnostic linear + power-law ridge LOO, overflow safety, Path/set/seq 0..N
+    features, explicit input_stats keys, Dir payload bytes, >= 3 threshold, and gpu_model fallback.
+    """
+    # 1. Feature extraction: Path, set/frozenset, sequences 0..N (> 8 items!), explicit stats only.
+    feats = extract_features(
+        semantic_params={
+            "cfg_path": Path("configs/high_res.yaml"),
+            "tag_set": frozenset({10, 20, 30}),
+            "long_list": list(range(1, 16)),  # 15 items (> 8; zero cutoff!)
+            "zero_padded_id": "007",
+            "decimal_str": "5.0",
+        },
+        input_meta={"clip": {"bands": [2, 4, 6]}},
+        input_stats={"raw_dir": {"total_bytes": 8192}},
+    )
+    assert feats["param.cfg_path=configs/high_res.yaml"] == 1.0
+    assert feats["param.tag_set.__len__"] == 3.0
+    assert feats["param.tag_set.__sum__"] == 60.0
+    assert feats["param.tag_set.__max__"] == 30.0
+    assert feats["param.long_list.__len__"] == 15.0
+    assert feats["param.long_list.__sum__"] == 120.0
+    assert feats["param.long_list.__max__"] == 15.0
+    assert feats["param.zero_padded_id=007"] == 1.0
+    assert feats["param.decimal_str"] == 5.0
+    assert feats["input.raw_dir.total_bytes"] == 8192.0
+    # Explicit stats keys only — must NOT fabricate 0.0 for omitted keys!
+    assert "input.raw_dir.file_count" not in feats
+    assert "input.raw_dir.max_file_bytes" not in feats
+
+    with LocalStore(tmp_path / "cas_pred") as store:
+        # 2. Additive linear scaling with arbitrary stage & param names + >= 3 cold runs threshold.
+        op_add = "custom_mesh.remesh_v2"
+        for i, (vox, subdiv) in enumerate([(10, 1), (20, 2)]):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"add_{i}",
+                    seq=0,
+                    ts_ms=1700000000000 + i,
+                    action_key=f"sha256:{i:064x}",
+                    op=op_add,
+                    status="ok",
+                    runner_node="gpu-box-a",
+                    gpu_model="NVIDIA L4",
+                    wall_s=2.0 + 0.5 * vox + 3.0 * subdiv,
+                    peak_vram_mb=500 + 20 * vox,
+                    peak_rss_mb=300 + 10 * vox,
+                    semantic_params={"voxel_density": vox, "subdiv_factor": subdiv},
+                )
+            )
+        # Cached and error runs do NOT count toward MIN_HIST_RUNS = 3!
+        store.record_stage_run(
+            StageRunRecord(
+                run_id="add_cached",
+                seq=0,
+                ts_ms=1700000000050,
+                action_key="sha256:" + "e" * 64,
+                op=op_add,
+                status="cached",
+                runner_node="gpu-box-a",
+                gpu_model="NVIDIA L4",
+                wall_s=0.0,
+                semantic_params={"voxel_density": 30, "subdiv_factor": 3},
+            )
+        )
+        assert (
+            predict_stage(
+                store,
+                op=op_add,
+                runner_node="gpu-box-a",
+                semantic_params={"voxel_density": 40, "subdiv_factor": 2},
+            )
+            is None
+        )
+
+        # Add 2 more cold runs -> linear fit exact!
+        for i, (vox, subdiv) in enumerate([(30, 1), (40, 3)], start=2):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"add_{i}",
+                    seq=0,
+                    ts_ms=1700000000100 + i,
+                    action_key=f"sha256:{i + 10:064x}",
+                    op=op_add,
+                    status="ok",
+                    runner_node="gpu-box-a",
+                    gpu_model="NVIDIA L4",
+                    wall_s=2.0 + 0.5 * vox + 3.0 * subdiv,
+                    peak_vram_mb=500 + 20 * vox,
+                    peak_rss_mb=300 + 10 * vox,
+                    semantic_params={"voxel_density": vox, "subdiv_factor": subdiv},
+                )
+            )
+        pred_lin = predict_stage(
+            store,
+            op=op_add,
+            runner_node="gpu-box-a",
+            cost_usd_per_hour=Decimal("3.60"),
+            semantic_params={"voxel_density": 50, "subdiv_factor": 2},
+        )
+        assert pred_lin is not None
+        assert pred_lin.matched_by == "runner_node"
+        assert pred_lin.n_samples == 4
+        assert abs(pred_lin.wall_s - 33.0) < 0.25  # 2 + 25 + 6 = 33.0
+        assert pred_lin.peak_vram_mb is not None and abs(pred_lin.peak_vram_mb - 1500) <= 5
+        assert pred_lin.peak_rss_mb is not None and abs(pred_lin.peak_rss_mb - 800) <= 5
+        assert pred_lin.wall_s >= 0.0
+
+        # GPU-model fallback when runner_node is new!
+        pred_gpu = predict_stage(
+            store,
+            op=op_add,
+            runner_node="brand-new-l4-node",
+            gpu_model="NVIDIA L4",
+            semantic_params={"voxel_density": 50, "subdiv_factor": 2},
+        )
+        assert pred_gpu is not None
+        assert pred_gpu.matched_by == "gpu_model"
+        assert abs(pred_gpu.wall_s - 33.0) < 0.25
+
+        # 3. Multiplicative / inverse-power scaling: wall_s = 4.0 * tiles * depth / workers.
+        op_pow = "custom_sim.fluid_step"
+        pow_samples = [
+            (10, 2, 1),
+            (20, 4, 2),
+            (40, 2, 8),
+            (15, 6, 1),
+            (30, 8, 4),
+            (25, 3, 2),
+        ]
+        for idx, (tiles, depth, workers) in enumerate(pow_samples):
+            wall = 4.0 * tiles * depth / workers
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"pow_{idx}",
+                    seq=0,
+                    ts_ms=1700000001000 + idx,
+                    action_key=f"sha256:{idx + 100:064x}",
+                    op=op_pow,
+                    status="ok",
+                    runner_node="cloud-a",
+                    wall_s=wall,
+                    peak_vram_mb=int(100 * tiles),
+                    peak_rss_mb=int(50 * tiles),
+                    semantic_params={"tiles": tiles, "depth": depth, "workers": workers},
+                    input_stats={"mesh_dir": {"total_bytes": tiles * 1024, "file_count": tiles}},
+                )
+            )
+        pred_pow = predict_stage(
+            store,
+            op=op_pow,
+            runner_node="cloud-a",
+            semantic_params={"tiles": 20, "depth": 8, "workers": 4},
+            input_stats={"mesh_dir": {"total_bytes": 20 * 1024, "file_count": 20}},
+        )
+        assert pred_pow is not None
+        # Expected: 4.0 * 20 * 8 / 4 = 160.0s
+        assert abs(pred_pow.wall_s - 160.0) < 3.0
+
+        # 4. Extreme ill-conditioned log-log extrapolation MUST NOT raise OverflowError!
+        op_ext = "custom_sim.extreme_extrap"
+        for idx, (x_val, y_val) in enumerate([(1.0, 1.0), (1.0001, 2.0), (1.0002, 4.0)]):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"ext_{idx}",
+                    seq=0,
+                    ts_ms=1700000002000 + idx,
+                    action_key=f"sha256:{idx + 200:064x}",
+                    op=op_ext,
+                    status="ok",
+                    runner_node="cloud-a",
+                    wall_s=y_val,
+                    semantic_params={"tiny_x": x_val},
+                )
+            )
+        pred_ext = predict_stage(
+            store,
+            op=op_ext,
+            runner_node="cloud-a",
+            semantic_params={"tiny_x": 1e9},
+        )
+        assert pred_ext is not None
+        assert pred_ext.wall_s >= 0.0 and pred_ext.wall_s < 1e30
+
+        # 5. Exact power-law extrapolation across > 2500x range (NO _LOG_CLAMP_MARGIN truncation!):
+        #    wall_s = 1e-4 * n**2 from n=10..40 -> query n=2000 must predict ~400.0s (not 64.55s!)
+        op_quad = "custom_sim.quad_scale"
+        for idx, n_val in enumerate([10, 20, 30, 40]):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"quad_{idx}",
+                    seq=0,
+                    ts_ms=1700000002500 + idx,
+                    action_key=f"sha256:{idx + 220:064x}",
+                    op=op_quad,
+                    status="ok",
+                    runner_node="cloud-a",
+                    wall_s=1e-4 * (n_val ** 2),
+                    peak_vram_mb=None,  # Unmeasured (e.g. non-PyTorch GPU stage)
+                    peak_rss_mb=None,
+                    semantic_params={"n": n_val},
+                )
+            )
+        pred_quad = predict_stage(
+            store, op=op_quad, runner_node="cloud-a", semantic_params={"n": 2000}
+        )
+        assert pred_quad is not None
+        assert abs(pred_quad.wall_s - 400.0) < 2.0
+        assert pred_quad.peak_vram_mb is None  # Never fabricated as 0 MB!
+        assert pred_quad.peak_rss_mb is None
+
+        # 6. 100 unique-tag runs (`room="room_0..99"`) drop singleton one-hot columns:
+        #    unbiased prediction on `n_frames=150` AND completes in < 50 ms (no O(p^3) blowup)!
+        op_tags = "custom_sim.unique_tags"
+        for i in range(100):
+            nf = 10 + i
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"utag_{i}",
+                    seq=0,
+                    ts_ms=1700000003000 + i,
+                    action_key=f"sha256:{i + 600:064x}",
+                    op=op_tags,
+                    status="ok",
+                    runner_node="cloud-a",
+                    wall_s=1.0 + 0.5 * nf,
+                    peak_vram_mb=1000 + 10 * nf,
+                    peak_rss_mb=500 + 5 * nf,
+                    semantic_params={"room": f"room_{i}", "n_frames": nf},
+                )
+            )
+        t_start = time.monotonic()
+        pred_tags = predict_stage(
+            store,
+            op=op_tags,
+            runner_node="cloud-a",
+            semantic_params={"room": "room_brand_new", "n_frames": 150},
+        )
+        elapsed_ms = (time.monotonic() - t_start) * 1000.0
+        assert pred_tags is not None
+        assert abs(pred_tags.wall_s - 76.0) < 0.5  # 1.0 + 0.5 * 150 = 76.0 (unbiased!)
+        assert elapsed_ms < 50.0, f"predict_stage took {elapsed_ms:.1f}ms (expected < 50ms)"
+
+
+@dataclass(frozen=True)
+class _TestClipMeta:
+    frames: int
+    codec: str
+
+
+@dataclass(frozen=True)
+class _TestInnerPair:
+    x: File[_TestClipMeta]
+    y: File[_TestClipMeta]
+
+
+@dataclass(frozen=True)
+class _TestOuterBundle:
+    inner: _TestInnerPair
+    pair: tuple[File[_TestClipMeta], File[_TestClipMeta]]
+
+
+def test_zero_file_hashing_during_feature_extraction_and_tuple_symbolic_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify O(metadata) feature extraction NEVER calls sha256_file / hash_manifest_dir,
+    and tuple-of-handles output_meta / output_stats align 1-to-1 with _SymbolicFile fields."""
+    local_file = tmp_path / "video.bin"
+    local_file.write_bytes(b"X" * 4096)
+    local_dir = tmp_path / "frames_dir"
+    local_dir.mkdir()
+    (local_dir / "f0.bin").write_bytes(b"A" * 1000)
+    (local_dir / "f1.bin").write_bytes(b"B" * 2500)
+    local_weights = tmp_path / "unlocked_model.pt"
+    local_weights.write_bytes(b"W" * 8192)
+
+    @stage(op="zero_hash.inspect")
+    def inspect_stage(
+        clip: File[_TestClipMeta],
+        frames: Dir[None],
+        model: ModelRef,
+        stride: int = 2,
+    ) -> tuple[File[_TestClipMeta], File[_TestClipMeta]]:
+        raise AssertionError("not executed")
+
+    def _forbid_hash(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("Stateless feature extraction must NEVER hash local file bytes!")
+
+    monkeypatch.setattr(hashing_mod, "sha256_file", _forbid_hash)
+    monkeypatch.setattr(models_mod, "hash_manifest_dir", _forbid_hash)
+
+    bound = inspect_stage.bind_arguments(
+        clip=File.from_path(local_file, meta=_TestClipMeta(frames=120, codec="h264")),
+        frames=Dir.from_path(local_dir),
+        model=ModelRef(name="unlocked_sam", _local_path=local_weights),
+        stride=4,
+    )
+    params, in_meta, in_stats = _extract_stage_features_stateless(inspect_stage, bound)
+    assert params == {"stride": 4}
+    assert in_meta == {"clip": {"codec": "h264", "frames": 120}}
+    assert in_stats["clip"] == {"total_bytes": 4096, "file_count": 1, "max_file_bytes": 4096}
+    assert in_stats["frames"] == {"total_bytes": 3500, "file_count": 2, "max_file_bytes": 2500}
+
+    # Symbolic ModelRef MUST return _UnmaterializedProxy and be detected by _has_symbolic_value!
+    sym_model = _unmaterialized_output(ModelRef, slot_name="weights")
+    assert isinstance(sym_model, _UnmaterializedProxy)
+    assert _has_symbolic_value(sym_model) is True
+
+    # Mixed collection with an unresolved symbolic handle MUST NOT report partial byte sums!
+    mixed_stats = compute_handle_stats_map(
+        {"mixed": [File.from_path(local_file), _SymbolicFile(ref=None)]}
+    )
+    assert "mixed" not in mixed_stats
+
+    # Nested dataclass + dataclass tuple-field symbolic cascade preserves predicted_meta & stats!
+    with LocalStore(tmp_path / "cas_nested") as nested_store:
+        for idx, k in enumerate([1, 2, 3, 4]):
+            fx = tmp_path / f"nx_{idx}.bin"
+            fy = tmp_path / f"ny_{idx}.bin"
+            fp0 = tmp_path / f"np0_{idx}.bin"
+            fp1 = tmp_path / f"np1_{idx}.bin"
+            fx.write_bytes(b"1" * (100 * k))
+            fy.write_bytes(b"2" * (200 * k))
+            fp0.write_bytes(b"3" * (300 * k))
+            fp1.write_bytes(b"4" * (400 * k))
+            bundle = _TestOuterBundle(
+                inner=_TestInnerPair(
+                    x=File.from_path(fx, meta=_TestClipMeta(frames=10 * k, codec="h264")),
+                    y=File.from_path(fy, meta=_TestClipMeta(frames=20 * k, codec="h264")),
+                ),
+                pair=(
+                    File.from_path(fp0, meta=_TestClipMeta(frames=30 * k, codec="vp9")),
+                    File.from_path(fp1, meta=_TestClipMeta(frames=40 * k, codec="vp9")),
+                ),
+            )
+            nested_store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"nest_{idx}",
+                    seq=0,
+                    ts_ms=1700000004000 + idx,
+                    action_key=f"sha256:{idx + 750:064x}",
+                    op="zero_hash.nested_bundle",
+                    status="ok",
+                    runner_node="local",
+                    wall_s=float(k),
+                    semantic_params={"k": k},
+                    output_meta=extract_output_meta(bundle),
+                    output_stats=compute_output_stats(bundle),
+                )
+            )
+        p_meta_n, p_stats_n = predict_stage_outputs(
+            nested_store, op="zero_hash.nested_bundle", semantic_params={"k": 5}
+        )
+        sym_outer = _unmaterialized_output(
+            _TestOuterBundle, pred_meta=p_meta_n, pred_stats=p_stats_n
+        )
+        assert isinstance(sym_outer, _TestOuterBundle)
+        assert isinstance(sym_outer.inner.x, _SymbolicFile)
+        assert isinstance(sym_outer.inner.y, _SymbolicFile)
+        assert isinstance(sym_outer.pair[0], _SymbolicFile)
+        assert isinstance(sym_outer.pair[1], _SymbolicFile)
+        assert sym_outer.inner.x.meta == _TestClipMeta(frames=50, codec="h264")
+        assert sym_outer.inner.y.meta == _TestClipMeta(frames=100, codec="h264")
+        assert sym_outer.pair[0].meta == _TestClipMeta(frames=150, codec="vp9")
+        assert sym_outer.pair[1].meta == _TestClipMeta(frames=200, codec="vp9")
+        assert sym_outer.inner.x.predicted_stats is not None
+        assert sym_outer.inner.x.predicted_stats["total_bytes"] == 500
+        assert sym_outer.inner.y.predicted_stats is not None
+        assert sym_outer.inner.y.predicted_stats["total_bytes"] == 1000
+        assert sym_outer.pair[0].predicted_stats is not None
+        assert sym_outer.pair[0].predicted_stats["total_bytes"] == 1500
+        assert sym_outer.pair[1].predicted_stats is not None
+        assert sym_outer.pair[1].predicted_stats["total_bytes"] == 2000
+
+    # Tuple-of-handles output_meta + output_stats -> predict_stage_outputs -> _unmaterialized_output
+    with LocalStore(tmp_path / "cas_tuple") as store:
+        for idx, factor in enumerate([1, 2, 3, 4]):
+            p_left = tmp_path / f"left_{idx}.bin"
+            p_right = tmp_path / f"right_{idx}.bin"
+            p_left.write_bytes(b"L" * (1000 * factor))
+            p_right.write_bytes(b"R" * (2000 * factor))
+            pair = (
+                File.from_path(p_left, meta=_TestClipMeta(frames=30 * factor, codec="h264")),
+                File.from_path(p_right, meta=_TestClipMeta(frames=60 * factor, codec="vp9")),
+            )
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"tup_{idx}",
+                    seq=0,
+                    ts_ms=1700000003000 + idx,
+                    action_key=f"sha256:{idx + 300:064x}",
+                    op="zero_hash.split_pair",
+                    status="ok",
+                    runner_node="local",
+                    wall_s=float(factor),
+                    semantic_params={"factor": factor},
+                    output_meta=extract_output_meta(pair),
+                    output_stats=compute_output_stats(pair),
+                )
+            )
+
+        pred_meta, pred_stats = predict_stage_outputs(
+            store, op="zero_hash.split_pair", semantic_params={"factor": 5}
+        )
+        assert pred_meta["out_0"] == {"codec": "h264", "frames": 150}
+        assert pred_meta["out_1"] == {"codec": "vp9", "frames": 300}
+        assert pred_stats["out_0"]["total_bytes"] == 5000
+        assert pred_stats["out_1"]["total_bytes"] == 10000
+
+        sym_pair = _unmaterialized_output(
+            tuple[File[_TestClipMeta], File[_TestClipMeta]],
+            pred_meta=pred_meta,
+            pred_stats=pred_stats,
+        )
+        assert isinstance(sym_pair, tuple) and len(sym_pair) == 2
+        assert isinstance(sym_pair[0], _SymbolicFile) and isinstance(sym_pair[1], _SymbolicFile)
+        assert sym_pair[0].meta == _TestClipMeta(frames=150, codec="h264")
+        assert sym_pair[1].meta == _TestClipMeta(frames=300, codec="vp9")
+        assert sym_pair[0].predicted_stats == pred_stats["out_0"]
+        assert sym_pair[1].predicted_stats == pred_stats["out_1"]
+        # Downstream input extraction reads predicted_meta & predicted_stats directly off handle!
+        down_meta = extract_input_meta({"left": sym_pair[0], "right": sym_pair[1]})
+        down_stats = compute_handle_stats_map({"left": sym_pair[0], "right": sym_pair[1]})
+        assert down_meta["left"] == {"codec": "h264", "frames": 150}
+        assert down_meta["right"] == {"codec": "vp9", "frames": 300}
+        assert down_stats["left"]["total_bytes"] == 5000
+        assert down_stats["right"]["total_bytes"] == 10000
+
+
+def test_fail_loud_work_plan_three_stage_workflow_cascade_and_cost_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fail-loud CLI `--param` binding & UNAVAILABLE formatting, 3-stage `@workflow`
+    `work plan` cache + GCS Dir sizing + device + output-dimension cascade, and exact shared
+    cost parity between `work plan` and `work run`."""
+    repo = tmp_path / "repo_cascade"
+    repo.mkdir()
+    _make_git_repo(repo)
+    _write_pkg_stage(
+        repo,
+        "cpkg",
+        """from dataclasses import dataclass
+from work.stage import output_dir, stage, workflow
+from work.types import Dir, File, Resources
+
+@dataclass(frozen=True)
+class DeckMeta:
+    n_frames: int
+    width: int
+
+@stage(
+    op="cpkg.ingest",
+    resources=Resources(min_ram_mb=512, gpu="required", min_vram_mb=8000),
+)
+def ingest(tag: str, n_files: int) -> Dir[DeckMeta]:
+    d = output_dir() / "frames"
+    d.mkdir()
+    for i in range(n_files):
+        (d / f"f_{i}.bin").write_bytes(b"Z" * 2048)
+    return Dir.from_path(d, filename="frames", meta=DeckMeta(n_frames=n_files * 10, width=1920))
+
+@stage(
+    op="cpkg.transform",
+    resources=Resources(min_ram_mb=512, gpu="required", min_vram_mb=8000),
+)
+def transform(frames: Dir[DeckMeta], gain: int) -> File[DeckMeta]:
+    out = output_dir() / "xf.bin"
+    out.write_bytes(b"T" * (gain * 1000))
+    return File.from_path(
+        out, meta=DeckMeta(n_frames=frames.meta.n_frames * gain, width=frames.meta.width)
+    )
+
+@stage(
+    op="cpkg.finalize",
+    resources=lambda clip: Resources(
+        min_ram_mb=512,
+        gpu="required",
+        min_vram_mb=int(clip.meta.n_frames * 200),
+    ),
+)
+def finalize(clip: File[DeckMeta]) -> File[None]:
+    out = output_dir() / "final.bin"
+    out.write_bytes(clip.path.read_bytes() + b"!")
+    return File.from_path(out)
+
+@workflow(name="cpkg.cascade_wf")
+def cascade_wf(tag: str, n_files: int, gain: int) -> File[None]:
+    ing = ingest.run(tag=tag, n_files=n_files)
+    xf = transform.run(frames=ing, gain=gain)
+    return finalize.run(clip=xf)
+
+@stage(
+    op="cpkg.gpu_only",
+    resources=Resources(min_ram_mb=512, gpu="required", min_vram_mb=24000),
+)
+def gpu_only(count: int) -> File[None]:
+    p = output_dir() / "g.bin"
+    p.write_bytes(b"G" * count)
+    return File.from_path(p)
+
+@workflow(name="cpkg.gpu_only_wf")
+def gpu_only_wf(count: int) -> File[None]:
+    return gpu_only.run(count=count)
+""",
+    )
+    sys.path.insert(0, str(repo))
+    try:
+        import importlib
+
+        mod = importlib.import_module("cpkg.pipeline")
+        ingest = mod.ingest
+        transform = mod.transform
+        finalize = mod.finalize
+        cascade_wf = mod.cascade_wf
+
+        # 1. Fail-loud `work plan`: unknown --param and missing required scalar --param fail!
+        plat_local = tmp_path / "plat_local.toml"
+        plat_local.write_text(
+            '[project]\nname = "cpkg"\ndefault_env = "default"\n'
+            '[envs.default]\nimage = "img:v1"\nbase_abi = "py311"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            cli_mod,
+            "_probe_local_target",
+            lambda: TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+        )
+        out_u, err_u = io.StringIO(), io.StringIO()
+        rc_unknown = cli_mod.main(
+            [
+                "plan", "cpkg.pipeline:gpu_only",
+                "--platform", str(plat_local),
+                "--cas-dir", str(tmp_path / "cas_fail_loud"),
+                "--param", "count=4",
+                "--param", "bogus_unknown=99",
+            ],
+            stdout=out_u,
+            stderr=err_u,
+        )
+        assert rc_unknown != 0 and "bogus_unknown" in err_u.getvalue()
+
+        out_m, err_m = io.StringIO(), io.StringIO()
+        rc_missing = cli_mod.main(
+            [
+                "plan", "cpkg.pipeline:gpu_only_wf",
+                "--platform", str(plat_local),
+                "--cas-dir", str(tmp_path / "cas_fail_loud"),
+            ],
+            stdout=out_m,
+            stderr=err_m,
+        )
+        assert rc_missing != 0 and "count" in err_m.getvalue()
+
+        # Unavailable local-only workflow MUST NOT print "-> local ($0.00)"!
+        out_na, err_na = io.StringIO(), io.StringIO()
+        rc_na = cli_mod.main(
+            [
+                "plan", "cpkg.pipeline:gpu_only_wf",
+                "--platform", str(plat_local),
+                "--cas-dir", str(tmp_path / "cas_fail_loud"),
+                "--param", "count=4",
+            ],
+            stdout=out_na,
+            stderr=err_na,
+        )
+        assert rc_na == 0, err_na.getvalue()
+        assert "UNAVAILABLE" in out_na.getvalue()
+        assert "-> local ($0.00)" not in out_na.getvalue()
+
+        # 2. 3-stage `@workflow` cascade: Stage 1 GCS cache hit (Dir) -> Stage 2 predicted miss
+        #    -> Stage 3 dynamic VRAM resolves via Stage 2's predicted DeckMeta -> Blackwell!
+        l4_target = CloudRunTargetSpec(
+            name="cloud-l4",
+            project="proj-demo",
+            region="us-east4",
+            job="work-l4",
+            bucket="demo-bucket",
+            cas_prefix="staging/cas",
+            telemetry_prefix="telemetry/runs",
+            vram_mb=24576,
+            ram_mb=32768,
+            cost_usd_per_hour=Decimal("3.60"),  # $0.001 / s for exact mental math!
+        )
+        bw_target = CloudRunTargetSpec(
+            name="cloud-bw",
+            project="proj-demo",
+            region="us-central1",
+            job="work-bw",
+            bucket="demo-bucket",
+            cas_prefix="staging/cas",
+            telemetry_prefix="telemetry/runs",
+            vram_mb=91136,
+            ram_mb=81920,
+            cost_usd_per_hour=Decimal("7.20"),  # $0.002 / s
+        )
+        platform = PlatformConfig(
+            project_name="cpkg",
+            default_env="default",
+            default_max_cost_usd=Decimal("10.00"),
+            envs={"default": EnvSpec("default", "img:v1", "py311")},
+            targets={"cloud-l4": l4_target, "cloud-bw": bw_target},
+        )
+        gcs = _TestGcsTransport(tmp_path / "gcs_cascade")
+        cas_l4 = GcsCasClient(
+            l4_target.bucket, l4_target.cas_prefix,
+            telemetry_prefix=l4_target.telemetry_prefix, transport=gcs,
+        )
+        sim = _SimCloudRunTransport(gcs, scratch_root=tmp_path / "sim_cas", app_src=repo)
+
+        # Warm Stage 1 (`ingest`) into GCS CAS only to prove stateless GCS Dir sizing.
+        with LocalStore(tmp_path / "cas_seed_only") as seed_store:
+            seed_ex = CloudRunPushExecutor(
+                l4_target, platform, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                budget_usd=Decimal("10.00"), cas_client=cas_l4, job_transport=sim,
+                local_store=seed_store, poll_interval_s=0.0,
+            )
+            seed_ex.execute_target("cpkg.pipeline:ingest", ingest, {"tag": "warm", "n_files": 5})
+
+        with LocalStore(tmp_path / "cas_plan") as plan_store:
+            # Seed >= 3 cold historical runs for `transform` (on cloud-l4) and `finalize` (cloud-bw)
+            for idx, (n_f, gain) in enumerate([(2, 1), (4, 2), (6, 3), (8, 2)]):
+                n_frames_in = n_f * 10
+                total_b_in = n_f * 2048
+                n_frames_out = n_frames_in * gain
+                wall_xf = float(total_b_in / 1024 * gain * 10)  # linear in bytes*gain -> exact
+                plan_store.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"hist_xf_{idx}",
+                        seq=0,
+                        ts_ms=1700000010000 + idx,
+                        action_key=f"sha256:{idx + 400:064x}",
+                        op=transform.op,
+                        status="ok",
+                        runner_node="cloud-l4",
+                        wall_s=wall_xf,
+                        peak_vram_mb=4000,
+                        peak_rss_mb=2000,
+                        semantic_params={"gain": gain},
+                        input_meta={"frames": {"n_frames": n_frames_in, "width": 1920}},
+                        input_stats={
+                            "frames": {
+                                "total_bytes": total_b_in,
+                                "file_count": n_f,
+                                "max_file_bytes": 2048,
+                            }
+                        },
+                        output_meta={"n_frames": n_frames_out, "width": 1920},
+                        output_stats={
+                            "out": {
+                                "total_bytes": gain * 1000,
+                                "file_count": 1,
+                                "max_file_bytes": gain * 1000,
+                            }
+                        },
+                    )
+                )
+            for idx, frames_val in enumerate([100, 150, 200, 250]):
+                plan_store.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"hist_fin_{idx}",
+                        seq=0,
+                        ts_ms=1700000020000 + idx,
+                        action_key=f"sha256:{idx + 500:064x}",
+                        op=finalize.op,
+                        status="ok",
+                        runner_node="cloud-bw",
+                        wall_s=float(frames_val * 2.0),  # 2s per frame -> 400s @ 200 frames ($0.80)
+                        peak_vram_mb=int(frames_val * 180),
+                        peak_rss_mb=4096,
+                        input_meta={"clip": {"n_frames": frames_val, "width": 1920}},
+                        input_stats={"clip": {"total_bytes": frames_val * 20, "file_count": 1}},
+                    )
+                )
+
+            def _factory(t: CloudRunTargetSpec) -> CloudRunPushExecutor:
+                return CloudRunPushExecutor(
+                    t, platform, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                    budget_usd=Decimal("10.00"),
+                    cas_client=GcsCasClient(
+                        t.bucket, t.cas_prefix, telemetry_prefix=t.telemetry_prefix, transport=gcs
+                    ),
+                    job_transport=sim, local_store=plan_store, poll_interval_s=0.0,
+                )
+
+            planner = DryRunPlanExecutor(
+                plan_store,
+                platform,
+                exec_target="auto",
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+                budget_usd=Decimal("5.00"),
+                repo_root=repo,
+                dirty=True,
+                cloudrun_executor_factory=_factory,
+            )
+            # Query: tag="warm", n_files=5 (50 frames, 10240 bytes in GCS Dir), gain=4
+            # -> transform predicts n_frames = 50 * 4 = 200, wall_s ~ 400s ($0.40 on L4)
+            # -> finalize dynamic min_vram_mb = 200 * 200 = 40000MB (> 24576MB L4 -> routes to BW!)
+            # -> finalize predicts wall_s ~ 400s ($0.80 on BW)
+            planner.trace(cascade_wf, {"tag": "warm", "n_files": 5, "gain": 4})
+            assert planner.traced_complete
+            assert len(planner.entries) == 3
+
+            e_ing, e_xf, e_fin = planner.entries
+            assert e_ing.cached is True and e_ing.estimated_cost_usd == Decimal("0.00")
+            assert e_xf.cached is False and e_xf.target_node == "cloud-l4"
+            assert e_xf.prediction is not None
+            assert abs(e_xf.prediction.wall_s - 400.0) < 15.0
+            assert e_xf.predicted_output_meta["n_frames"] == 200
+            assert e_fin.cached is False and e_fin.target_node == "cloud-bw"
+            assert e_fin.resources is not None and e_fin.resources.min_vram_mb == 40000
+            assert e_fin.prediction is not None
+            assert abs(e_fin.prediction.wall_s - 400.0) < 10.0
+            assert e_fin.estimated_cost_usd == Decimal("0.80")
+
+            # 3. Shared cost parity between `work plan` and `work run`:
+            #    With predictor, transform costs ~$0.40 on L4 (> $0.10) and BW at $7.20/hr
+            #    cannot even buy 60s at $0.10 -> BOTH DryRunPlanExecutor & AutoRoutingExecutor
+            #    reject $0.10!
+            est_cands, est_preds = estimate_stage_candidates(
+                plan_store,
+                transform,
+                [TargetSpec.from_cloudrun_target(l4_target)],
+                semantic_params={"gain": 4},
+                input_meta={"frames": {"n_frames": 50, "width": 1920}},
+                input_stats={
+                    "frames": {"total_bytes": 10240, "file_count": 5, "max_file_bytes": 2048}
+                },
+            )
+            assert "cloud-l4" in est_preds
+            l4_est = est_cands[0].estimated_cost_usd()
+            assert l4_est == e_xf.estimated_cost_usd
+            assert l4_est is not None and l4_est > Decimal("0.30")
+
+            tight_planner = DryRunPlanExecutor(
+                plan_store,
+                platform,
+                exec_target="auto",
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+                budget_usd=Decimal("0.10"),
+                repo_root=repo,
+                dirty=True,
+                cloudrun_executor_factory=_factory,
+            )
+            tight_planner.trace(cascade_wf, {"tag": "warm", "n_files": 5, "gain": 4})
+            assert isinstance(tight_planner.entries[1].blocked_error, BudgetExceededError)
+
+            tight_router = AutoRoutingExecutor(
+                plan_store,
+                platform,
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+                repo_root=repo,
+                dirty=True,
+                budget_usd=Decimal("0.10"),
+                cloudrun_executor_factory=_factory,
+            )
+            with use_executor(tight_router):
+                with pytest.raises(BudgetExceededError):
+                    cascade_wf(tag="warm", n_files=5, gain=4)
+
+            # 4. Blocked stages AND pinned workflow `work plan` BOTH display predictions
+            #    and enforce aggregated predicted cost against `--budget`!
+            plat_cloud = tmp_path / "plat_cloud.toml"
+            plat_cloud.write_text(
+                '[project]\nname = "cpkg"\ndefault_env = "default"\n'
+                '[envs.default]\nimage = "img:v1"\nbase_abi = "py311"\n'
+                '[targets.cloud-l4]\nkind = "cloudrun"\nproject = "proj-demo"\n'
+                'region = "us-east4"\njob = "work-l4"\nbucket = "demo-bucket"\n'
+                'cas_prefix = "staging/cas"\ntelemetry_prefix = "telemetry/runs"\n'
+                'vram_mb = 24576\nram_mb = 32768\ncost_usd_per_hour = "3.60"\n'
+                '[targets.cloud-bw]\nkind = "cloudrun"\nproject = "proj-demo"\n'
+                'region = "us-central1"\njob = "work-bw"\nbucket = "demo-bucket"\n'
+                'cas_prefix = "staging/cas"\ntelemetry_prefix = "telemetry/runs"\n'
+                'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "7.20"\n',
+                encoding="utf-8",
+            )
+            monkeypatch.setattr(
+                cli_mod,
+                "_make_cloudrun_executor",
+                lambda cr_t, _p, _a, *, local_store, stderr: _factory(cr_t),
+            )
+            # 4a. Budget-blocked auto plan STILL displays `[pred: ~...s, ...]` on BLOCKED line!
+            out_blk, err_blk = io.StringIO(), io.StringIO()
+            rc_blk = cli_mod.main(
+                [
+                    "plan", "cpkg.pipeline:cascade_wf",
+                    "--platform", str(plat_cloud),
+                    "--cas-dir", str(tmp_path / "cas_plan"),
+                    "--budget", "0.10",
+                    "--param", "tag=warm",
+                    "--param", "n_files=5",
+                    "--param", "gain=4",
+                ],
+                stdout=out_blk,
+                stderr=err_blk,
+            )
+            assert rc_blk != 0 and "exceed budget" in err_blk.getvalue()
+            assert "BLOCKED" in out_blk.getvalue()
+            assert "[pred: ~" in out_blk.getvalue()
+
+            # 4b. Pinned workflow `work plan --target cloud-bw` aggregates per-stage predictions
+            #     for BOTH display and budget enforcement (static est is $0.12; predicted > $1.00)!
+            # Seed `transform` history on `cloud-bw` too so both uncached stages are predicted.
+            for idx, (n_f, gain) in enumerate([(2, 1), (4, 2), (6, 3), (8, 2)]):
+                n_frames_in = n_f * 10
+                total_b_in = n_f * 2048
+                plan_store.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"hist_xf_bw_{idx}",
+                        seq=0,
+                        ts_ms=1700000030000 + idx,
+                        action_key=f"sha256:{idx + 800:064x}",
+                        op=transform.op,
+                        status="ok",
+                        runner_node="cloud-bw",
+                        wall_s=float(total_b_in / 1024 * gain * 5),  # 200s @ 5*4 ($0.40 on BW)
+                        peak_vram_mb=4000,
+                        peak_rss_mb=2000,
+                        semantic_params={"gain": gain},
+                        input_meta={"frames": {"n_frames": n_frames_in, "width": 1920}},
+                        input_stats={
+                            "frames": {
+                                "total_bytes": total_b_in,
+                                "file_count": n_f,
+                                "max_file_bytes": 2048,
+                            }
+                        },
+                        output_meta={"n_frames": n_frames_in * gain, "width": 1920},
+                        output_stats={"out": {"total_bytes": gain * 1000, "file_count": 1}},
+                    )
+                )
+            # Budget $0.50 would pass static $0.12, MUST fail against aggregated ~$1.20 prediction!
+            out_pin_blk, err_pin_blk = io.StringIO(), io.StringIO()
+            rc_pin_blk = cli_mod.main(
+                [
+                    "plan", "cpkg.pipeline:cascade_wf",
+                    "--platform", str(plat_cloud),
+                    "--cas-dir", str(tmp_path / "cas_plan"),
+                    "--target", "cloud-bw",
+                    "--budget", "0.50",
+                    "--param", "tag=warm",
+                    "--param", "n_files=5",
+                    "--param", "gain=4",
+                ],
+                stdout=out_pin_blk,
+                stderr=err_pin_blk,
+            )
+            assert rc_pin_blk != 0 and "exceeds budget $0.50" in err_pin_blk.getvalue()
+            assert "[pred: ~" in out_pin_blk.getvalue()
+
+            out_pin_ok, err_pin_ok = io.StringIO(), io.StringIO()
+            rc_pin_ok = cli_mod.main(
+                [
+                    "plan", "cpkg.pipeline:cascade_wf",
+                    "--platform", str(plat_cloud),
+                    "--cas-dir", str(tmp_path / "cas_plan"),
+                    "--target", "cloud-bw",
+                    "--budget", "5.00",
+                    "--param", "tag=warm",
+                    "--param", "n_files=5",
+                    "--param", "gain=4",
+                ],
+                stdout=out_pin_ok,
+                stderr=err_pin_ok,
+            )
+            assert rc_pin_ok == 0, err_pin_ok.getvalue()
+            assert "[pred: ~" in out_pin_ok.getvalue()
+            assert "cpkg.transform" in out_pin_ok.getvalue()
+            assert "cpkg.finalize" in out_pin_ok.getvalue()
+    finally:
+        sys.path.remove(str(repo))
+        for k in list(sys.modules):
+            if k == "cpkg" or k.startswith("cpkg."):
+                del sys.modules[k]
+
+
+def test_r4_scalar_meta_unwrapping_slot_key_alignment_and_partial_stats(tmp_path: Path) -> None:
+    """Scalar `File[bool](False)`/str/int, uppercase `plyFile`, and partial `predicted_stats`."""
+
+    @dataclass(frozen=True)
+    class _MixedOut:
+        plyFile: File[bool]
+        tagFile: File[str]
+        cntFile: File[int]
+        pair: tuple[File[bool], File[int]]
+
+    f_bool = tmp_path / "flag.bin"
+    f_bool.write_bytes(b"a" * 1024)
+    f_str = tmp_path / "tag.bin"
+    f_str.write_bytes(b"b" * 2048)
+    f_int = tmp_path / "cnt.bin"
+    f_int.write_bytes(b"c" * 512)
+
+    real_out = _MixedOut(
+        plyFile=File.from_path(f_bool, meta=False),
+        tagFile=File.from_path(f_str, meta="h264"),
+        cntFile=File.from_path(f_int, meta=240),
+        pair=(File.from_path(f_bool, meta=False), File.from_path(f_int, meta=42)),
+    )
+
+    # 1. Top-level scalar File[bool](False) / File[str] / File[int] round-trip!
+    top_bool_meta = extract_output_meta(File.from_path(f_bool, meta=False))
+    assert top_bool_meta == {"value": False}
+    sym_bool = _unmaterialized_output(File[bool], pred_meta=top_bool_meta)
+    assert isinstance(sym_bool, _SymbolicFile)
+    assert sym_bool.meta is False
+    assert extract_input_meta({"flag": sym_bool}) == {"flag": False}
+
+    sym_str = _unmaterialized_output(File[str], pred_meta=extract_output_meta(real_out.tagFile))
+    assert isinstance(sym_str, _SymbolicFile) and sym_str.meta == "h264"
+    assert extract_input_meta({"codec": sym_str}) == {"codec": "h264"}
+
+    sym_int = _unmaterialized_output(File[int], pred_meta=extract_output_meta(real_out.cntFile))
+    assert isinstance(sym_int, _SymbolicFile) and sym_int.meta == 240
+    assert extract_input_meta({"fps": sym_int}) == {"fps": 240}
+
+    # 2. Nested dataclass + uppercase `plyFile` + tuple of scalar-meta Files!
+    out_meta = extract_output_meta(real_out)
+    out_stats = compute_output_stats(real_out)
+    sym_dc = _unmaterialized_output(_MixedOut, pred_meta=out_meta, pred_stats=out_stats)
+    assert isinstance(sym_dc, _MixedOut)
+    assert isinstance(sym_dc.plyFile, _SymbolicFile)
+    assert sym_dc.plyFile.meta is False
+    assert sym_dc.tagFile.meta == "h264"
+    assert sym_dc.cntFile.meta == 240
+    assert sym_dc.pair[0].meta is False
+    assert sym_dc.pair[1].meta == 42
+    assert sym_dc.plyFile.predicted_stats is not None
+    assert sym_dc.plyFile.predicted_stats["total_bytes"] == 1024
+    assert extract_input_meta({"m": sym_dc.plyFile}) == {"m": False}
+
+    # 3. Partial predicted_stats (without optional `max_file_bytes`) inside a list must NOT crash!
+    partial_sym = _SymbolicFile(predicted_stats={"total_bytes": 4096, "file_count": 1})
+    stats_map = compute_handle_stats_map({"clips": [partial_sym]})
+    assert stats_map == {
+        "clips": {
+            "total_bytes": 4096,
+            "file_count": 1,
+            "max_file_bytes": 4096,
+            "handle_count": 1,
+        }
+    }
+
+
+def test_r4_local_plan_never_contacts_gcs_and_pinned_wf_run_plan_budget_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--target local` never contacts GCS; pinned workflow `work run` & `work plan` agree 1:1."""
+    repo = tmp_path / "r4_parity_repo"
+    pkg = repo / "r4pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "wf.py").write_text(
+        "from __future__ import annotations\n"
+        "from pathlib import Path\n"
+        "from work import File, Resources, stage, workflow, output_dir\n"
+        "@stage(op='r4.s1', resources=Resources(gpu='none', min_ram_mb=256))\n"
+        "def s1(n: int) -> File[None]:\n"
+        "    p = output_dir() / 's1.txt'\n"
+        "    p.write_text(str(n), encoding='utf-8')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='r4.s2', resources=Resources(gpu='none', min_ram_mb=256))\n"
+        "def s2(inp: File[None], m: int) -> File[None]:\n"
+        "    p = output_dir() / 's2.txt'\n"
+        "    p.write_text(f'{inp.path.read_text()}:{m}', encoding='utf-8')\n"
+        "    return File.from_path(p)\n"
+        "@workflow(name='r4.pipe')\n"
+        "def pipe(n: int, m: int) -> File[None]:\n"
+        "    return s2.run(s1.run(n), m)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    bw_target = CloudRunTargetSpec(
+        name="cloud-bw",
+        project="proj-demo",
+        region="us-central1",
+        job="work-bw",
+        bucket="demo-bucket",
+        cas_prefix="staging/cas",
+        telemetry_prefix="telemetry/runs",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("7.20"),  # $0.002/s
+    )
+    platform = PlatformConfig(
+        project_name="r4pkg",
+        default_env="default",
+        default_max_cost_usd=Decimal("5.00"),
+        envs={"default": EnvSpec("default", "img:v1", "py311")},
+        targets={"cloud-bw": bw_target},
+    )
+    plat_toml = tmp_path / "r4_plat.toml"
+    plat_toml.write_text(
+        '[project]\nname = "r4pkg"\ndefault_env = "default"\n'
+        '[envs.default]\nimage = "img:v1"\nbase_abi = "py311"\n'
+        '[targets.cloud-bw]\nkind = "cloudrun"\nproject = "proj-demo"\n'
+        'region = "us-central1"\njob = "work-bw"\nbucket = "demo-bucket"\n'
+        'cas_prefix = "staging/cas"\ntelemetry_prefix = "telemetry/runs"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "7.20"\n',
+        encoding="utf-8",
+    )
+
+    sys.path.insert(0, str(repo))
+    try:
+        wf_mod = __import__("r4pkg.wf", fromlist=["s1", "s2", "pipe"])
+        gcs = _TestGcsTransport(tmp_path / "gcs_r4")
+        sim = _SimCloudRunTransport(gcs, scratch_root=tmp_path / "sim_r4", app_src=repo)
+
+        with LocalStore(tmp_path / "cas_r4") as store:
+            # 1. `--target local` plan NEVER calls cloudrun_executor_factory or contacts GCS!
+            gcs_calls: list[str] = []
+
+            def _forbid_gcs(t: CloudRunTargetSpec) -> CloudRunPushExecutor:
+                gcs_calls.append(t.name)
+                raise AssertionError(f"local plan must NEVER instantiate GCS for {t.name}")
+
+            local_planner = DryRunPlanExecutor(
+                store,
+                platform,
+                exec_target="local",
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+                budget_usd=Decimal("0.00"),
+                repo_root=repo,
+                dirty=True,
+                cloudrun_executor_factory=_forbid_gcs,
+            )
+            local_planner.trace(wf_mod.pipe, {"n": 10, "m": 5})
+            assert local_planner.traced_complete is True
+            assert gcs_calls == []
+            assert gcs.read_paths == [] and gcs.written_paths == []
+
+            # 2. Partial-history pinned workflow: seed ONLY `s1` (predicts 400s -> $0.80 on BW),
+            #    leave `s2` completely unpredicted -> lower bound is `est >=$0.80`!
+            #    BOTH `work plan --target cloud-bw --budget 0.50` AND
+            #    `CloudRunPushExecutor.execute_target(..., budget_usd=0.50)` MUST fail closed!
+            for idx in range(3):
+                store.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"r4_s1_{idx}",
+                        seq=0,
+                        ts_ms=1700000000000 + idx,
+                        action_key=f"sha256:{idx + 900:064x}",
+                        op="r4.s1",
+                        status="ok",
+                        runner_node="cloud-bw",
+                        wall_s=400.0,
+                        peak_vram_mb=None,
+                        peak_rss_mb=1024,
+                        semantic_params={"n": 10 + idx},
+                    )
+                )
+
+            cr_ex = CloudRunPushExecutor(
+                bw_target,
+                platform,
+                env_lock=EnvLock(),
+                repo_root=repo,
+                dirty=True,
+                budget_usd=Decimal("0.50"),
+                cas_client=GcsCasClient(
+                    bw_target.bucket,
+                    bw_target.cas_prefix,
+                    telemetry_prefix=bw_target.telemetry_prefix,
+                    transport=gcs,
+                ),
+                job_transport=sim,
+                local_store=store,
+                poll_interval_s=0.0,
+            )
+            monkeypatch.setattr(
+                cli_mod,
+                "_make_cloudrun_executor",
+                lambda _t, _p, _a, *, local_store, stderr: cr_ex,
+            )
+
+            out_p, err_p = io.StringIO(), io.StringIO()
+            rc_p = cli_mod.main(
+                [
+                    "plan", "r4pkg.wf:pipe",
+                    "--platform", str(plat_toml),
+                    "--cas-dir", str(tmp_path / "cas_r4"),
+                    "--target", "cloud-bw",
+                    "--budget", "0.50",
+                    "--param", "n=10",
+                    "--param", "m=5",
+                ],
+                stdout=out_p,
+                stderr=err_p,
+            )
+            assert rc_p != 0 and "exceeds budget $0.50" in err_p.getvalue()
+            assert "est >=$0.80" in out_p.getvalue()
+            assert "est UNKNOWN" in out_p.getvalue()  # s2 line shows honest UNKNOWN!
+
+            # `work run` / `CloudRunPushExecutor.execute_target` enforces the EXACT same $0.80
+            # lower bound and rejects with ZERO Cloud Run launches!
+            with pytest.raises(BudgetExceededError, match="exceeds remaining budget \\$0\\.50"):
+                cr_ex.execute_target("r4pkg.wf:pipe", wf_mod.pipe, {"n": 10, "m": 5})
+            assert sim.counter == 0
+
+            # Verify estimate_pinned_workflow_cost directly returns a `PinnedWorkflowEstimate`.
+            pin_planner = DryRunPlanExecutor(
+                store,
+                platform,
+                exec_target="cloud-bw",
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+                budget_usd=Decimal("5.00"),
+                repo_root=repo,
+                dirty=True,
+                pinned_env="default",
+                cloudrun_executor_factory=lambda _t: cr_ex,
+            )
+            pin_planner.trace(wf_mod.pipe, {"n": 10, "m": 5})
+            wf_est = estimate_pinned_workflow_cost(
+                bw_target, pin_planner.entries, pin_planner.traced_complete
+            )
+            assert wf_est == PinnedWorkflowEstimate(
+                cost_usd=Decimal("0.80"),
+                total_wall_s=400.0,
+                max_vram_mb=None,
+                max_rss_mb=1024,
+                is_lower_bound=True,
+            )
+    finally:
+        sys.path.remove(str(repo))
+        for k in list(sys.modules):
+            if k == "r4pkg" or k.startswith("r4pkg."):
+                del sys.modules[k]
+
+
+def test_no_fake_est_wall_s_honest_unknown_timeout_ceiling_and_total_dollar_ranking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No fake `est_wall_s`: TOML fails loud, plan shows UNKNOWN+ceiling, total-$ ranking."""
+    # 1. `platform.toml` declaring removed `est_wall_s` fails loud with ValueError!
+    bad_toml = tmp_path / "bad_est.toml"
+    bad_toml.write_text(
+        '[project]\nname = "demo"\ndefault_env = "default"\n'
+        '[envs.default]\nimage = "img:v1"\nbase_abi = "py311"\n'
+        '[targets.l4]\nkind = "cloudrun"\nproject = "p"\nregion = "us-east4"\n'
+        'job = "j"\nbucket = "b"\ncost_usd_per_hour = "1.42"\nest_wall_s = 300\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="removed 'est_wall_s'"):
+        load_platform_config(bad_toml)
+
+    # 2. `select_target` total-dollar ranking when ALL qualified paid targets have predictions,
+    #    falling back to lowest declared `cost_usd_per_hour` when any lacks a prediction!
+    l4_spec = TargetSpec(
+        "cloudrun-l4", "l4", "cloud",
+        vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+        estimated_wall_s=1000.0,  # $0.394 total
+    )
+    bw_spec = TargetSpec(
+        "cloudrun-blackwell", "bw", "cloud",
+        vram_mb=91136, ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+        estimated_wall_s=250.0,  # $0.222 total -> 3.5x faster beats L4 on total dollars!
+    )
+    gpu_res = Resources(gpu="required", min_vram_mb=16000)
+    chosen_pred = select_target(gpu_res, [l4_spec, bw_spec], budget_usd=Decimal("5.00"))
+    assert chosen_pred.node == "cloudrun-blackwell"
+
+    bw_unknown = TargetSpec(
+        "cloudrun-blackwell", "bw", "cloud",
+        vram_mb=91136, ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+        estimated_wall_s=None,
+    )
+    chosen_fallback = select_target(gpu_res, [l4_spec, bw_unknown], budget_usd=Decimal("5.00"))
+    assert chosen_fallback.node == "cloudrun-l4"
+
+    # Both unknown: picks lowest $/hr (L4) if budget buys >= 60s, fails loud if < 60s!
+    l4_unknown = TargetSpec(
+        "cloudrun-l4", "l4", "cloud",
+        vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+        estimated_wall_s=None,
+    )
+    assert l4_unknown.estimated_cost_usd() is None
+    assert select_target(gpu_res, [l4_unknown, bw_unknown], budget_usd=Decimal("0.50")).node == (
+        "cloudrun-l4"
+    )
+    with pytest.raises(BudgetExceededError, match="below minimum 60s"):
+        select_target(gpu_res, [l4_unknown, bw_unknown], budget_usd=Decimal("0.02"))
+
+    # 3. `compute_max_cost_usd` respects BOTH budget AND target.max_timeout_s!
+    cr_bw = CloudRunTargetSpec(
+        name="cloudrun-blackwell",
+        project="proj-demo",
+        region="us-central1",
+        job="bw-job",
+        bucket="demo-bucket",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+        max_timeout_s=3600,
+    )
+    assert compute_max_cost_usd(cr_bw, Decimal("100.00"), 3600) == Decimal("3.19")
+    assert compute_max_cost_usd(cr_bw, Decimal("2.00"), 2257) == Decimal("2.00")
+
+    # 4. `work plan` displays honest `est UNKNOWN; max <=$...` without history, and
+    #    `est ~$...; $.../hr; max <=$... [pred: ...]` with >= 3 cold runs!
+    repo = tmp_path / "unk_repo"
+    pkg = repo / "unkpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "st.py").write_text(
+        "from __future__ import annotations\n"
+        "from work import File, Resources, stage, output_dir\n"
+        "@stage(op='unk.heavy', resources=Resources(gpu='required', min_vram_mb=48000))\n"
+        "def heavy(n: int) -> File[None]:\n"
+        "    p = output_dir() / 'out.bin'\n"
+        "    p.write_bytes(b'x' * n)\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    plat_toml = tmp_path / "unk_plat.toml"
+    plat_toml.write_text(
+        '[project]\nname = "unkpkg"\ndefault_env = "default"\n'
+        '[envs.default]\nimage = "img:v1"\nbase_abi = "py311"\n'
+        '[targets.cloudrun-blackwell]\nkind = "cloudrun"\nproject = "proj-demo"\n'
+        'region = "us-central1"\njob = "bw-job"\nbucket = "demo-bucket"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 7200\n',
+        encoding="utf-8",
+    )
+    plat_cfg = load_platform_config(plat_toml)
+    gcs = _TestGcsTransport(tmp_path / "gcs_unk")
+    sim = _SimCloudRunTransport(gcs, scratch_root=tmp_path / "sim_unk", app_src=repo)
+    monkeypatch.setattr(
+        cli_mod,
+        "_make_cloudrun_executor",
+        lambda cr_t, _p, _a, *, local_store, stderr: CloudRunPushExecutor(
+            cr_t, plat_cfg, env_lock=EnvLock(), repo_root=repo, dirty=True,
+            budget_usd=Decimal("5.00"),
+            cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs),
+            job_transport=sim, local_store=local_store, poll_interval_s=0.0,
+        ),
+    )
+
+    sys.path.insert(0, str(repo))
+    try:
+        cas_dir = tmp_path / "cas_unk"
+        # 4a. Without history: shows `est UNKNOWN; max <=$5.00; $3.19/hr; timeout<=5642s`!
+        out_u, err_u = io.StringIO(), io.StringIO()
+        rc_u = cli_mod.main(
+            [
+                "plan", "unkpkg.st:heavy",
+                "--platform", str(plat_toml),
+                "--cas-dir", str(cas_dir),
+                "--budget", "5.00",
+                "--param", "n=100",
+            ],
+            stdout=out_u,
+            stderr=err_u,
+        )
+        assert rc_u == 0, err_u.getvalue()
+        assert (
+            "cloudrun-blackwell (est UNKNOWN; max <=$5.00; $3.19/hr; timeout<=5642s)"
+            in out_u.getvalue()
+        )
+        assert "$0.27" not in out_u.getvalue()
+
+        # 4b. With >= 3 cold runs (~886s -> $0.78): shows `est ~$0.78; $3.19/hr; max <=$5.00`!
+        with LocalStore(cas_dir) as st:
+            for idx in range(3):
+                st.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"unk_hist_{idx}",
+                        seq=0,
+                        ts_ms=1700000000000 + idx,
+                        action_key=f"sha256:{idx + 950:064x}",
+                        op="unk.heavy",
+                        status="ok",
+                        runner_node="cloudrun-blackwell",
+                        wall_s=886.0,
+                        peak_vram_mb=49000,
+                        peak_rss_mb=8192,
+                        semantic_params={"n": 100 + idx},
+                    )
+                )
+        out_k, err_k = io.StringIO(), io.StringIO()
+        rc_k = cli_mod.main(
+            [
+                "plan", "unkpkg.st:heavy",
+                "--platform", str(plat_toml),
+                "--cas-dir", str(cas_dir),
+                "--budget", "5.00",
+                "--param", "n=100",
+            ],
+            stdout=out_k,
+            stderr=err_k,
+        )
+        assert rc_k == 0, err_k.getvalue()
+        assert (
+            "cloudrun-blackwell (est ~$0.79; $3.19/hr; max <=$5.00; timeout<=5642s)"
+            in out_k.getvalue()
+        )
+        assert "[pred: ~886.00s, vram~49000MB, rss~8192MB, n=3/runner_node]" in out_k.getvalue()
+    finally:
+        sys.path.remove(str(repo))
+        for k in list(sys.modules):
+            if k == "unkpkg" or k.startswith("unkpkg."):
+                del sys.modules[k]
+
+
+def test_r5_no_zero_imputation_missing_continuous_and_unpredicted_symbolic(
+    tmp_path: Path,
+) -> None:
+    """Never zero-impute missing continuous features; unpredicted upstream stays UNKNOWN."""
+    with LocalStore(tmp_path / "cas_r5_nozero") as store:
+        # 1a. Missing an active varying continuous driver (input_meta) fails closed to None
+        #     (zero magic cutoffs, zero -33% imputation bias); passing input_meta predicts exact!
+        for k in (1, 2, 3, 4):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"col_{k}",
+                    seq=0,
+                    ts_ms=1700000000000 + k,
+                    action_key=f"sha256:{k + 10:064x}",
+                    op="r5.collinear",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(k * 10.0),
+                    peak_vram_mb=k * 1000,
+                    peak_rss_mb=k * 500,
+                    input_meta={"clip": {"n_frames": k * 10}},
+                    input_stats={
+                        "clip": {
+                            "total_bytes": k * 1000,
+                            "file_count": 1,
+                            "max_file_bytes": k * 1000,
+                        }
+                    },
+                )
+            )
+        assert (
+            predict_stage(
+                store,
+                op="r5.collinear",
+                runner_node="cloud-bw",
+                cost_usd_per_hour=Decimal("3.60"),
+                input_meta=None,
+                input_stats={
+                    "clip": {"total_bytes": 5000, "file_count": 1, "max_file_bytes": 5000}
+                },
+            )
+            is None
+        )
+        pred_col = predict_stage(
+            store,
+            op="r5.collinear",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+            input_meta={"clip": {"n_frames": 50}},
+            input_stats={
+                "clip": {"total_bytes": 5000, "file_count": 1, "max_file_bytes": 5000}
+            },
+        )
+        assert pred_col is not None
+        assert abs(pred_col.wall_s - 50.0) < 1.0
+        assert pred_col.peak_vram_mb is not None and abs(pred_col.peak_vram_mb - 5000) < 100
+
+        # Querying with NEITHER input_stats NOR input_meta MUST return None (never 0.0s)!
+        pred_empty = predict_stage(
+            store,
+            op="r5.collinear",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+        )
+        assert pred_empty is None
+
+        # 1b. Non-collinear missing input_meta when unrelated param varies -> returns None!
+        for idx, (nf, gain) in enumerate([(10, 1), (20, 2), (30, 1), (40, 2)]):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"noncol_{idx}",
+                    seq=0,
+                    ts_ms=1700000010000 + idx,
+                    action_key=f"sha256:{idx + 20:064x}",
+                    op="r5.noncollinear",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(10.0 * nf + 2.0 * gain),
+                    semantic_params={"gain": gain},
+                    input_meta={"clip": {"n_frames": nf}},
+                    input_stats={"clip": {"total_bytes": 1000, "file_count": 1}},
+                )
+            )
+        assert (
+            predict_stage(
+                store,
+                op="r5.noncollinear",
+                runner_node="cloud-bw",
+                cost_usd_per_hour=Decimal("3.60"),
+                semantic_params={"gain": 2},
+                input_meta=None,
+                input_stats={"clip": {"total_bytes": 1000, "file_count": 1}},
+            )
+            is None
+        )
+
+        # 1c. Legacy rows missing a newer continuous field must NOT get 0.0 imputed:
+        #     with only 2 modern rows (< 3), fails closed; with 3 modern rows, fits on them cleanly!
+        for k in (1, 2, 3, 4):
+            sem: dict[str, Any] = {"extra_knob": k * 100} if k >= 3 else {}
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"leg_{k}",
+                    seq=0,
+                    ts_ms=1700000020000 + k,
+                    action_key=f"sha256:{k + 30:064x}",
+                    op="r5.legacy",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(k * 10.0),
+                    semantic_params=sem,
+                    input_stats={"clip": {"total_bytes": k * 1000, "file_count": 1}},
+                )
+            )
+        assert (
+            predict_stage(
+                store,
+                op="r5.legacy",
+                runner_node="cloud-bw",
+                cost_usd_per_hour=Decimal("3.60"),
+                semantic_params={"extra_knob": 500},
+                input_stats={"clip": {"total_bytes": 5000, "file_count": 1}},
+            )
+            is None
+        )
+        store.record_stage_run(
+            StageRunRecord(
+                run_id="leg_5",
+                seq=0,
+                ts_ms=1700000020005,
+                action_key=f"sha256:{35:064x}",
+                op="r5.legacy",
+                status="ok",
+                runner_node="cloud-bw",
+                wall_s=50.0,
+                semantic_params={"extra_knob": 500},
+                input_stats={"clip": {"total_bytes": 5000, "file_count": 1}},
+            )
+        )
+        pred_leg = predict_stage(
+            store,
+            op="r5.legacy",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+            semantic_params={"extra_knob": 600},
+            input_stats={"clip": {"total_bytes": 6000, "file_count": 1}},
+        )
+        assert pred_leg is not None and abs(pred_leg.wall_s - 60.0) < 1.0
+
+        # 1d. Parameter name literally containing '=' stays numeric (not singleton indicator)!
+        for k in (1, 2, 3, 4):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"eq_{k}",
+                    seq=0,
+                    ts_ms=1700000030000 + k,
+                    action_key=f"sha256:{k + 40:064x}",
+                    op="r5.eqparam",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(k * 10.0),
+                    semantic_params={"a=b": k},
+                )
+            )
+        pred_eq = predict_stage(
+            store,
+            op="r5.eqparam",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+            semantic_params={"a=b": 5},
+        )
+        assert pred_eq is not None and abs(pred_eq.wall_s - 50.0) < 1.0
+
+    # 1e. 2-stage workflow where upstream has 0 runs -> downstream MUST return None / est UNKNOWN
+    #     and MUST NOT fabricate $0.00 to bypass --budget!
+    repo = tmp_path / "r5_two_stage"
+    pkg = repo / "r5two"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "pipe.py").write_text(
+        "from __future__ import annotations\n"
+        "from work import File, Resources, stage, workflow, output_dir\n"
+        "@stage(op='r5two.up', resources=Resources(gpu='none', min_ram_mb=256))\n"
+        "def up(n: int) -> File[None]:\n"
+        "    p = output_dir() / 'up.bin'\n"
+        "    p.write_bytes(b'u' * n)\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='r5two.down', resources=Resources(gpu='required', min_vram_mb=48000))\n"
+        "def down(inp: File[None]) -> File[None]:\n"
+        "    p = output_dir() / 'down.bin'\n"
+        "    p.write_bytes(inp.path.read_bytes())\n"
+        "    return File.from_path(p)\n"
+        "@workflow(name='r5two.wf')\n"
+        "def wf(n: int) -> File[None]:\n"
+        "    return down.run(up.run(n))\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    bw = CloudRunTargetSpec(
+        name="cloud-bw",
+        project="proj-demo",
+        region="us-central1",
+        job="bw-job",
+        bucket="demo-bucket",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("7.20"),
+    )
+    plat = PlatformConfig(
+        project_name="r5two",
+        default_env="default",
+        envs={"default": EnvSpec("default", "img:v1", "py311")},
+        targets={"cloud-bw": bw},
+    )
+    gcs = _TestGcsTransport(tmp_path / "gcs_r5two")
+    sim = _SimCloudRunTransport(gcs, scratch_root=tmp_path / "sim_r5two", app_src=repo)
+    sys.path.insert(0, str(repo))
+    try:
+        mod = __import__("r5two.pipe", fromlist=["wf"])
+        with LocalStore(tmp_path / "cas_r5two") as st:
+            for k in (1, 2, 3, 4):
+                st.record_stage_run(
+                    StageRunRecord(
+                        run_id=f"down_{k}",
+                        seq=0,
+                        ts_ms=1700000000000 + k,
+                        action_key=f"sha256:{k + 50:064x}",
+                        op="r5two.down",
+                        status="ok",
+                        runner_node="cloud-bw",
+                        wall_s=float(k * 100.0),
+                        peak_vram_mb=k * 10000,
+                        input_stats={
+                            "inp": {
+                                "total_bytes": k * 10000,
+                                "file_count": 1,
+                                "max_file_bytes": k * 10000,
+                            }
+                        },
+                    )
+                )
+
+            def _mk_planner(bud: str) -> DryRunPlanExecutor:
+                return DryRunPlanExecutor(
+                    st,
+                    plat,
+                    exec_target="auto",
+                    local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+                    budget_usd=Decimal(bud),
+                    repo_root=repo,
+                    dirty=True,
+                    cloudrun_executor_factory=lambda t: CloudRunPushExecutor(
+                        t, plat, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                        budget_usd=Decimal(bud),
+                        cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                        job_transport=sim, local_store=st, poll_interval_s=0.0,
+                    ),
+                )
+
+            # Budget $0.00 MUST block downstream (NEVER fabricate $0.00 / 0.0001s)!
+            p_zero = _mk_planner("0.00")
+            p_zero.trace(mod.wf, {"n": 50000})
+            assert len(p_zero.entries) == 2
+            assert p_zero.entries[1].prediction is None
+            assert isinstance(p_zero.entries[1].blocked_error, BudgetExceededError)
+
+            # Budget $2.00 allows downstream bounded by timeout with honest est UNKNOWN (None)!
+            p_ok = _mk_planner("2.00")
+            p_ok.trace(mod.wf, {"n": 50000})
+            assert len(p_ok.entries) == 2
+            assert p_ok.entries[1].blocked_error is None
+            assert p_ok.entries[1].prediction is None
+            assert p_ok.entries[1].estimated_cost_usd is None
+            assert p_ok.entries[1].max_cost_usd == Decimal("2.00")
+    finally:
+        sys.path.remove(str(repo))
+        for mod_k in list(sys.modules):
+            if mod_k == "r5two" or mod_k.startswith("r5two."):
+                del sys.modules[mod_k]
+
+
+def test_r5_multi_target_total_dollar_cache_lookup_and_lock_and_all_exports(
+    tmp_path: Path,
+) -> None:
+    """Multi-target total-$ cache HIT at $0.00, blocked prediction, unlocked trace, __all__."""
+    from work import cloudrun as cloudrun_mod
+
+    # Cleanup 6: all 5 new public functions are exported in cloudrun.__all__!
+    for sym_name in (
+        "PinnedWorkflowEstimate",
+        "compute_max_cost_usd",
+        "estimate_pinned_workflow_cost",
+        "estimate_stage_candidates",
+        "parse_telemetry_run",
+        "sync_telemetry_from_target",
+    ):
+        assert sym_name in cloudrun_mod.__all__
+
+    repo = tmp_path / "r5_bkt_repo"
+    pkg = repo / "r5bkt"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "st.py").write_text(
+        "from __future__ import annotations\n"
+        "from work import File, Resources, stage, workflow, output_dir\n"
+        "@stage(op='r5bkt.gpu_job', resources=Resources(gpu='required', min_vram_mb=16000))\n"
+        "def gpu_job(tag: str) -> File[None]:\n"
+        "    p = output_dir() / 'out.txt'\n"
+        "    p.write_text(f'DONE:{tag}', encoding='utf-8')\n"
+        "    return File.from_path(p)\n"
+        "LOCK_WAS_HELD: list[bool] = []\n"
+        "@workflow(name='r5bkt.wf')\n"
+        "def wf(tag: str) -> File[None]:\n"
+        "    return gpu_job.run(tag)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    cr_l4 = CloudRunTargetSpec(
+        name="cr-l4",
+        project="proj-demo",
+        region="us-east4",
+        job="job-l4",
+        bucket="bkt-l4",
+        vram_mb=22528,
+        ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    cr_bw = CloudRunTargetSpec(
+        name="cr-bw",
+        project="proj-demo",
+        region="us-central1",
+        job="job-bw",
+        bucket="bkt-bw",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+    )
+    plat = PlatformConfig(
+        project_name="r5bkt",
+        default_env="default",
+        envs={"default": EnvSpec("default", "img:v1", "py311")},
+        targets={"cr-l4": cr_l4, "cr-bw": cr_bw},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384)
+    gcs = _TestGcsTransport(tmp_path / "gcs_r5bkt")
+    sim = _SimCloudRunTransport(gcs, scratch_root=tmp_path / "sim_r5bkt", app_src=repo)
+
+    def _seed_pair(st: LocalStore) -> None:
+        # L4: 3600s ($1.42 total) vs BW: 300s ($0.27 total) -> BW wins total-dollar ranking!
+        for i in range(3):
+            st.record_stage_run(
+                StageRunRecord(
+                    run_id=f"seed_l4_{i}",
+                    seq=0,
+                    ts_ms=1700000000000 + i,
+                    action_key=f"sha256:{i + 600:064x}",
+                    op="r5bkt.gpu_job",
+                    status="ok",
+                    runner_node="cr-l4",
+                    wall_s=3600.0,
+                    peak_vram_mb=18000,
+                )
+            )
+            st.record_stage_run(
+                StageRunRecord(
+                    run_id=f"seed_bw_{i}",
+                    seq=0,
+                    ts_ms=1700000001000 + i,
+                    action_key=f"sha256:{i + 700:064x}",
+                    op="r5bkt.gpu_job",
+                    status="ok",
+                    runner_node="cr-bw",
+                    wall_s=300.0,
+                    peak_vram_mb=18000,
+                )
+            )
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = __import__("r5bkt.st", fromlist=["gpu_job", "wf"])
+
+        # Run 1 (budget=$1.00): routes to `cr-bw` ($0.27 < $1.42) and caches ONLY in `bkt-bw`!
+        with LocalStore(tmp_path / "cas_run1") as st1:
+            _seed_pair(st1)
+            r1 = AutoRoutingExecutor(
+                st1, plat, local_target=local_hw, repo_root=repo, dirty=True,
+                budget_usd=Decimal("1.00"),
+                cloudrun_executor_factory=lambda t: CloudRunPushExecutor(
+                    t, plat, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                    budget_usd=Decimal("1.00"),
+                    cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                    job_transport=sim, local_store=st1, poll_interval_s=0.0,
+                ),
+                poll_interval_s=0.0,
+            )
+            with use_executor(r1):
+                out1 = mod.gpu_job.run("clip_bw")
+            assert out1.ref is not None
+            assert sim.counter == 1
+            assert r1.routed_stages[-1].target == "cr-bw"
+            assert not any(p.startswith("bkt-l4") for p in gcs.written_paths)
+
+        # Run 2 (budget=$0.00, fresh LocalStore with ONLY seeded telemetry, NO local AC!):
+        # lookup(), run(), DryRunPlanExecutor.trace(), and DryRunPlanExecutor.lookup() MUST ALL
+        # hit `bkt-bw` at $0.00 with ZERO new Cloud Run launches!
+        with LocalStore(tmp_path / "cas_run2") as st2:
+            _seed_pair(st2)
+
+            def _factory2(t: CloudRunTargetSpec) -> CloudRunPushExecutor:
+                return CloudRunPushExecutor(
+                    t, plat, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                    budget_usd=Decimal("0.00"),
+                    cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                    job_transport=sim, local_store=st2, poll_interval_s=0.0,
+                )
+
+            r2 = AutoRoutingExecutor(
+                st2, plat, local_target=local_hw, repo_root=repo, dirty=True,
+                budget_usd=Decimal("0.00"),
+                cloudrun_executor_factory=_factory2,
+                poll_interval_s=0.0,
+            )
+            with use_executor(r2):
+                lu = mod.gpu_job.lookup("clip_bw")
+                assert lu is not None and lu.ref == out1.ref
+                out2 = mod.gpu_job.run("clip_bw")
+            assert out2.ref == out1.ref
+            assert sim.counter == 1  # ZERO new launches!
+            assert r2.routed_stages[-1].cached is True
+            assert r2.routed_stages[-1].target == "cr-bw"
+
+            planner2 = DryRunPlanExecutor(
+                st2, plat, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("0.00"), repo_root=repo, dirty=True,
+                cloudrun_executor_factory=_factory2,
+            )
+            with use_executor(planner2):
+                p_lu = mod.gpu_job.lookup("clip_bw")
+                assert p_lu is not None and p_lu.ref == out1.ref
+            planner2.trace(mod.gpu_job, {"tag": "clip_bw"})
+            assert len(planner2.entries) == 1
+            assert planner2.entries[0].cached is True
+            assert planner2.entries[0].target_node == "cr-bw"
+            assert planner2.entries[0].estimated_cost_usd == Decimal("0.00")
+
+            # Uncached input blocked at $0.10 MUST attach cheapest predicted target (cr-bw 300s)!
+            planner_blk = DryRunPlanExecutor(
+                st2, plat, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("0.10"), repo_root=repo, dirty=True,
+                cloudrun_executor_factory=_factory2,
+            )
+            planner_blk.trace(mod.gpu_job, {"tag": "uncached_clip"})
+            assert len(planner_blk.entries) == 1
+            assert isinstance(planner_blk.entries[0].blocked_error, BudgetExceededError)
+            assert planner_blk.entries[0].prediction is not None
+            assert abs(planner_blk.entries[0].prediction.wall_s - 300.0) < 1.0
+
+            # Cleanup 1: CloudRunPushExecutor does NOT hold _budget_ledger._lock during trace!
+            cr_wf = CloudRunPushExecutor(
+                cr_bw, plat, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                budget_usd=Decimal("0.10"),
+                cas_client=GcsCasClient(cr_bw.bucket, cr_bw.cas_prefix, transport=gcs),
+                job_transport=sim, local_store=st2, poll_interval_s=0.0,
+            )
+            lock_states: list[bool] = []
+
+            @workflow(name="r5bkt.lock_probe")
+            def lock_probe(tag: str) -> File[None]:
+                lock_states.append(cr_wf._budget_ledger._lock.locked())
+                res: File[None] = mod.gpu_job.run(tag)
+                return res
+
+            with pytest.raises(BudgetExceededError):
+                cr_wf.execute_target("r5bkt.st:wf", lock_probe, {"tag": "uncached_clip"})
+            assert lock_states == [False]
+    finally:
+        sys.path.remove(str(repo))
+        for k in list(sys.modules):
+            if k == "r5bkt" or k.startswith("r5bkt."):
+                del sys.modules[k]
+
+
+def test_r6_schema_poisoning_negative_extrap_dual_ridge_pinned_wf_explain_miss_and_tuples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6 #1-#5 & #8: schema poisoning, no negative clamp, dual p>>n, pinned wf, miss, tuples."""
+    from work import predictor as pred_mod
+    from work.types import NoQualifiedTargetError
+
+    with LocalStore(tmp_path / "cas_r6") as store:
+        # 1a. 1 empty/legacy row MUST NOT poison 5 modern rows (nor trigger flat mean)!
+        store.record_stage_run(
+            StageRunRecord(
+                run_id="poison_legacy",
+                seq=0,
+                ts_ms=1700000000000,
+                action_key="sha256:" + "1" * 64,
+                op="r6.modern",
+                status="ok",
+                runner_node="cloud-bw",
+                wall_s=999.0,
+            )
+        )
+        for k in (1, 2, 3, 4, 5):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"modern_{k}",
+                    seq=0,
+                    ts_ms=1700000000000 + k,
+                    action_key=f"sha256:{k + 10:064x}",
+                    op="r6.modern",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(k * 10.0),
+                    input_meta={"clip": {"n_frames": k * 10}},
+                )
+            )
+        pred_mod_ok = predict_stage(
+            store,
+            op="r6.modern",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+            input_meta={"clip": {"n_frames": 80}},
+        )
+        assert pred_mod_ok is not None and abs(pred_mod_ok.wall_s - 80.0) < 1.0
+        assert (
+            predict_stage(
+                store,
+                op="r6.modern",
+                runner_node="cloud-bw",
+                cost_usd_per_hour=Decimal("3.60"),
+            )
+            is None
+        )
+
+        # 1b. Fewer than MIN_HIST_RUNS schema-compatible rows -> returns None (not flat mean)!
+        for idx, (wall, meta) in enumerate(
+            [
+                (100.0, {}),
+                (200.0, {}),
+                (10.0, {"clip": {"n_frames": 10}}),
+                (20.0, {"clip": {"n_frames": 20}}),
+            ]
+        ):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"sparse_{idx}",
+                    seq=0,
+                    ts_ms=1700000010000 + idx,
+                    action_key=f"sha256:{idx + 20:064x}",
+                    op="r6.sparse",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=wall,
+                    input_meta=meta,
+                )
+            )
+        assert (
+            predict_stage(
+                store,
+                op="r6.sparse",
+                runner_node="cloud-bw",
+                cost_usd_per_hour=Decimal("3.60"),
+                input_meta={"clip": {"n_frames": 50}},
+            )
+            is None
+        )
+
+        # 1c. Singular solver failure MUST return None (never silent flat-mean fallback)!
+        with monkeypatch.context() as mp:
+            mp.setattr(pred_mod, "_cholesky_factor", lambda _m: None)
+            assert (
+                predict_stage(
+                    store,
+                    op="r6.modern",
+                    runner_node="cloud-bw",
+                    cost_usd_per_hour=Decimal("3.60"),
+                    input_meta={"clip": {"n_frames": 80}},
+                )
+                is None
+            )
+
+        # 2a. Negative linear extrapolation MUST NOT clamp to 0.0s / $0.00!
+        #     wall_s = 1.8 * n_frames - 160 (positive on [100..400], negative at n=10 and n=0).
+        for idx, nf in enumerate((100, 200, 300, 400)):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"neg_{idx}",
+                    seq=0,
+                    ts_ms=1700000020000 + idx,
+                    action_key=f"sha256:{idx + 30:064x}",
+                    op="r6.neg_lin",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(1.8 * nf - 160.0),
+                    peak_vram_mb=int(18 * nf - 1600),
+                    semantic_params={"n_frames": nf},
+                )
+            )
+        # Positive query n_frames=10 -> falls back cleanly to strictly positive log-log power-law!
+        pred_pos_fb = predict_stage(
+            store,
+            op="r6.neg_lin",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+            semantic_params={"n_frames": 10},
+        )
+        assert pred_pos_fb is not None and pred_pos_fb.wall_s > 0.0
+        assert pred_pos_fb.peak_vram_mb is not None and pred_pos_fb.peak_vram_mb > 0
+        # Non-positive query n_frames=0 -> no log-log fallback -> returns None (NEVER 0.0s)!
+        assert (
+            predict_stage(
+                store,
+                op="r6.neg_lin",
+                runner_node="cloud-bw",
+                cost_usd_per_hour=Decimal("3.60"),
+                semantic_params={"n_frames": 0},
+            )
+            is None
+        )
+
+        # 2b. Wide p >> n (n=5, p=200) uses dual kernel O(n^3) fast and accurately!
+        for k in (1, 2, 3, 4, 5):
+            wide_params = {f"f_{j:03d}": float(k * (j + 1)) for j in range(200)}
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"wide_{k}",
+                    seq=0,
+                    ts_ms=1700000030000 + k,
+                    action_key=f"sha256:{k + 40:064x}",
+                    op="r6.wide",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(k * 10.0),
+                    semantic_params=wide_params,
+                )
+            )
+        t_start = time.monotonic()
+        pred_wide = predict_stage(
+            store,
+            op="r6.wide",
+            runner_node="cloud-bw",
+            cost_usd_per_hour=Decimal("3.60"),
+            semantic_params={f"f_{j:03d}": float(6 * (j + 1)) for j in range(200)},
+        )
+        elapsed_wide = time.monotonic() - t_start
+        assert pred_wide is not None and abs(pred_wide.wall_s - 60.0) < 1.0
+        assert elapsed_wide < 0.25
+
+    # 4b. TargetSpec.__post_init__ validates invariants fail-loud!
+    with pytest.raises(ValueError, match="node"):
+        TargetSpec("", "l", "local")
+    with pytest.raises(ValueError, match="vram_mb"):
+        TargetSpec("n", "l", "local", vram_mb=-1)
+    with pytest.raises(ValueError, match="cost_usd_per_hour"):
+        TargetSpec("n", "l", "cloud", cost_usd_per_hour=Decimal("-1.00"))
+    with pytest.raises(ValueError, match="estimated_wall_s"):
+        TargetSpec("n", "l", "cloud", estimated_wall_s=float("nan"))
+    with pytest.raises(ValueError, match="estimated_wall_s"):
+        TargetSpec("n", "l", "cloud", estimated_wall_s=-5.0)
+    with pytest.raises(ValueError, match="estimated_wall_s"):
+        TargetSpec("n", "l", "cloud", estimated_wall_s=True)
+
+    # 8. Plain non-handle tuple field `resolution: tuple[int, int]` survives predicted-meta!
+    @dataclass(frozen=True)
+    class _VideoBundle:
+        clip: File[None]
+        resolution: tuple[int, int]
+
+    f_clip = tmp_path / "clip.bin"
+    f_clip.write_bytes(b"v" * 256)
+    vb = _VideoBundle(clip=File.from_path(f_clip), resolution=(1920, 1080))
+    vb_meta = extract_output_meta(vb)
+    assert vb_meta["resolution"] == [1920, 1080]
+    sym_vb = _unmaterialized_output(_VideoBundle, pred_meta=vb_meta)
+    assert isinstance(sym_vb, _VideoBundle)
+    assert sym_vb.resolution == (1920, 1080)
+
+    # 3 & 5. Pinned-workflow cold pre-launch validation (multi-env, VRAM, single dirty warning)
+    #        + `work plan --explain-miss` on budget-blocked entries at --budget 0.00!
+    repo = tmp_path / "r6_wf_repo"
+    pkg = repo / "r6pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "wf.py").write_text(
+        "from __future__ import annotations\n"
+        "from work import File, Resources, stage, workflow, output_dir\n"
+        "@stage(op='r6.ok_stage', resources=Resources(gpu='required', min_vram_mb=16000))\n"
+        "def ok_stage(tag: str) -> File[None]:\n"
+        "    p = output_dir() / 'ok.txt'\n"
+        "    p.write_text(tag, encoding='utf-8')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='r6.other_env', env='other', resources=Resources(gpu='none'))\n"
+        "def other_env(tag: str) -> File[None]:\n"
+        "    p = output_dir() / 'other.txt'\n"
+        "    p.write_text(tag, encoding='utf-8')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='r6.huge_vram', resources=Resources(gpu='required', min_vram_mb=96000))\n"
+        "def huge_vram(tag: str) -> File[None]:\n"
+        "    p = output_dir() / 'huge.txt'\n"
+        "    p.write_text(tag, encoding='utf-8')\n"
+        "    return File.from_path(p)\n"
+        "@workflow(name='r6.multi_env_wf')\n"
+        "def multi_env_wf(tag: str) -> File[None]:\n"
+        "    ok_stage.run(tag)\n"
+        "    return other_env.run(tag)\n"
+        "@workflow(name='r6.huge_vram_wf')\n"
+        "def huge_vram_wf(tag: str) -> File[None]:\n"
+        "    return huge_vram.run(tag)\n"
+        "@workflow(name='r6.ok_wf')\n"
+        "def ok_wf(tag: str) -> File[None]:\n"
+        "    return ok_stage.run(tag)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    # Make working tree dirty so interactive=True triggers dirty warning!
+    (pkg / "dirty.txt").write_text("uncommitted", encoding="utf-8")
+
+    l4 = CloudRunTargetSpec(
+        name="cr-l4",
+        project="proj-demo",
+        region="us-east4",
+        job="job-l4",
+        bucket="demo-bucket",
+        vram_mb=22528,
+        ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    plat = PlatformConfig(
+        project_name="r6pkg",
+        default_env="default",
+        envs={
+            "default": EnvSpec("default", "img:v1", "py311"),
+            "other": EnvSpec("other", "img:v2", "py311"),
+        },
+        targets={"cr-l4": l4},
+    )
+    plat_toml = tmp_path / "r6_plat.toml"
+    plat_toml.write_text(
+        '[project]\nname = "r6pkg"\ndefault_env = "default"\n'
+        '[envs.default]\nimage = "img:v1"\nbase_abi = "py311"\n'
+        '[envs.other]\nimage = "img:v2"\nbase_abi = "py311"\n'
+        '[targets.cr-l4]\nkind = "cloudrun"\nproject = "proj-demo"\n'
+        'region = "us-east4"\njob = "job-l4"\nbucket = "demo-bucket"\n'
+        'vram_mb = 22528\nram_mb = 32768\ncost_usd_per_hour = "1.42"\n',
+        encoding="utf-8",
+    )
+    gcs = _TestGcsTransport(tmp_path / "gcs_r6")
+    sim = _SimCloudRunTransport(gcs, scratch_root=tmp_path / "sim_r6", app_src=repo)
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = __import__("r6pkg.wf", fromlist=["ok_stage", "multi_env_wf", "huge_vram_wf", "ok_wf"])
+        # Cold LocalStore (ZERO stage_runs history!) MUST still validate multi-env & VRAM!
+        with LocalStore(tmp_path / "cas_r6_cold") as cold_st:
+            err_buf = io.StringIO()
+            cr_ex = CloudRunPushExecutor(
+                l4,
+                plat,
+                env_lock=EnvLock(),
+                repo_root=repo,
+                dirty=None,
+                interactive=True,
+                budget_usd=Decimal("5.00"),
+                cas_client=GcsCasClient(l4.bucket, l4.cas_prefix, transport=gcs),
+                job_transport=sim,
+                local_store=cold_st,
+                poll_interval_s=0.0,
+                stderr=err_buf,
+            )
+            with pytest.raises(NoQualifiedTargetError, match="Cannot pin multi-env workflow"):
+                cr_ex.execute_target("r6pkg.wf:multi_env_wf", mod.multi_env_wf, {"tag": "a"})
+            with pytest.raises(NoQualifiedTargetError, match="min_vram_mb=96000"):
+                cr_ex.execute_target("r6pkg.wf:huge_vram_wf", mod.huge_vram_wf, {"tag": "a"})
+            assert sim.counter == 0
+
+            # Single dirty warning on successful pinned workflow run (NOT duplicated by trace)!
+            err_once = io.StringIO()
+            cr_once = CloudRunPushExecutor(
+                l4,
+                plat,
+                env_lock=EnvLock(),
+                repo_root=repo,
+                dirty=None,
+                interactive=True,
+                budget_usd=Decimal("5.00"),
+                cas_client=GcsCasClient(l4.bucket, l4.cas_prefix, transport=gcs),
+                job_transport=sim,
+                local_store=cold_st,
+                poll_interval_s=0.0,
+                stderr=err_once,
+            )
+            cr_once.execute_target("r6pkg.wf:ok_wf", mod.ok_wf, {"tag": "v1"})
+            assert err_once.getvalue().count("Dirty git tree detected") == 1
+
+            # 5. `work plan --explain-miss` at default `--budget 0.00` emits `miss:` on BLOCKED!
+            from work.types import ActionRecord
+
+            cold_st.ac_put(
+                ActionRecord(
+                    action_key="sha256:" + "a" * 64,
+                    invocation_address="sha256:" + "b" * 64,
+                    op="r6.ok_stage",
+                    env_compat_key="env1",
+                    stage_code_digest="sha256:" + "c" * 64,
+                    inputs={},
+                    outputs={},
+                    meta={},
+                    semantic_params={"tag": "old_tag"},
+                    provenance=Provenance(
+                        "sha256:" + "a" * 64, "r6.ok_stage", "env1", "sha256:" + "c" * 64
+                    ),
+                ),
+                dirty=True,
+                components={"semantic_params": {"tag": "old_tag"}},
+            )
+            monkeypatch.setattr(
+                cli_mod,
+                "_make_cloudrun_executor",
+                lambda cr_t, _p, _a, *, local_store, stderr: CloudRunPushExecutor(
+                    cr_t, plat, env_lock=EnvLock(), repo_root=repo, dirty=True,
+                    budget_usd=Decimal("0.00"),
+                    cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs),
+                    job_transport=sim, local_store=local_store, poll_interval_s=0.0,
+                ),
+            )
+            monkeypatch.setattr(
+                cli_mod,
+                "_probe_local_target",
+                lambda: TargetSpec("local", "local", "local", vram_mb=0, ram_mb=16384),
+            )
+            out_em, err_em = io.StringIO(), io.StringIO()
+            rc_em = cli_mod.main(
+                [
+                    "plan", "r6pkg.wf:ok_stage",
+                    "--platform", str(plat_toml),
+                    "--cas-dir", str(tmp_path / "cas_r6_cold"),
+                    "--budget", "0.00",
+                    "--explain-miss",
+                    "--param", "tag=new_tag",
+                ],
+                stdout=out_em,
+                stderr=err_em,
+            )
+            assert rc_em != 0
+            assert "BLOCKED" in out_em.getvalue()
+            assert "miss:" in out_em.getvalue()
+    finally:
+        sys.path.remove(str(repo))
+        for mod_k in list(sys.modules):
+            if mod_k == "r6pkg" or mod_k.startswith("r6pkg."):
+                del sys.modules[mod_k]
+
+
+def test_r7_symbolic_dir_no_defaults_centered_targets_collapse_guard_and_cholesky_cap(
+    tmp_path: Path,
+) -> None:
+    """R7 #2-#6: _SymbolicDir stats, no dc defaults, centered 1e10 targets, collapse guard, cap."""
+    from dataclasses import field as dc_field
+
+    from work.predictor import MAX_HIST_RUNS
+    from work.stage import _SymbolicDir
+
+    # #2. _SymbolicDir MUST NOT fabricate file_count=1 or max_file_bytes=total_bytes
+    #     (neither standalone NOR inside collections)!
+    sym_dir = _SymbolicDir(predicted_stats={"total_bytes": 4096})
+    dir_stats = compute_handle_stats_map({"frames": sym_dir})
+    assert dir_stats == {"frames": {"total_bytes": 4096}}
+    assert compute_handle_stats_map({"dirs": [sym_dir]}) == {
+        "dirs": {"handle_count": 1, "total_bytes": 4096}
+    }
+    sym_dir_cnt = _SymbolicDir(predicted_stats={"file_count": 50})
+    assert compute_handle_stats_map({"dirs": [sym_dir_cnt]}) == {
+        "dirs": {"handle_count": 1, "file_count": 50}
+    }
+    sym_file = _SymbolicFile(predicted_stats={"total_bytes": 4096})
+    file_stats = compute_handle_stats_map({"clip": sym_file})
+    assert file_stats == {
+        "clip": {"total_bytes": 4096, "file_count": 1, "max_file_bytes": 4096}
+    }
+
+    # #R9-3. `_fit_ridge_loo` with 1e200 floats MUST NOT raise OverflowError!
+    from work.predictor import _fit_ridge_loo
+
+    huge_mse_f, huge_pred_f = _fit_ridge_loo(
+        [[1e200, 2e200, 3e200, 4e200]], [5e200], [10.0, 20.0, 30.0, 40.0], log_target=False
+    )
+    assert isinstance(huge_mse_f, float) and (huge_pred_f is None or isinstance(huge_pred_f, float))
+    huge_mse_y, huge_pred_y = _fit_ridge_loo(
+        [[1.0, 2.0, 3.0, 4.0]], [5.0], [1e200, 2e200, 3e200, 4e200], log_target=False
+    )
+    assert huge_mse_y == float("inf") and huge_pred_y is None
+
+    # #3. Unpredicted non-handle dataclass fields MUST become _UnmaterializedProxy (no defaults)!
+    @dataclass(frozen=True)
+    class _DefaultedOut:
+        clip: File[None]
+        flag: bool = True
+        tags: list[str] = dc_field(default_factory=lambda: ["static_default"])
+
+    sym_dc = _unmaterialized_output(_DefaultedOut, pred_meta={})
+    assert isinstance(sym_dc, _DefaultedOut)
+    sym_flag: Any = sym_dc.flag
+    sym_tags: Any = sym_dc.tags
+    assert isinstance(sym_flag, _UnmaterializedProxy)
+    assert isinstance(sym_tags, _UnmaterializedProxy)
+
+    with LocalStore(tmp_path / "cas_r7") as store:
+        # #4. Large-offset targets (1e10 + 10*k) in BOTH primal (p <= n) and dual (p > n)!
+        base = 10_000_000_000.0
+        for k in (1, 2, 3, 4):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"offset_primal_{k}",
+                    seq=0,
+                    ts_ms=1700000000000 + k,
+                    action_key=f"sha256:{k + 100:064x}",
+                    op="r7.offset_primal",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=base + 10.0 * k,
+                    semantic_params={"k": k},
+                )
+            )
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"offset_dual_{k}",
+                    seq=0,
+                    ts_ms=1700000010000 + k,
+                    action_key=f"sha256:{k + 110:064x}",
+                    op="r7.offset_dual",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=base + 10.0 * k,
+                    semantic_params={f"f{j:02d}": float(k * (j + 1)) for j in range(20)},
+                )
+            )
+        p_primal = predict_stage(
+            store, op="r7.offset_primal", runner_node="cloud-bw", semantic_params={"k": 5}
+        )
+        assert p_primal is not None and abs(p_primal.wall_s - (base + 50.0)) < 1e-2
+        p_dual = predict_stage(
+            store,
+            op="r7.offset_dual",
+            runner_node="cloud-bw",
+            semantic_params={f"f{j:02d}": float(5 * (j + 1)) for j in range(20)},
+        )
+        assert p_dual is not None and abs(p_dual.wall_s - (base + 50.0)) < 1e-2
+
+        # #5. Collapse guard: filtering to rows with `b` collapses varying `a` to constant 1 != 5!
+        for idx, (sem_p, w_s) in enumerate(
+            [
+                ({"a": 1, "b": 10}, 10.0),
+                ({"a": 1, "b": 20}, 20.0),
+                ({"a": 1, "b": 30}, 30.0),
+                ({"a": 2}, 100.0),
+            ]
+        ):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"collapse_{idx}",
+                    seq=0,
+                    ts_ms=1700000020000 + idx,
+                    action_key=f"sha256:{idx + 120:064x}",
+                    op="r7.collapse",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=w_s,
+                    semantic_params=sem_p,
+                )
+            )
+        # Query with a=5 != 1 (collapsed constant!) MUST fail closed to None!
+        assert (
+            predict_stage(
+                store, op="r7.collapse", runner_node="cloud-bw", semantic_params={"a": 5, "b": 40}
+            )
+            is None
+        )
+        # Query matching collapsed a=1 predicts b=40 -> 40.0s cleanly!
+        p_same_a = predict_stage(
+            store, op="r7.collapse", runner_node="cloud-bw", semantic_params={"a": 1, "b": 40}
+        )
+        assert p_same_a is not None and abs(p_same_a.wall_s - 40.0) < 1.0
+
+        # #6. Bounded sample window (MAX_HIST_RUNS=64) + fast SPD Cholesky!
+        for k in range(1, 81):
+            store.record_stage_run(
+                StageRunRecord(
+                    run_id=f"cap_{k:03d}",
+                    seq=0,
+                    ts_ms=1700000030000 + k,
+                    action_key=f"sha256:{k + 200:064x}",
+                    op="r7.capped",
+                    status="ok",
+                    runner_node="cloud-bw",
+                    wall_s=float(2.0 * k),
+                    semantic_params={f"x{j}": float(k + j) for j in range(10)},
+                )
+            )
+        t0 = time.monotonic()
+        p_cap = predict_stage(
+            store,
+            op="r7.capped",
+            runner_node="cloud-bw",
+            semantic_params={f"x{j}": float(90 + j) for j in range(10)},
+        )
+        elapsed_cap = time.monotonic() - t0
+        assert p_cap is not None
+        assert p_cap.n_samples == MAX_HIST_RUNS == 64
+        assert abs(p_cap.wall_s - 180.0) < 1.0
+        assert elapsed_cap < 0.25

@@ -21,6 +21,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    NoReturn,
     ParamSpec,
     Protocol,
     TypeVar,
@@ -45,6 +46,7 @@ from .types import (
     File,
     MaterializeStore,
     ModelRef,
+    NotMaterializedError,
     Resources,
     SubmittedJob,
     parse_gpu_spec,
@@ -312,18 +314,91 @@ def _walk_transform(
     return val
 
 
+class _SymbolicNotMaterializedError(NotMaterializedError):
+    """Raised ONLY by dry-run symbolic proxies/handles (never concrete `ref://` handles)."""
+
+
+class _UnmaterializedProxy:
+    """Placeholder for an uncached stage output during dry-run `work plan`."""
+
+    def _fail(self, *_args: object, **_kwargs: object) -> NoReturn:
+        raise _SymbolicNotMaterializedError(
+            "Uncached stage output is not materialized during dry-run plan"
+        )
+
+    __getattr__ = __getitem__ = __iter__ = __len__ = __bool__ = _fail
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __hash__ = _fail
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _fail
+    __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _fail
+    __mod__ = __rmod__ = __pow__ = __rpow__ = __neg__ = __pos__ = __abs__ = _fail
+    __contains__ = __call__ = __int__ = __float__ = __index__ = _fail
+    __str__ = __format__ = _fail
+
+    def __repr__(self) -> str:
+        return "<UnmaterializedProxy>"
+
+
+@dataclasses.dataclass(frozen=True)
+class _SymbolicFile(File[Any]):
+    """Unmaterialized `File` carrying optional predicted metadata & stats directly on the handle."""
+
+    predicted_meta: Any = dataclasses.field(default=None, repr=False, compare=False)
+    predicted_stats: Mapping[str, int] | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def path(self) -> Path:
+        raise _SymbolicNotMaterializedError(
+            "Uncached stage output is not materialized during dry-run plan"
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _SymbolicDir(Dir[Any]):
+    """Unmaterialized `Dir` carrying optional predicted metadata & stats directly on the handle."""
+
+    predicted_meta: Any = dataclasses.field(default=None, repr=False, compare=False)
+    predicted_stats: Mapping[str, int] | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def path(self) -> Path:
+        raise _SymbolicNotMaterializedError(
+            "Uncached stage output is not materialized during dry-run plan"
+        )
+
+
 def extract_stage_inputs(
-    bound_args: Mapping[str, Any], batch_params: Mapping[str, BatchSize], store: Store
+    bound_args: Mapping[str, Any],
+    batch_params: Mapping[str, BatchSize],
+    store: Store | None,
+    *,
+    persist_handles: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ModelRef]]:
-    """Split bound args into `(cas_inputs, semantic_params, model_refs)` recursively."""
+    """Split bound args into `(cas_inputs, semantic_params, model_refs)` recursively.
+
+    When `persist_handles=False`, extracts canonical `semantic_params` and `model_refs` in
+    O(metadata) without hashing or reading any local file contents.
+    """
+    if persist_handles and store is None:
+        raise ValueError("extract_stage_inputs(persist_handles=True) requires a Store")
     cas_in: dict[str, dict[str, Any]] = {}
     params: dict[str, Any] = {}
     models: dict[str, ModelRef] = {}
 
     def _enc(prefix: str, val: Any) -> Any:
+        if isinstance(val, _UnmaterializedProxy):
+            if persist_handles:
+                raise _SymbolicNotMaterializedError(
+                    "Uncached stage output is not materialized during dry-run plan"
+                )
+            return {"__symbolic__": True}
         if isinstance(val, (File, Dir)):
             slot = _slot_key(prefix)
-            cas_in[slot] = _persist_handle(val, store)
+            if persist_handles and store is not None:
+                cas_in[slot] = _persist_handle(val, store)
             return {"__input_slot__": slot}
         if isinstance(val, ModelRef):
             models[prefix] = val
@@ -361,10 +436,18 @@ class ManifestBlobReader(Protocol):
 
 def _canonicalize_meta_value(val: Any) -> Any:
     """Recursively canonicalize metadata without ever leaking `ModelRef._local_path`."""
-    if val is None:
+    if val is None or isinstance(val, _UnmaterializedProxy):
         return None
     if isinstance(val, ModelRef):
         return {"name": val.name, "digest": val.digest}
+    if isinstance(val, (_SymbolicFile, _SymbolicDir)):
+        if val.predicted_meta is not None:
+            return _canonicalize_meta_value(val.predicted_meta)
+        return (
+            _canonicalize_meta_value(val.meta)
+            if (val.meta is not None and not isinstance(val.meta, _UnmaterializedProxy))
+            else None
+        )
     if isinstance(val, (File, Dir)):
         return _canonicalize_meta_value(val.meta) if val.meta is not None else None
     if isinstance(val, (list, tuple)):
@@ -383,6 +466,16 @@ def _canonicalize_meta_value(val: Any) -> Any:
 
 
 def _extract_input_meta_node(val: Any) -> Any:
+    if isinstance(val, _UnmaterializedProxy):
+        return None
+    if isinstance(val, (_SymbolicFile, _SymbolicDir)):
+        if val.predicted_meta is not None:
+            return _canonicalize_meta_value(val.predicted_meta)
+        return (
+            _canonicalize_meta_value(val.meta)
+            if (val.meta is not None and not isinstance(val.meta, _UnmaterializedProxy))
+            else None
+        )
     if isinstance(val, (File, Dir)):
         return _canonicalize_meta_value(val.meta) if val.meta is not None else None
     if isinstance(val, ModelRef):
@@ -416,25 +509,32 @@ def extract_input_meta(values: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _extract_output_meta_elem(val: Any) -> Any:
-    if val is None:
+def _extract_output_meta_elem(prefix: str, val: Any) -> Any:
+    if val is None or isinstance(val, _UnmaterializedProxy):
         return None
     if isinstance(val, (File, Dir)):
-        return _canonicalize_meta_value(val.meta) if val.meta is not None else None
+        return _canonicalize_meta_value(val)
     if isinstance(val, ModelRef):
         return {"name": val.name, "digest": val.digest}
-    if isinstance(val, tuple):
+    if isinstance(val, tuple) and _is_handle_tuple_value(val):
+        tup_prefix = prefix or "out"
         tupled = {
-            f"out_{i}": sub
+            f"{tup_prefix}_{i}": sub
             for i, item in enumerate(val)
-            if (sub := _extract_output_meta_elem(item)) is not None
+            if (sub := _extract_output_meta_elem(f"{tup_prefix}_{i}", item)) is not None
         }
         return tupled or None
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
         dc_meta = {
             f.name: sub
             for f in sorted(dataclasses.fields(val), key=lambda x: x.name)
-            if (sub := _extract_output_meta_elem(getattr(val, f.name))) is not None
+            if (
+                sub := _extract_output_meta_elem(
+                    f"{prefix}__{f.name}" if prefix else f.name,
+                    getattr(val, f.name),
+                )
+            )
+            is not None
         }
         return dc_meta or None
     return _canonicalize_meta_value(val)
@@ -442,26 +542,26 @@ def _extract_output_meta_elem(val: Any) -> Any:
 
 def extract_output_meta(result: Any) -> dict[str, Any]:
     """Extract canonical output metadata (handles, dataclasses, tuples, ModelRefs, scalars)."""
-    if result is None:
+    if result is None or isinstance(result, _UnmaterializedProxy):
         return {}
     if isinstance(result, (File, Dir)):
-        if result.meta is None:
+        canon = _canonicalize_meta_value(result)
+        if canon is None:
             return {}
-        canon = _canonicalize_meta_value(result.meta)
         return dict(canon) if isinstance(canon, Mapping) else {"value": canon}
     if isinstance(result, ModelRef):
         return {"name": result.name, "digest": result.digest}
-    if isinstance(result, tuple):
+    if isinstance(result, tuple) and _is_handle_tuple_value(result):
         return {
             f"out_{i}": sub
             for i, item in enumerate(result)
-            if (sub := _extract_output_meta_elem(item)) is not None
+            if (sub := _extract_output_meta_elem(f"out_{i}", item)) is not None
         }
     if dataclasses.is_dataclass(result) and not isinstance(result, type):
         return {
             f.name: sub
             for f in sorted(dataclasses.fields(result), key=lambda x: x.name)
-            if (sub := _extract_output_meta_elem(getattr(result, f.name))) is not None
+            if (sub := _extract_output_meta_elem(f.name, getattr(result, f.name))) is not None
         }
     if isinstance(result, Mapping):
         return {
@@ -475,6 +575,14 @@ def _single_handle_stats(
     handle: File[Any] | Dir[Any],
     reader: ManifestBlobReader | None,
 ) -> dict[str, int] | None:
+    if isinstance(handle, (_SymbolicFile, _SymbolicDir)):
+        if handle.predicted_stats:
+            raw = {str(k): int(v) for k, v in handle.predicted_stats.items()}
+            if isinstance(handle, _SymbolicFile) and "total_bytes" in raw:
+                raw.setdefault("file_count", 1)
+                raw.setdefault("max_file_bytes", raw["total_bytes"])
+            return raw
+        return None
     if isinstance(handle, File):
         if handle.ref is not None:
             sz = handle.ref.size_bytes
@@ -507,6 +615,8 @@ def _single_handle_stats(
 
 
 def _collect_handles_in_collection(val: Any) -> list[File[Any] | Dir[Any]]:
+    if isinstance(val, _UnmaterializedProxy):
+        return []
     if isinstance(val, (File, Dir)):
         return [val]
     out: list[File[Any] | Dir[Any]] = []
@@ -535,6 +645,8 @@ def compute_handle_stats_map(
     stats: dict[str, dict[str, int]] = {}
 
     def _visit(prefix: str, val: Any) -> None:
+        if isinstance(val, _UnmaterializedProxy):
+            return
         if isinstance(val, (File, Dir)):
             if (st := _single_handle_stats(val, reader)) is not None:
                 stats[_slot_key(prefix)] = st
@@ -544,13 +656,15 @@ def compute_handle_stats_map(
             if not handles:
                 return
             resolved = [st for h in handles if (st := _single_handle_stats(h, reader)) is not None]
-            if resolved:
-                stats[_slot_key(prefix)] = {
-                    "handle_count": len(handles),
-                    "total_bytes": sum(s["total_bytes"] for s in resolved),
-                    "file_count": sum(s["file_count"] for s in resolved),
-                    "max_file_bytes": max((s["max_file_bytes"] for s in resolved), default=0),
-                }
+            if len(resolved) == len(handles):
+                agg: dict[str, int] = {"handle_count": len(handles)}
+                if all("total_bytes" in s for s in resolved):
+                    agg["total_bytes"] = sum(s["total_bytes"] for s in resolved)
+                if all("file_count" in s for s in resolved):
+                    agg["file_count"] = sum(s["file_count"] for s in resolved)
+                if all("max_file_bytes" in s for s in resolved):
+                    agg["max_file_bytes"] = max(s["max_file_bytes"] for s in resolved)
+                stats[_slot_key(prefix)] = agg
             return
         if (
             dataclasses.is_dataclass(val)
@@ -565,21 +679,41 @@ def compute_handle_stats_map(
     return stats
 
 
+def _is_handle_tuple_value(val: tuple[Any, ...]) -> bool:
+    return bool(val) and all(isinstance(item, (File, Dir)) for item in val)
+
+
 def compute_output_stats(
     result: Any, *, reader: ManifestBlobReader | None = None
 ) -> dict[str, dict[str, int]]:
-    if isinstance(result, tuple):
-        return compute_handle_stats_map(
-            {f"out_{i}": item for i, item in enumerate(result)}, reader=reader
-        )
-    if (
-        dataclasses.is_dataclass(result)
-        and not isinstance(result, type)
-        and not isinstance(result, (File, Dir, ModelRef))
-    ):
-        fields_map = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
-        return compute_handle_stats_map(fields_map, reader=reader)
-    return compute_handle_stats_map({"out": result}, reader=reader)
+    """Compute payload stats for outputs using canonical nested dataclass & tuple slot keys."""
+    stats: dict[str, dict[str, int]] = {}
+
+    def _visit_out(prefix: str, val: Any) -> None:
+        if val is None or isinstance(val, _UnmaterializedProxy):
+            return
+        if isinstance(val, (File, Dir)):
+            if (st := _single_handle_stats(val, reader)) is not None:
+                stats[_slot_key(prefix or "out")] = st
+            return
+        if isinstance(val, tuple) and _is_handle_tuple_value(val):
+            tup_prefix = prefix or "out"
+            for idx, item in enumerate(val):
+                _visit_out(f"{tup_prefix}_{idx}", item)
+            return
+        if (
+            dataclasses.is_dataclass(val)
+            and not isinstance(val, type)
+            and not isinstance(val, ModelRef)
+        ):
+            for f in sorted(dataclasses.fields(val), key=lambda x: x.name):
+                child = f"{prefix}__{f.name}" if prefix else f.name
+                _visit_out(child, getattr(val, f.name))
+            return
+        stats.update(compute_handle_stats_map({prefix or "out": val}, reader=reader))
+
+    _visit_out("", result)
+    return stats
 
 
 def materialize_stage_inputs(

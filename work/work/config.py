@@ -128,7 +128,6 @@ class CloudRunTargetSpec:
     egress: EgressPolicy = "none"
     cost_usd_per_hour: Decimal = Decimal("0.00")
     max_timeout_s: int = 10800
-    est_wall_s: int = 300
     gcs_cas_mount: str = "/gcs/cas"
 
     def __post_init__(self) -> None:
@@ -155,8 +154,6 @@ class CloudRunTargetSpec:
             raise ValueError(f"Negative cost_usd_per_hour in CloudRunTargetSpec: {self}")
         if self.max_timeout_s < 60:
             raise ValueError(f"max_timeout_s must be >= 60, got {self.max_timeout_s}")
-        if self.est_wall_s < 1:
-            raise ValueError(f"est_wall_s must be >= 1, got {self.est_wall_s}")
 
 
 @dataclass(frozen=True)
@@ -268,6 +265,11 @@ def load_platform_config(path: Path) -> PlatformConfig:
         kind = str(t.get("kind", ""))
         if kind != "cloudrun":
             raise ValueError(f"[targets.{k}] has unsupported kind={kind!r}; expected 'cloudrun'")
+        if "est_wall_s" in t:
+            raise ValueError(
+                f"[targets.{k}] declares removed 'est_wall_s'; remove static duration "
+                "placeholders (empirical telemetry or hard timeout ceiling is used instead)."
+            )
         name = str(k)
         targets[name] = CloudRunTargetSpec(
             name=name,
@@ -283,7 +285,6 @@ def load_platform_config(path: Path) -> PlatformConfig:
             egress="allowed" if str(t.get("egress", "none")) == "allowed" else "none",
             cost_usd_per_hour=Decimal(str(t.get("cost_usd_per_hour", "0.00"))),
             max_timeout_s=int(t.get("max_timeout_s", 10800)),
-            est_wall_s=int(t.get("est_wall_s", 300)),
             gcs_cas_mount=str(t.get("gcs_cas_mount", "/gcs/cas")),
         )
     return PlatformConfig(

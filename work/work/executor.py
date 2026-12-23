@@ -458,11 +458,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
     def _validate_pinned_env(self, stage: Stage[Any, Any]) -> None:
         if self.pinned_env is None:
             return
-        stage_env_name = (
-            stage.env
-            if stage.env is not None
-            else (self.pinned_default_env or self.pinned_env)
-        )
+        stage_env_name = stage.env or self.pinned_default_env or self.pinned_env
         if stage_env_name != self.pinned_env:
             raise NoQualifiedTargetError(
                 f"Cannot run stage {stage.op!r} requiring env {stage_env_name!r} inside "

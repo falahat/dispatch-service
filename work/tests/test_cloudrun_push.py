@@ -68,6 +68,7 @@ from work.cloudrun import (
     _cls_ref,
     _decode_spec_value,
     _encode_spec_value,
+    _has_symbolic_value,
     _unmaterialized_output,
     _values_equal_strict,
     _win_to_wsl_path,
@@ -4244,6 +4245,320 @@ def test_r3_auto_routing_cost_estimate_validation_and_pre_hydration_budget_gate(
                     )
                 assert len(gcs.downloads) == downloads_before  # ZERO wasted GCS downloads!
                 assert len(sim_jobs.starts) == 1  # ZERO Blackwell launch!
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]
+
+
+def test_r4_cached_none_stage_and_empty_string_env_pinned_parity(tmp_path: Path) -> None:
+    repo = tmp_path / "r4_none_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "r4none"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "ops.py").write_text(
+        "from work import File, Resources, stage\n"
+        "@stage(resources=Resources(min_ram_mb=2048, gpu='required', min_vram_mb=16384))\n"
+        "def verify_none(raw: File[None]) -> None:\n"
+        "    assert len(raw.path.read_bytes()) > 0\n"
+        "    return None\n"
+        "@stage(env='')\n"
+        "def empty_env_stage(raw: File[None]) -> File[None]:\n"
+        "    return raw\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="demo-bucket", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    platform = PlatformConfig(
+        project_name="r4n", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("r4none",))},
+        targets={"cloudrun-l4": l4_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_r4n")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_r4n", app_src=repo
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"NONE_STAGE")
+
+    def _cr_factory(
+        store: LocalStore, budget: str
+    ) -> Any:
+        return lambda t: CloudRunPushExecutor(
+            t, platform, repo_root=repo, dirty=False, budget_usd=Decimal(budget),
+            cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+            job_transport=sim_jobs, local_store=store, poll_interval_s=0.0,
+        )
+
+    sys.path.insert(0, str(repo))
+    try:
+        ops = importlib.import_module("r4none.ops")
+        # 1. Warm GCS AC for a `None`-returning Cloud Run stage.
+        with LocalStore(tmp_path / "cas_warm_none") as st_warm:
+            r1 = AutoRoutingExecutor(
+                st_warm, platform, local_target=local_hw, repo_root=repo, dirty=False,
+                budget_usd=Decimal("2.00"), cloudrun_executor_factory=_cr_factory(st_warm, "2.00"),
+                poll_interval_s=0.0,
+            )
+            with use_executor(r1):
+                assert ops.verify_none.run(File.from_path(src)) is None
+        assert len(sim_jobs.starts) == 1
+
+        # 2. Cold `local_store` + `--budget 0.00`: BOTH `AutoRoutingExecutor` and
+        #    `DryRunPlanExecutor` hit the cached `None` result at `$0.00`!
+        with LocalStore(tmp_path / "cas_cold_none") as st_cold:
+            r0 = AutoRoutingExecutor(
+                st_cold, platform, local_target=local_hw, repo_root=repo, dirty=False,
+                budget_usd=Decimal("0.00"), cloudrun_executor_factory=_cr_factory(st_cold, "0.00"),
+                poll_interval_s=0.0,
+            )
+            with use_executor(r0):
+                assert ops.verify_none.run(File.from_path(src)) is None
+            assert len(sim_jobs.starts) == 1
+            assert r0.routed_stages == [
+                StageRouteRecord(ops.verify_none.op, "cloudrun-l4", "cloud", True)
+            ]
+
+            p0 = DryRunPlanExecutor(
+                st_cold, platform, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("0.00"), repo_root=repo, dirty=False,
+                cloudrun_executor_factory=_cr_factory(st_cold, "0.00"),
+            )
+            p0.trace(ops.verify_none, {"raw": File.from_path(src)})
+            assert len(p0.entries) == 1
+            assert p0.entries[0].cached is True
+            assert p0.entries[0].blocked_error is None
+
+            # 3. `stage.env == ""` matches `PlatformConfig.env_for` (`name or default_env`):
+            ex_ok = LocalInProcExecutor(
+                st_cold, dirty=False, pinned_env="pose", pinned_default_env="pose"
+            )
+            with use_executor(ex_ok):
+                assert ops.empty_env_stage.run(File.from_path(src)).ref is not None
+
+            ex_bad = LocalInProcExecutor(
+                st_cold, dirty=False, pinned_env="upscale", pinned_default_env="pose"
+            )
+            with pytest.raises(NoQualifiedTargetError, match="use --target auto"):
+                with use_executor(ex_bad):
+                    ops.empty_env_stage.run(File.from_path(src))
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "r4none" or name.startswith("r4none."):
+                del sys.modules[name]
+
+
+def test_r4_symbolic_vs_concrete_not_materialized_str_format_and_symbolic_meta(
+    tmp_path: Path,
+) -> None:
+    # 1. `str(proxy)` and `f"{proxy}"` raise `NotMaterializedError` (never leak repr)!
+    proxy: Any = _unmaterialized_output(int)
+    with pytest.raises(NotMaterializedError, match="not materialized during dry-run plan"):
+        str(proxy)
+    with pytest.raises(NotMaterializedError, match="not materialized during dry-run plan"):
+        _ = f"{proxy}"
+
+    # 2. Concrete handle with symbolic `meta` is detected by `_has_symbolic_value`!
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"SYM_META")
+    concrete_with_sym_meta = File.from_path(src, meta=proxy)
+    assert _has_symbolic_value(concrete_with_sym_meta) is True
+    assert _has_symbolic_value(File.from_path(src)) is False
+
+    # 3. Genuine `NotMaterializedError` on a concrete `ref://` handle PROPAGATES out of
+    #    `DryRunPlanExecutor.trace`, `_plan_call`, and `lookup` (never swallowed as truncation)!
+    repo = tmp_path / "r4_sym_repo"
+    _init_demo_repo(repo)
+    platform = PlatformConfig(
+        project_name="r4s", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+
+    @stage(resources=lambda raw: Resources(min_ram_mb=max(1, len(raw.path.read_bytes()))))
+    def _res_reads_path(raw: File[None]) -> File[None]:
+        return raw
+
+    @workflow
+    def _wf_reads_concrete_path(raw: File[None]) -> File[None]:
+        _ = raw.path
+        return raw
+
+    with LocalStore(tmp_path / "cas_r4s") as store:
+        ref = store.put_file(src)
+        concrete_ref_handle: File[None] = File(ref=ref, filename="in.bin")
+        planner = DryRunPlanExecutor(
+            store, platform, exec_target="local", local_target=local_hw,
+            budget_usd=Decimal("0.00"), repo_root=repo,
+        )
+        # Concrete `ref://` handle `.path` propagates out of `trace`, `run`, and `lookup`!
+        with pytest.raises(NotMaterializedError):
+            planner.trace(_wf_reads_concrete_path, {"raw": concrete_ref_handle})
+        with use_executor(planner):
+            with pytest.raises(NotMaterializedError):
+                _res_reads_path.run(concrete_ref_handle)
+            with pytest.raises(NotMaterializedError):
+                _res_reads_path.lookup(concrete_ref_handle)
+            # Symbolic handle with symbolic `meta` is handled cleanly without crashing!
+            sym_out = _res_reads_path.run(concrete_with_sym_meta)
+            assert _has_symbolic_value(sym_out) is True
+
+        # Meanwhile symbolic workflow input `.path` IS caught as partial trace!
+        planner_sym = DryRunPlanExecutor(
+            store, platform, exec_target="local", local_target=local_hw,
+            budget_usd=Decimal("0.00"), repo_root=repo,
+        )
+        planner_sym.trace(_wf_reads_concrete_path, {"raw": _unmaterialized_output(File[None])})
+        assert planner_sym.traced_complete is False
+
+
+def test_r4_pre_hydration_timeout_check_and_alt_target_parity_without_spurious_miss(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "r4_alt_repo"
+    _init_heterogeneous_4stage_repo(repo)
+    # Target A: cheaper $/hr ($1.42/hr) with huge est_wall_s (est=$1.42) -> hw_chosen prefers A!
+    # Target B: $2.00/hr with est_wall_s=300 (est=$0.17) -> under budget=$0.50, select_target
+    #           picks B (and B's bucket ALREADY holds the cached ActionRecord!).
+    # Target C: $3.60/hr with est_wall_s=10 (est=$0.01) -> under budget=$0.02, select_target
+    #           accepts C ($0.01 <= $0.02), but compute_task_timeout_s buys only 20s < 60s!
+    target_a = CloudRunTargetSpec(
+        name="cloudrun-a", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="job-a", bucket="bucket-a", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"), est_wall_s=3600,
+    )
+    target_b = CloudRunTargetSpec(
+        name="cloudrun-b", kind="cloudrun", project="demo-proj", region="us-central1",
+        job="job-b", bucket="bucket-b", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("2.00"), est_wall_s=300,
+    )
+    target_c = CloudRunTargetSpec(
+        name="cloudrun-c", kind="cloudrun", project="demo-proj", region="us-central1",
+        job="job-c", bucket="bucket-c", vram_mb=91136, ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.60"), est_wall_s=10,
+    )
+    platform = PlatformConfig(
+        project_name="r4alt", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",))},
+        targets={
+            "cloudrun-a": target_a,
+            "cloudrun-b": target_b,
+            "cloudrun-c": target_c,
+        },
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_r4alt")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_r4alt", app_src=repo
+    )
+    raw = tmp_path / "clip.mov"
+    raw.write_bytes(b"ALT_PARITY")
+
+    sys.path.insert(0, str(repo))
+    try:
+        s_a = importlib.import_module("hetdemo.s_a")
+        s_b = importlib.import_module("hetdemo.s_b")
+        s_c = importlib.import_module("hetdemo.s_c")
+
+        with LocalStore(tmp_path / "cas_r4alt_seed") as st_seed:
+            with use_executor(LocalInProcExecutor(st_seed, dirty=False)):
+                a_out = s_a.stage_a_decode.run(File.from_path(raw))
+            # Populate ONLY `bucket-b` (via direct CloudRunPushExecutor on `target_b`)!
+            cr_b = CloudRunPushExecutor(
+                target_b, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+                cas_client=GcsCasClient(target_b.bucket, target_b.cas_prefix, transport=gcs),
+                job_transport=sim_jobs, local_store=st_seed, poll_interval_s=0.0,
+            )
+            with use_executor(cr_b):
+                b_out = s_b.stage_b_l4.run(a_out)
+            assert len(sim_jobs.starts) == 1
+
+            # Seed an OLDER ActionKey history entry for `s_b` in a fresh `st_test` so
+            # `explain_miss=True` WOULD print `[miss ...]` if emitted before `alt_rec` check!
+            with LocalStore(tmp_path / "cas_r4alt_test") as st_test:
+                old_rec = ActionRecord(
+                    "sha256:" + "a" * 64, "sha256:" + "b" * 64, s_b.stage_b_l4.op,
+                    "old_env", "sha256:" + "c" * 64, {}, {}, {}, {},
+                    Provenance(
+                        "sha256:" + "a" * 64, s_b.stage_b_l4.op,
+                        "old_env", "sha256:" + "c" * 64,
+                    ),
+                )
+                st_test.ac_put(old_rec, dirty=False, components={"stage_code_digest": "old"})
+                # Also put `a_out`'s manifest & blobs into `st_test`? No, keep `a_out` via
+                # `st_seed`'s local path? `a_out` has `ref` in `st_seed`, so pass a fresh
+                # local `a_out_test` with identical content!
+                with use_executor(LocalInProcExecutor(st_test, dirty=False)):
+                    a_out_test = s_a.stage_a_decode.run(File.from_path(raw))
+
+                def _factory(err_buf: io.StringIO, bud: str) -> Any:
+                    return lambda t: CloudRunPushExecutor(
+                        t, platform, repo_root=repo, dirty=False, budget_usd=Decimal(bud),
+                        cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                        job_transport=sim_jobs, local_store=st_test,
+                        poll_interval_s=0.0, stderr=err_buf,
+                    )
+
+                # 1. `DryRunPlanExecutor` hits `alt_rec` in `bucket-b` at `$0.00`!
+                plan_err = io.StringIO()
+                planner = DryRunPlanExecutor(
+                    st_test, platform, exec_target="auto", local_target=local_hw,
+                    budget_usd=Decimal("0.50"), repo_root=repo, dirty=False,
+                    explain_miss=True, cloudrun_executor_factory=_factory(plan_err, "0.50"),
+                    stderr=plan_err,
+                )
+                planner.trace(s_b.stage_b_l4, {"decoded": a_out_test})
+                assert len(planner.entries) == 1
+                assert planner.entries[0].cached is True
+                assert planner.entries[0].target_node == "cloudrun-b"
+                assert planner.entries[0].estimated_cost_usd == Decimal("0.00")
+                assert planner.remaining_budget_usd == Decimal("0.50")
+
+                # 2. `AutoRoutingExecutor` ALSO hits `alt_rec` in `bucket-b` at `$0.00` with
+                #    ZERO Cloud Run launches AND ZERO spurious `[miss ...]` output!
+                run_err = io.StringIO()
+                router = AutoRoutingExecutor(
+                    st_test, platform, local_target=local_hw, repo_root=repo, dirty=False,
+                    explain_miss=True, budget_usd=Decimal("0.50"),
+                    cloudrun_executor_factory=_factory(run_err, "0.50"),
+                    poll_interval_s=0.0, stderr=run_err,
+                )
+                with use_executor(router):
+                    b_hit = s_b.stage_b_l4.run(a_out_test)
+                assert b_hit.ref == b_out.ref
+                assert len(sim_jobs.starts) == 1
+                assert router.remaining_budget_usd == Decimal("0.50")
+                assert router.routed_stages == [
+                    StageRouteRecord(s_b.stage_b_l4.op, "cloudrun-b", "cloud", True)
+                ]
+                assert "[miss " not in run_err.getvalue()
+
+                # 3. `compute_task_timeout_s` failure (<60s) on `target_c` ($3.60/hr, est=$0.01)
+                #    under `budget_usd=$0.02` fails closed BEFORE cross-bucket GCS hydration!
+                downloads_before = len(gcs.downloads)
+                with pytest.raises(BudgetExceededError, match="below minimum 60s"):
+                    with use_executor(router):
+                        s_c.stage_c_blackwell.submit(
+                            b_hit, steps=10, job_key="min-timeout",
+                            budget_usd=Decimal("0.02"),
+                        )
+                assert len(gcs.downloads) == downloads_before
+                assert len(sim_jobs.starts) == 1
     finally:
         sys.path.remove(str(repo))
         for name in list(sys.modules):

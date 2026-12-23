@@ -1293,11 +1293,15 @@ def _iter_handles(val: Any) -> Iterator[File[Any] | Dir[Any]]:
             yield from _iter_handles(getattr(val, f.name))
 
 
+class _SymbolicNotMaterializedError(NotMaterializedError):
+    """Raised ONLY by dry-run symbolic proxies/handles (never concrete `ref://` handles)."""
+
+
 class _UnmaterializedProxy:
     """Placeholder for an uncached stage output during dry-run `work plan`."""
 
     def _fail(self, *_args: object, **_kwargs: object) -> NoReturn:
-        raise NotMaterializedError(
+        raise _SymbolicNotMaterializedError(
             "Uncached stage output is not materialized during dry-run plan"
         )
 
@@ -1307,9 +1311,26 @@ class _UnmaterializedProxy:
     __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _fail
     __mod__ = __rmod__ = __pow__ = __rpow__ = __neg__ = __pos__ = __abs__ = _fail
     __contains__ = __call__ = __int__ = __float__ = __index__ = _fail
+    __str__ = __format__ = _fail
 
     def __repr__(self) -> str:
         return "<UnmaterializedProxy>"
+
+
+class _SymbolicFile(File[Any]):
+    @property
+    def path(self) -> Path:
+        raise _SymbolicNotMaterializedError(
+            "Uncached stage output is not materialized during dry-run plan"
+        )
+
+
+class _SymbolicDir(Dir[Any]):
+    @property
+    def path(self) -> Path:
+        raise _SymbolicNotMaterializedError(
+            "Uncached stage output is not materialized during dry-run plan"
+        )
 
 
 def _unmaterialized_output(tp: Any) -> Any:
@@ -1317,11 +1338,11 @@ def _unmaterialized_output(tp: Any) -> Any:
     inner = _unwrap_opt(tp)
     origin = get_origin(inner) or inner
     if origin is File:
-        h: File[Any] = File(ref=None)
+        h: File[Any] = _SymbolicFile(ref=None)
         object.__setattr__(h, "meta", _UnmaterializedProxy())
         return h
     if origin is Dir:
-        d: Dir[Any] = Dir(ref=None)
+        d: Dir[Any] = _SymbolicDir(ref=None)
         object.__setattr__(d, "meta", _UnmaterializedProxy())
         return d
     return _UnmaterializedProxy()
@@ -1331,7 +1352,7 @@ def _has_symbolic_value(val: Any) -> bool:
     if isinstance(val, _UnmaterializedProxy):
         return True
     if isinstance(val, File | Dir):
-        return val.ref is None and val._local_path is None
+        return (val.ref is None and val._local_path is None) or _has_symbolic_value(val.meta)
     if isinstance(val, list | tuple):
         return any(_has_symbolic_value(item) for item in val)
     if isinstance(val, Mapping):
@@ -2028,6 +2049,12 @@ class AutoRoutingExecutor:
             src_cas = self._find_remote_source(handle.ref.digest)
             src_cas.download_to_local_store(handle.ref, self.local_store)
 
+    def _emit_miss_diff(self, op: str, comps: dict[str, Any]) -> None:
+        if self.explain_miss and (hist := self.local_store.ac_get_history(op, limit=1)):
+            if diffs := explain_key_diff(hist[0][1], comps):
+                self.stderr.write(f"[miss {op}] " + "; ".join(diffs) + "\n")
+                self.stderr.flush()
+
     def _check_cloud_or_local_cache(
         self,
         cr_ex: CloudRunPushExecutor,
@@ -2036,7 +2063,7 @@ class AutoRoutingExecutor:
         *,
         env_compat: str | None = None,
         is_dirty: bool | None = None,
-    ) -> tuple[tuple[R, Provenance] | None, str, bool]:
+    ) -> tuple[tuple[R, Provenance] | None, str, bool, dict[str, Any]]:
         rec, val, src, ak, eff_dirty, comps = _probe_local_then_gcs_cache(
             self.local_store,
             cr_ex,
@@ -2045,17 +2072,13 @@ class AutoRoutingExecutor:
             env_compat=env_compat,
             is_dirty=is_dirty,
         )
-        if rec is not None and val is not None:
+        if rec is not None:
             prov = dataclasses.replace(rec.provenance, cached=True)
             cr_ex.last_provenance = prov
             if src == "gcs":
                 self._register_output_refs(val, cr_ex.cas_client)
-            return (val, prov), ak, eff_dirty
-        if self.explain_miss and (hist := self.local_store.ac_get_history(stage.op, limit=1)):
-            if diffs := explain_key_diff(hist[0][1], comps):
-                self.stderr.write(f"[miss {stage.op}] " + "; ".join(diffs) + "\n")
-                self.stderr.flush()
-        return None, ak, eff_dirty
+            return (cast(R, val), prov), ak, eff_dirty, comps
+        return None, ak, eff_dirty, comps
 
     def lookup(
         self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -2072,7 +2095,7 @@ class AutoRoutingExecutor:
             return val
         cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
         resolved_env = cr_ex._resolve_env_and_dirty(stage.env)
-        hit, _, _ = self._check_cloud_or_local_cache(
+        hit, _, _, _ = self._check_cloud_or_local_cache(
             cr_ex, stage, bound, env_compat=resolved_env[0], is_dirty=resolved_env[1]
         )
         if hit is None:
@@ -2126,7 +2149,7 @@ class AutoRoutingExecutor:
 
         cr_ex = self._get_cloudrun_executor(self.platform.target_for(hw_chosen.node))
         resolved_env = cr_ex._resolve_env_and_dirty(stage.env)
-        hit, ak, eff_dirty = self._check_cloud_or_local_cache(
+        hit, ak, eff_dirty, comps = self._check_cloud_or_local_cache(
             cr_ex, stage, bound, env_compat=resolved_env[0], is_dirty=resolved_env[1]
         )
         if hit is not None:
@@ -2162,10 +2185,12 @@ class AutoRoutingExecutor:
                 )
                 return val, prov
 
+        self._emit_miss_diff(stage.op, comps)
         if cost_estimate_usd is not None and cost_estimate_usd > eff_budget:
             raise BudgetExceededError(
                 f"cost_estimate_usd ${cost_estimate_usd:.2f} exceeds budget ${eff_budget:.2f}"
             )
+        compute_task_timeout_s(cr_ex.target, eff_budget)
 
         self._ensure_handles_available_for_cloudrun(bound, cr_ex.cas_client)
         target_ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
@@ -2380,7 +2405,7 @@ class DryRunPlanExecutor:
         res: Resources | None = None
         try:
             res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        except NotMaterializedError:
+        except _SymbolicNotMaterializedError:
             if not has_sym:
                 raise
 
@@ -2473,8 +2498,10 @@ class DryRunPlanExecutor:
         cr_ex = self._get_cloudrun_executor(self.platform.target_for(hw_chosen.node))
         env_compat, is_dirty, _, _, _ = cr_ex._resolve_env_and_dirty(stage.env)
         reasons = ()
+        probed_ak: str | None = None
+        probed_dirty = is_dirty
         if not has_sym:
-            rec, hit_val, _, _, _, comps = _probe_local_then_gcs_cache(
+            rec, hit_val, _, probed_ak, probed_dirty, comps = _probe_local_then_gcs_cache(
                 self.local_store,
                 cr_ex,
                 stage,
@@ -2482,7 +2509,7 @@ class DryRunPlanExecutor:
                 env_compat=env_compat,
                 is_dirty=is_dirty,
             )
-            if rec is not None and hit_val is not None:
+            if rec is not None:
                 self.entries.append(
                     PlannedStageEntry(
                         stage.op,
@@ -2497,7 +2524,7 @@ class DryRunPlanExecutor:
                         None,
                     )
                 )
-                return hit_val
+                return cast(R, hit_val)
             reasons = self._miss_reasons(stage.op, comps)
 
         if self.pinned_env is not None:
@@ -2527,6 +2554,34 @@ class DryRunPlanExecutor:
         )
         try:
             chosen = select_target(res, self.candidates, budget_usd=eff_budget)
+            if not has_sym and probed_ak is not None and chosen.node != hw_chosen.node:
+                alt_cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
+                alt_rec = alt_cr_ex._lookup_gcs_ac(probed_ak, is_dirty=probed_dirty)
+                if alt_rec is not None:
+                    alt_val = cast(
+                        R,
+                        reconstruct_stage_output(
+                            stage.return_type,
+                            alt_rec.outputs,
+                            alt_rec.meta,
+                            store=_GcsReadMaterializer(alt_cr_ex.cas_client),
+                        ),
+                    )
+                    self.entries.append(
+                        PlannedStageEntry(
+                            stage.op,
+                            env_spec.name,
+                            res,
+                            chosen.node,
+                            "cloud",
+                            alt_rec,
+                            True,
+                            _ZERO,
+                            chosen.cost_usd_per_hour,
+                            None,
+                        )
+                    )
+                    return alt_val
             if cost_estimate_usd is not None and cost_estimate_usd > eff_budget:
                 raise BudgetExceededError(
                     f"cost_estimate_usd ${cost_estimate_usd:.2f} exceeds budget ${eff_budget:.2f}"
@@ -2600,7 +2655,7 @@ class DryRunPlanExecutor:
             )
         try:
             res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        except NotMaterializedError:
+        except _SymbolicNotMaterializedError:
             if not has_sym:
                 raise
             if self.clean:
@@ -2678,7 +2733,7 @@ class DryRunPlanExecutor:
                     target.run(**dict(call_kwargs))
                 else:
                     target(**dict(call_kwargs))
-        except NotMaterializedError:
+        except _SymbolicNotMaterializedError:
             if isinstance(target, Stage):
                 raise
             self.traced_complete = False

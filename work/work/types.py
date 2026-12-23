@@ -59,6 +59,20 @@ def validate_filename(filename: str) -> str:
     return filename
 
 
+def format_bytes(num_bytes: int) -> str:
+    """Format a non-negative byte count in human-readable IEC binary units."""
+    if num_bytes < 0:
+        raise ValueError(f"Byte count must be >= 0, got {num_bytes}")
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    val = float(num_bytes)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.2f} {unit}"
+    return f"{num_bytes} B"
+
+
 class MaterializeStore(Protocol):
     def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path: ...
     def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path: ...
@@ -70,23 +84,60 @@ class ArtifactRef:
     size_bytes: int
     kind: ArtifactKind = "blob"
     media_type: str = "application/octet-stream"
+    payload_bytes: int | None = None
+    file_count: int | None = None
 
     def __post_init__(self) -> None:
         validate_digest(self.digest)
         if self.size_bytes < 0:
             raise ValueError(f"size_bytes must be >= 0, got {self.size_bytes}")
+        if self.kind == "blob":
+            if self.payload_bytes is None:
+                object.__setattr__(self, "payload_bytes", self.size_bytes)
+            elif self.payload_bytes != self.size_bytes:
+                raise ValueError(
+                    f"Blob ArtifactRef payload_bytes ({self.payload_bytes}) "
+                    f"!= size_bytes ({self.size_bytes})"
+                )
+            if self.file_count is None:
+                object.__setattr__(self, "file_count", 1)
+            elif self.file_count != 1:
+                raise ValueError(f"Blob ArtifactRef file_count must be 1, got {self.file_count}")
+        else:
+            if self.payload_bytes is not None and self.payload_bytes < 0:
+                raise ValueError(f"payload_bytes must be >= 0, got {self.payload_bytes}")
+            if self.file_count is not None and self.file_count < 0:
+                raise ValueError(f"file_count must be >= 0, got {self.file_count}")
+
+    @property
+    def effective_payload_bytes(self) -> int:
+        return self.payload_bytes if self.payload_bytes is not None else self.size_bytes
 
     def to_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+        d: dict[str, Any] = {
+            "digest": self.digest,
+            "size_bytes": self.size_bytes,
+            "kind": self.kind,
+            "media_type": self.media_type,
+        }
+        if self.payload_bytes is not None:
+            d["payload_bytes"] = self.payload_bytes
+        if self.file_count is not None:
+            d["file_count"] = self.file_count
+        return d
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArtifactRef:
         kind: ArtifactKind = "manifest" if str(data.get("kind", "blob")) == "manifest" else "blob"
+        raw_pb = data.get("payload_bytes")
+        raw_fc = data.get("file_count")
         return cls(
             str(data["digest"]),
             int(data["size_bytes"]),
             kind,
             str(data.get("media_type", "application/octet-stream")),
+            payload_bytes=int(raw_pb) if raw_pb is not None else None,
+            file_count=int(raw_fc) if raw_fc is not None else None,
         )
 
 

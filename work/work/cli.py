@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -41,7 +42,7 @@ from .executor import (
     TargetSpec,
     validate_clean_env,
 )
-from .gcs import GcsCasClient
+from .gcs import GcsCasClient, validate_run_id
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
 from .overlay import resolve_git_toplevel
@@ -65,7 +66,7 @@ from .stage import (
     collect_output_handles,
     use_executor,
 )
-from .store import LocalStore, Store, _entry_target
+from .store import LocalStore, Store, _entry_target, manifest_payload_stats
 from .types import (
     ActionRecord,
     ArtifactRef,
@@ -73,9 +74,21 @@ from .types import (
     Dir,
     File,
     NoQualifiedTargetError,
+    format_bytes,
     validate_digest,
 )
-from .wire import execute_run_spec
+from .wire import (
+    OutputArtifact,
+    PullSpec,
+    RunResult,
+    build_run_manifest_record,
+    enrich_output_artifact,
+    execute_run_spec,
+    format_output_manifest,
+    parse_pull_spec,
+    resolve_pull_slots,
+    validate_static_pull_spec,
+)
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
 _MAP_BRACKET_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]\Z")
@@ -142,7 +155,14 @@ def _ref_from_uri(uri: str, store: Store) -> tuple[ArtifactRef, str]:
         digest = str(entry["digest"])
         mt = str(entry.get("media_type", "application/octet-stream"))
         kind: Literal["blob", "manifest"] = "manifest" if "manifest" in mt else "blob"
-        return ArtifactRef(digest, store.blob_size(digest), kind, mt), Path(uri[6:]).name or "file"
+        if kind == "manifest":
+            pb, fc = manifest_payload_stats(store.get_bytes(digest))
+            ref = ArtifactRef(
+                digest, store.blob_size(digest), kind, mt, payload_bytes=pb, file_count=fc
+            )
+        else:
+            ref = ArtifactRef(digest, store.blob_size(digest), kind, mt)
+        return ref, Path(uri[6:]).name or "file"
     if uri.startswith("cas://"):
         digest = uri[6:]
         validate_digest(digest)
@@ -540,9 +560,11 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     budget = Decimal(args.budget)
     if budget < _ZERO:
         raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
+    pull_spec = parse_pull_spec(getattr(args, "pull", None))
     exec_target = _resolve_exec_target_arg(args)
     platform = _load_platform_for_cli(getattr(args, "platform", None))
     target = _load_target_obj(args.spec)
+    validate_static_pull_spec(target, pull_slots=pull_spec)
 
     # Defer local disk CAS staging until we know whether we are running locally or pushing to GCS.
     with _open_local_store(
@@ -560,16 +582,19 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 _canonical_target_ref(args.spec, target),
                 target,
                 kw,
-                out_dir=Path(args.out) if args.out else None,
+                pull_slots=pull_spec,
                 budget_usd=budget,
             )
-            if outcome.exported_paths:
-                for p in outcome.exported_paths:
-                    stdout.write(f"Copied output -> {p}\n")
-            else:
-                tag = "HIT" if outcome.cached else f"execution={outcome.execution_name}"
-                n_out = len(outcome.result.outputs)
-                stdout.write(f"OK ({cr_target.name}; {tag}; outputs={n_out})\n")
+            tag = "HIT" if outcome.cached else f"execution={outcome.execution_name}"
+            stdout.write(
+                format_output_manifest(
+                    outcome.run_id,
+                    outcome.result.outputs,
+                    header=f"OK ({cr_target.name}; {tag}; outputs={len(outcome.result.outputs)})",
+                )
+            )
+            for slot, view in outcome.pulled_views:
+                stdout.write(f"{slot} -> {view}\n")
             return 0
 
         repo_root = _resolve_cli_repo_root(args)
@@ -589,9 +614,14 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                     identity_hex=store.identity_hex,
                     stderr=stderr,
                 )
-            if args.out:
-                router.ensure_handles_in_local_store(result)
-            _emit_run_result(result, store, args.out, stdout)
+            _emit_run_result(
+                result,
+                store,
+                stdout,
+                pull_spec=pull_spec,
+                target_label="auto",
+                router=router,
+            )
             return 0
 
         env_lock = _load_env_lock_for_cli(args, repo_root=repo_root)
@@ -620,22 +650,216 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 identity_hex=store.identity_hex,
                 stderr=stderr,
             )
-        _emit_run_result(result, store, args.out, stdout)
+        _emit_run_result(
+            result,
+            store,
+            stdout,
+            pull_spec=pull_spec,
+            target_label="local",
+        )
     return 0
 
 
-def _emit_run_result(result: Any, store: Store, out_arg: str | None, stdout: TextIO) -> None:
-    if out_arg:
-        out_dir = Path(out_arg).resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        for slot, h in collect_output_handles(result):
-            ref = h.ref or (
-                store.put_file(h.path) if isinstance(h, File) else store.put_dir(h.path)
+def _emit_run_result(
+    result: Any,
+    store: LocalStore,
+    stdout: TextIO,
+    *,
+    pull_spec: PullSpec = None,
+    target_label: str = "local",
+    router: AutoRoutingExecutor | None = None,
+) -> None:
+    run_id = uuid.uuid4().hex
+    handles = collect_output_handles(result)
+    artifacts: list[tuple[OutputArtifact, File[Any] | Dir[Any]]] = []
+    slot_targets: dict[str, str] = {}
+    for slot, h in handles:
+        if h.ref is not None:
+            ref = h.ref
+        else:
+            ref = store.put_file(h.path) if isinstance(h, File) else store.put_dir(h.path)
+        if ref.kind == "manifest" and (ref.payload_bytes is None or ref.file_count is None):
+            if store.has_blob(ref.digest):
+                art = enrich_output_artifact(OutputArtifact(slot, h.filename, ref), store.get_bytes)
+            else:
+                art = OutputArtifact(slot, h.filename, ref)
+        else:
+            art = OutputArtifact(slot, h.filename, ref)
+        src_tgt = (
+            router.ref_source_target(art.ref.digest)
+            if (router is not None and h._local_path is None)
+            else None
+        )
+        slot_targets[slot] = src_tgt or "local"
+        artifacts.append((art, h))
+
+    out_list = [art for art, _ in artifacts]
+    store.record_run(
+        run_id,
+        build_run_manifest_record(
+            run_id=run_id,
+            target_name=target_label,
+            outputs=out_list,
+            slot_targets=slot_targets,
+        ),
+    )
+
+    selected = resolve_pull_slots(
+        [(art.slot, (art, h)) for art, h in artifacts],
+        pull_slots=pull_spec,
+    )
+    if out_list:
+        stdout.write(
+            format_output_manifest(
+                run_id,
+                out_list,
+                header=f"OK ({target_label}; outputs={len(out_list)})",
             )
-            dest = _entry_target(out_dir, h.filename if isinstance(h, File) else slot)
-            stdout.write(f"Copied output -> {store.export_output(ref, dest)}\n")
+        )
     else:
-        stdout.write(f"OK: {result!r}\n")
+        stdout.write(f"OK ({target_label}; run_id={run_id}): {result!r}\n")
+
+    if not selected:
+        return
+
+    if router is not None:
+        router.ensure_handles_in_local_store([h for _, (_, h) in selected])
+    for slot, (art, _) in selected:
+        view = store.materialize_view(art.ref)
+        stdout.write(f"{slot} -> {view}\n")
+
+
+def _cmd_pull(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
+    run_id = validate_run_id(args.run_id)
+    if args.all and args.slot:
+        raise ValueError("Cannot combine --all with --slot")
+    if not args.all and not args.slot:
+        raise ValueError("work pull requires --slot <name> (repeatable/comma-separated) or --all")
+    pull_spec: PullSpec = "all" if args.all else parse_pull_spec(args.slot)
+    platform = _load_platform_for_cli(getattr(args, "platform", None))
+
+    with _open_local_store(
+        args.cas_dir, getattr(args, "backing_cas_dir", None), async_backing=False
+    ) as store:
+        local_rec = store.get_run(run_id)
+        items: list[tuple[OutputArtifact, GcsCasClient | None]] = []
+        cas_cache: dict[str, GcsCasClient] = {}
+
+        def _cas_for_target(name: str) -> GcsCasClient:
+            if name not in cas_cache:
+                cas_cache[name] = _make_gcs_cas_client(platform.target_for(name))
+            return cas_cache[name]
+
+        if args.target:
+            cr_target = platform.target_for(args.target)
+            cas = _cas_for_target(cr_target.name)
+            raw_res = cas.read_json(cas.run_object(run_id, "result.json"))
+            if raw_res is not None:
+                run_res = RunResult.from_dict(raw_res)
+                if run_res.status != "succeeded":
+                    raise RuntimeError(
+                        f"Cloud Run run {run_id} did not succeed: {run_res.error}"
+                    )
+                items = [(art, cas) for art in run_res.outputs]
+            elif local_rec is not None and local_rec.get("target") == cr_target.name:
+                items = [
+                    (OutputArtifact.from_dict(raw_o), cas)
+                    for raw_o in local_rec.get("outputs", ())
+                ]
+            else:
+                raise FileNotFoundError(
+                    f"Run {run_id!r} result.json not found on target {cr_target.name!r}"
+                )
+        else:
+            if local_rec is None:
+                raise FileNotFoundError(
+                    f"Run {run_id!r} not found in local CAS index; pass --target <name> to pull "
+                    "from Cloud Run GCS"
+                )
+            rec_target = str(local_rec.get("target", "local"))
+            rec_bucket = str(local_rec.get("bucket", ""))
+            rec_prefix = str(local_rec.get("cas_prefix", "staging/cas"))
+            rec_project = str(local_rec.get("project", ""))
+            rec_res_obj = str(local_rec.get("result_object", ""))
+            if rec_target not in ("local", "auto") and not local_rec.get("cached") and rec_bucket:
+                if rec_target in platform.targets:
+                    cas = _cas_for_target(rec_target)
+                else:
+                    cas = GcsCasClient(
+                        rec_bucket, rec_prefix, project=(rec_project or None)
+                    )
+                obj_path = rec_res_obj or cas.run_object(run_id, "result.json")
+                raw_res = cas.read_json(obj_path)
+                if raw_res is None:
+                    raise FileNotFoundError(
+                        f"Run {run_id!r} result.json not found at gs://{rec_bucket}/{obj_path}"
+                    )
+                run_res = RunResult.from_dict(raw_res)
+                if run_res.status != "succeeded":
+                    raise RuntimeError(f"Run {run_id} did not succeed: {run_res.error}")
+                items = [(art, cas) for art in run_res.outputs]
+            else:
+                for raw_o in local_rec.get("outputs", ()):
+                    art = OutputArtifact.from_dict(raw_o)
+                    slot_tgt = str(raw_o.get("target", rec_target))
+                    if slot_tgt == "local":
+                        items.append((art, None))
+                    elif slot_tgt in platform.targets:
+                        items.append((art, _cas_for_target(slot_tgt)))
+                    elif rec_bucket:
+                        items.append(
+                            (
+                                art,
+                                GcsCasClient(
+                                    rec_bucket, rec_prefix, project=(rec_project or None)
+                                ),
+                            )
+                        )
+                    else:
+                        raise KeyError(
+                            f"Unknown target {slot_tgt!r} for slot {art.slot!r}; pass --target"
+                        )
+
+        selected = resolve_pull_slots(
+            [(art.slot, (art, src_cas)) for art, src_cas in items],
+            pull_slots=pull_spec,
+        )
+
+        enriched: list[tuple[str, OutputArtifact, GcsCasClient | None]] = []
+        for slot, (art, src_cas) in selected:
+            if art.ref.kind == "manifest" and (
+                art.ref.payload_bytes is None or art.ref.file_count is None
+            ):
+                getter = (
+                    store.get_bytes
+                    if store.has_blob(art.ref.digest)
+                    else (src_cas.get_bytes if src_cas is not None else store.get_bytes)
+                )
+                art = enrich_output_artifact(art, getter)
+            enriched.append((slot, art, src_cas))
+
+        total_bytes = sum(art.ref.effective_payload_bytes for _, art, _ in enriched)
+        total_files = sum(
+            art.ref.file_count if art.ref.file_count is not None else 1
+            for _, art, _ in enriched
+        )
+        stdout.write(
+            f"Pulling {len(enriched)} slot(s) from {run_id} "
+            f"({format_bytes(total_bytes)}, {total_files} file(s)) -> {store.cas_dir}\n"
+        )
+
+        export_dir = Path(args.export).resolve() if args.export else None
+        if export_dir is not None:
+            export_dir.mkdir(parents=True, exist_ok=True)
+        for slot, art, src_cas in enriched:
+            if src_cas is not None:
+                src_cas.download_to_local_store(art.ref, store)
+            view = store.materialize_view(art.ref)
+            stdout.write(f"{slot} -> {view}\n")
+            if export_dir is not None:
+                dest = _entry_target(export_dir, art.filename if art.ref.kind == "blob" else slot)
+                stdout.write(f"Exported output -> {store.export_output(art.ref, dest)}\n")
+    return 0
 
 
 def _format_pred_note(pred: StagePrediction | None) -> str:
@@ -1160,7 +1384,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = _add_sub(sub, "run", _cmd_run, [cas_p, io_p, mode_p])
     p_run.add_argument("spec")
     _flags(p_run, "--pdb")
-    _opts(p_run, ("--out", None))
+    p_run.add_argument("--pull", action="append", default=None)
+
+    p_pull = _add_sub(sub, "pull", _cmd_pull, [cas_p])
+    p_pull.add_argument("run_id")
+    p_pull.add_argument("--slot", action="append", default=None)
+    _flags(p_pull, "--all")
+    _opts(p_pull, ("--export", None), ("--target", None), ("--platform", None))
 
     _add_sub(sub, "plan", _cmd_plan, [cas_p, io_p, mode_p]).add_argument("spec")
 

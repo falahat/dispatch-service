@@ -675,18 +675,19 @@ def test_end_to_end_push_workflow_dirty_exec_spec_minimal_download_and_cache_hit
                 "crdemo.pipe:run_pipe", pipe_mod.run_pipe, {"raw": File.from_path(raw_video)}
             )
 
-        # 3. Push full 3-stage workflow with --dirty and --budget 2.00 -> downloads ONLY final out!
+        # 3. Push full 3-stage workflow with --dirty and --budget 2.00 -> pulls ONLY final out!
+        client_store = LocalStore(tmp_path / "client_cas")
         ex = CloudRunPushExecutor(
             target, platform, env_lock=env_lock, repo_root=client_repo,
             identity_hex="dev_bw", dirty=True, budget_usd=Decimal("2.00"),
-            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+            cas_client=cas, job_transport=sim_jobs, local_store=client_store,
+            poll_interval_s=0.0,
         )
-        out_dir = tmp_path / "client_out"
         outcome = ex.execute_target(
             "crdemo.pipe:run_pipe",
             pipe_mod.run_pipe,
             {"raw": File.from_path(raw_video), "tag": "bw1"},
-            out_dir=out_dir,
+            pull_slots="all",
         )
         assert not outcome.cached
         assert outcome.task_timeout_s == 2257
@@ -697,7 +698,8 @@ def test_end_to_end_push_workflow_dirty_exec_spec_minimal_download_and_cache_hit
         )
 
         # Deliverable reflects DIRTY transform code, while container app_src remains CLEAN!
-        deliverable = out_dir / "deliverable.txt"
+        assert len(outcome.pulled_views) == 1
+        deliverable = outcome.pulled_views[0][1]
         expected_bytes = b"FINAL|INGEST:RAW_DEC16_VIDEO:BIG_INTERMEDIATE:T_DIRTY_FIX:bw1"
         assert deliverable.read_bytes() == expected_bytes
         assert "T_CLEAN" in (container_app_src / "crdemo" / "s2.py").read_text(encoding="utf-8")
@@ -815,18 +817,17 @@ def test_cli_plan_run_and_exec_spec_with_declared_targets(
         assert rc == 0, err
         assert "cloudrun-blackwell" in out and "timeout<=2257s" in out
 
-        # 5. `work run --target cloudrun-blackwell --budget 2.00 --out ...` pushes & downloads!
-        out_dir = tmp_path / "cli_out"
+        # 5. `work run --target cloudrun-blackwell --budget 2.00 --pull all` hydrates local CAS!
         rc, out, err = _cli([
             "run", "crdemo.pipe:run_pipe", "--platform", str(plat),
             "--target", "cloudrun-blackwell", "--budget", "2.00", "--dirty",
             "--cas-dir", str(tmp_path / "lcas"), "--input", f"raw={src_in}",
-            "--out", str(out_dir),
+            "--pull", "all",
         ])
         assert rc == 0, err
-        assert (out_dir / "deliverable.txt").read_bytes() == (
-            b"FINAL|INGEST:clip:BIG_INTERMEDIATE:T_CLEAN:v1"
-        )
+        pulled_line = [ln for ln in out.splitlines() if ln.startswith("deliverable.txt -> ")][0]
+        pulled_path = Path(pulled_line.split(" -> ", 1)[1].strip())
+        assert pulled_path.read_bytes() == b"FINAL|INGEST:clip:BIG_INTERMEDIATE:T_CLEAN:v1"
 
         # 6. `work exec-spec` CLI works via WORK_RUN_SPEC env var!
         backing = gcs.root / "demo-bucket" / "staging" / "cas"
@@ -1178,13 +1179,13 @@ def test_review_issue3_dataclass_handles_meta_optional_and_bad_handle_kind(tmp_p
         )
         ex = CloudRunPushExecutor(
             target, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
-            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+            cas_client=cas, job_transport=sim_jobs,
+            local_store=LocalStore(tmp_path / "dc_cas"), poll_interval_s=0.0,
         )
-        out_dir = tmp_path / "dc_out"
-        ex.execute_target(
-            "dcdemo.nested:run_nested", mod.run_nested, {"bundle": bundle}, out_dir=out_dir
+        dc_out = ex.execute_target(
+            "dcdemo.nested:run_nested", mod.run_nested, {"bundle": bundle}, pull_slots="all"
         )
-        assert (out_dir / "nested.txt").read_text(encoding="utf-8") == "MAIN|60|dec16|OPT|None|ok"
+        assert dc_out.pulled_views[0][1].read_text(encoding="utf-8") == "MAIN|60|dec16|OPT|None|ok"
     finally:
         sys.path.remove(str(repo))
         for name in list(sys.modules):
@@ -1683,26 +1684,33 @@ def test_round3_bug1_output_artifact_slot_traversal_and_z_anchors(tmp_path: Path
     with pytest.raises(ValueError, match="Invalid logical filename"):
         OutputArtifact(slot="frames", filename="out.bin\n", ref=ref)
 
-    # 3. _export_result_outputs enforces _entry_target so download_dir safe_rmtree can NEVER wipe
-    #    out_dir or escape it even if an OutputArtifact was forcibly mutated post-init!
+    # 3. _hydrate_selected_outputs and _entry_target reject path traversal even if an
+    #    OutputArtifact was forcibly mutated post-init!
+    from work.store import _entry_target
+
     gcs = FsGcsTransport(tmp_path / "gcs_r3b1")
     cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
     bw = _make_target()
     platform = PlatformConfig("demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130")})
-    ex = CloudRunPushExecutor(bw, platform, budget_usd=Decimal("1.00"), cas_client=cas)
+    local_cas = LocalStore(tmp_path / "cas_r3b1")
+    ex = CloudRunPushExecutor(
+        bw, platform, budget_usd=Decimal("1.00"), cas_client=cas, local_store=local_cas
+    )
 
     out_dir = tmp_path / "exports"
     out_dir.mkdir()
     sentinel = out_dir / "keep_me.txt"
     sentinel.write_text("do not delete", encoding="utf-8")
 
-    # Mutate a valid OutputArtifact to bypass __post_init__ and verify _entry_target catches it.
+    # Mutate a valid OutputArtifact to bypass __post_init__ and verify hydration & export reject it.
     for bad_slot in (".", "../escape"):
         malicious = OutputArtifact(slot="frames", filename="out.bin", ref=ref)
         object.__setattr__(malicious, "slot", bad_slot)
         res = RunResult(run_id="run1", status="succeeded", outputs=(malicious,))
         with pytest.raises(ValueError):
-            ex._export_result_outputs(res, out_dir)
+            ex._hydrate_selected_outputs(res, pull_slots="all")
+        with pytest.raises(ValueError):
+            _entry_target(out_dir, bad_slot)
         assert sentinel.read_text(encoding="utf-8") == "do not delete"
 
     # Legitimate single-segment slots (including leading underscore and numeric index) succeed.
@@ -1712,9 +1720,10 @@ def test_round3_bug1_output_artifact_slot_traversal_and_z_anchors(tmp_path: Path
         status="succeeded",
         outputs=(OutputArtifact(slot="_0", filename="result.txt", ref=blob_ref),),
     )
-    exported = ex._export_result_outputs(good_res, out_dir)
-    assert exported == ((out_dir / "result.txt").resolve(),)
-    assert (out_dir / "result.txt").read_bytes() == b"hello"
+    views = ex._hydrate_selected_outputs(good_res, pull_slots="all")
+    assert len(views) == 1 and views[0][0] == "_0"
+    assert views[0][1] == local_cas.blob_path(blob_ref.digest)
+    assert views[0][1].read_bytes() == b"hello"
 
 
 def test_round3_bug2_subdir_repo_root_canonicalization_and_missing_mod_fail_loud(
@@ -4118,21 +4127,34 @@ def test_r3_custom_platform_toml_in_execute_run_spec_pinned_env(tmp_path: Path) 
             l4_target, custom_plat, repo_root=repo, dirty=False,
             budget_usd=Decimal("5.00"),
             cas_client=GcsCasClient(l4_target.bucket, l4_target.cas_prefix, transport=gcs),
-            job_transport=sim_jobs, poll_interval_s=0.0,
+            job_transport=sim_jobs, local_store=LocalStore(tmp_path / "cust_cas"),
+            poll_interval_s=0.0,
         )
         # 1. `s_default` (env=None -> custom_env) + `s_custom_explicit` (env='custom_env') SUCCEEDS
         #    even though `repo/platform.toml` has `default_env = "wrong_root_env"`!
-        out_dir = tmp_path / "out_cust"
         outcome = cr_ex.execute_target(
             "r3plat.wf:wf_same_custom_env", wf_mod.wf_same_custom_env,
-            {"raw": File.from_path(src)}, out_dir=out_dir,
+            {"raw": File.from_path(src)}, pull_slots="all",
         )
         assert outcome.result.status == "succeeded"
-        assert (out_dir / "c.bin").read_bytes() == b"DEF:DATA:CUST"
+        assert outcome.pulled_views[0][1].read_bytes() == b"DEF:DATA:CUST"
 
-        # 2. `wf_cross_env` calling `s_other` (env='other_env' != 'custom_env') FAILS CLOSED!
-        with pytest.raises(RuntimeError, match="NoQualifiedTargetError.*use --target auto"):
+        # 2. `wf_cross_env` calling `s_other` (env='other_env' != 'custom_env') FAILS CLOSED
+        #    both client-side (pre-launch with local_store) AND container-side (`execute_run_spec`)!
+        with pytest.raises(NoQualifiedTargetError, match="use --target auto"):
             cr_ex.execute_target(
+                "r3plat.wf:wf_cross_env", wf_mod.wf_cross_env,
+                {"raw": File.from_path(src)},
+            )
+        cr_ex_container = CloudRunPushExecutor(
+            l4_target, custom_plat, repo_root=repo, dirty=False,
+            budget_usd=Decimal("5.00"),
+            cas_client=GcsCasClient(l4_target.bucket, l4_target.cas_prefix, transport=gcs),
+            job_transport=sim_jobs, local_store=None,
+            poll_interval_s=0.0,
+        )
+        with pytest.raises(RuntimeError, match="NoQualifiedTargetError.*use --target auto"):
+            cr_ex_container.execute_target(
                 "r3plat.wf:wf_cross_env", wf_mod.wf_cross_env,
                 {"raw": File.from_path(src)},
             )

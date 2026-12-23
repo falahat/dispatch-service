@@ -53,6 +53,25 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     return rc, out.getvalue(), err.getvalue()
 
 
+def _parse_pulled_views(stdout: str) -> dict[str, Path]:
+    views: dict[str, Path] = {}
+    for line in stdout.splitlines():
+        if " -> " in line and not line.startswith(
+            ("Registered ", "Copied ", "Exported ", "Pulling ")
+        ):
+            slot, raw_p = line.split(" -> ", 1)
+            if slot.strip():
+                views[slot.strip()] = Path(raw_p.strip())
+    return views
+
+
+def _parse_run_id(stdout: str) -> str:
+    for line in stdout.splitlines():
+        if line.startswith("run_id: "):
+            return line.split("run_id: ", 1)[1].strip()
+    raise AssertionError(f"Missing run_id in output:\n{stdout}")
+
+
 def test_cli_plan_run_lineage_cache_explain_asset_env_lock_debug_smoke(tmp_path: Path) -> None:
     _write_cli_demo_pkg(tmp_path)
     cas_dir = tmp_path / "cas"
@@ -96,9 +115,9 @@ def test_cli_plan_run_lineage_cache_explain_asset_env_lock_debug_smoke(tmp_path:
         assert not (tmp_path / "plan.json").exists()
         assert not (Path.cwd() / "plan.json").exists()
 
-        # 3. work run --out
+        # 3. work run (manifest-only) + work pull --all --export
         out_dir = tmp_path / "out_v1"
-        rc, out, _ = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "cli_demo.pipe:run_pipe",
@@ -106,13 +125,24 @@ def test_cli_plan_run_lineage_cache_explain_asset_env_lock_debug_smoke(tmp_path:
                 "raw=ref://demo/input.txt",
                 "--param",
                 "tag=v1",
-                "--out",
+                "--cas-dir",
+                str(cas_dir),
+            ]
+        )
+        assert rc == 0, err
+        run_id = _parse_run_id(out)
+        rc, out, err = _run_cli(
+            [
+                "pull",
+                run_id,
+                "--all",
+                "--export",
                 str(out_dir),
                 "--cas-dir",
                 str(cas_dir),
             ]
         )
-        assert rc == 0
+        assert rc == 0, err
         final_file = out_dir / "final.txt"
         assert final_file.read_text(encoding="utf-8") == "HELLO:V1"
         assert final_file.stat().st_nlink == 1
@@ -237,21 +267,20 @@ def test_cli_clean_dirty_conflict_manifest_ref_and_debug_quoting(tmp_path: Path)
     sys.path.insert(0, str(tmp_path))
     try:
         # Local run of a 16g stage MUST succeed locally (no hardcoded fake 12 GB rejection)!
-        out_dir = tmp_path / "dir_out"
         rc, out, err = _run_cli(
             [
                 "run",
                 "cli_dir_demo.dir_stage:count_dir",
                 "--input",
                 "views=ref://demo/views",
-                "--out",
-                str(out_dir),
+                "--pull",
+                "all",
                 "--cas-dir",
                 str(cas_dir),
             ]
         )
         assert rc == 0, err
-        assert (out_dir / "count.txt").read_text(encoding="utf-8") == "2"
+        assert _parse_pulled_views(out)["count.txt"].read_text(encoding="utf-8") == "2"
 
         # Unknown --target fails clearly.
         rc, _, err = _run_cli(
@@ -348,7 +377,6 @@ def test_cli_backing_cas_dir_models_root_and_plan_explain_miss(
     sys.path.insert(0, str(tmp_path))
     try:
         # 1. Run with --backing-cas-dir + --models-lock + --models-root!
-        out_dir = tmp_path / "out1"
         rc, out, err = _run_cli(
             [
                 "run",
@@ -364,12 +392,14 @@ def test_cli_backing_cas_dir_models_root_and_plan_explain_miss(
                 str(weights_root),
                 "--input",
                 f"raw={src}",
-                "--out",
-                str(out_dir),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_dir / "pred.txt").read_text(encoding="utf-8") == "img0:v1:weights-v1"
+        assert _parse_pulled_views(out)["pred.txt"].read_text(encoding="utf-8") == (
+            "img0:v1:weights-v1"
+        )
 
         # 2. Fresh scratch2 using WORK_BACKING_CAS_DIR + MODELS_ROOT env vars sees HIT in plan!
         monkeypatch.setenv("WORK_BACKING_CAS_DIR", str(backing))
@@ -525,7 +555,6 @@ def test_cli_dataclass_param_coercion_and_validation(tmp_path: Path) -> None:
         assert rc == 0, err
         assert "MISS" in out
 
-        out_dir = tmp_path / "out_dc"
         rc, out, err = _run_cli(
             [
                 "run",
@@ -538,18 +567,17 @@ def test_cli_dataclass_param_coercion_and_validation(tmp_path: Path) -> None:
                 f"cfg={cfg_json}",
                 "--param",
                 'extra={"raw":1}',
-                "--out",
-                str(out_dir),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_dir / "cfg.txt").read_text(encoding="utf-8") == (
+        assert _parse_pulled_views(out)["cfg.txt"].read_text(encoding="utf-8") == (
             "global|['a', 'b']|2.5|mesh/v1|True|{'raw': 1}"
         )
 
         # 2. @workflow also coerces dataclass param cleanly!
-        out_wf = tmp_path / "out_wf"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "dc_demo.cfg_stage:run_wf",
@@ -559,12 +587,14 @@ def test_cli_dataclass_param_coercion_and_validation(tmp_path: Path) -> None:
                 f"inp={src}",
                 "--param",
                 'cfg={"mapper":"global"}',
-                "--out",
-                str(out_wf),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_wf / "cfg.txt").read_text(encoding="utf-8").startswith("global|[]|1.0|out")
+        assert _parse_pulled_views(out)["cfg.txt"].read_text(encoding="utf-8").startswith(
+            "global|[]|1.0|out"
+        )
 
         # 3. Unknown dataclass field rejected clearly!
         rc, _, err = _run_cli(
@@ -583,8 +613,7 @@ def test_cli_dataclass_param_coercion_and_validation(tmp_path: Path) -> None:
         assert "Unknown field(s) for RoomCfg: unknown_knob" in err
 
         # 4. null coerces cleanly to None!
-        out_null = tmp_path / "out_null"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "dc_demo.cfg_stage:run_cfg",
@@ -594,12 +623,12 @@ def test_cli_dataclass_param_coercion_and_validation(tmp_path: Path) -> None:
                 f"inp={src}",
                 "--param",
                 "cfg=null",
-                "--out",
-                str(out_null),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_null / "cfg.txt").read_text(encoding="utf-8") == "none:None"
+        assert _parse_pulled_views(out)["cfg.txt"].read_text(encoding="utf-8") == "none:None"
     finally:
         sys.path.remove(str(tmp_path))
         for name in list(sys.modules):
@@ -667,8 +696,7 @@ def test_cli_local_autoloads_models_lock_pose_inputs_and_probes_hw(
     sys.path.insert(0, str(tmp_path))
     try:
         # Omit BOTH --models-lock AND --models-root: auto-loads ./models.lock.json & POSE_INPUTS!
-        out_dir = tmp_path / "out_m"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "local_conv_demo.use_model:run_m",
@@ -676,12 +704,12 @@ def test_cli_local_autoloads_models_lock_pose_inputs_and_probes_hw(
                 str(cas_dir),
                 "--input",
                 f"inp={src}",
-                "--out",
-                str(out_dir),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_dir / "m.txt").read_text(encoding="utf-8") == "from-pose-inputs"
+        assert _parse_pulled_views(out)["m.txt"].read_text(encoding="utf-8") == "from-pose-inputs"
 
         rc, out, err = _run_cli(
             [
@@ -836,8 +864,7 @@ def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
     sys.path.insert(0, str(tmp_path))
     try:
         # 1. Repeated --input videos=... preserves ALL entries as a tuple!
-        out_seq = tmp_path / "out_seq"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "multi_in_demo.stages:merge_videos",
@@ -847,16 +874,15 @@ def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
                 f"videos={v1}",
                 "--input",
                 f"videos={v2}",
-                "--out",
-                str(out_seq),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_seq / "merged.txt").read_text(encoding="utf-8") == "vidA,vidB"
+        assert _parse_pulled_views(out)["merged.txt"].read_text(encoding="utf-8") == "vidA,vidB"
 
         # Single --input for tuple[File[None], ...] also wraps into 1-tuple!
-        out_one = tmp_path / "out_one"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "multi_in_demo.stages:merge_videos",
@@ -864,16 +890,15 @@ def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
                 str(cas_dir),
                 "--input",
                 f"videos={v1}",
-                "--out",
-                str(out_one),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_one / "merged.txt").read_text(encoding="utf-8") == "vidA"
+        assert _parse_pulled_views(out)["merged.txt"].read_text(encoding="utf-8") == "vidA"
 
         # 2. Dotted mapping --input presets.room_a=... --input presets.room_b=...
-        out_map = tmp_path / "out_map"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "multi_in_demo.stages:bench_sweep",
@@ -883,16 +908,17 @@ def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
                 f"presets.room_a={d1}",
                 "--input",
                 f"presets.room_b={d2}",
-                "--out",
-                str(out_map),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_map / "sweep.txt").read_text(encoding="utf-8") == "room_a:10|room_b:20"
+        assert _parse_pulled_views(out)["sweep.txt"].read_text(encoding="utf-8") == (
+            "room_a:10|room_b:20"
+        )
 
         # 3. Bracket mapping --input presets[room_a]=... --input presets[room_b]=...
-        out_br = tmp_path / "out_br"
-        rc, _, err = _run_cli(
+        rc, out, err = _run_cli(
             [
                 "run",
                 "multi_in_demo.stages:bench_sweep",
@@ -902,12 +928,14 @@ def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
                 f"presets[room_a]={d1}",
                 "--input",
                 f"presets[room_b]={d2}",
-                "--out",
-                str(out_br),
+                "--pull",
+                "all",
             ]
         )
         assert rc == 0, err
-        assert (out_br / "sweep.txt").read_text(encoding="utf-8") == "room_a:10|room_b:20"
+        assert _parse_pulled_views(out)["sweep.txt"].read_text(encoding="utf-8") == (
+            "room_a:10|room_b:20"
+        )
 
         # 4. Duplicate --input on scalar File[None] fails loudly instead of silently dropping!
         rc, _, err = _run_cli(
@@ -1207,20 +1235,20 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert rc == 0, err
 
         # 2. `work run` under default `--target auto`: routes B -> L4, C -> BW, A & D -> local,
-        #    and exports BOTH Cloud Run Dir `cloud_c` and local File `local_d` via `--out`!
+        #    and pulls BOTH Cloud Run Dir `cloud_c` and local File `local_d` into local CAS views!
         cas_auto = tmp_path / "cas_auto"
-        out_auto = tmp_path / "out_auto"
         rc, out, err = _run_cli(
             [
                 "run", "clihet.stages:run_all", "--platform", str(plat),
                 "--budget", "2.00", "--clean", "--env-lock", str(partial_lock),
-                "--cas-dir", str(cas_auto), "--input", f"raw={src}", "--out", str(out_auto),
+                "--cas-dir", str(cas_auto), "--input", f"raw={src}", "--pull", "all",
             ]
         )
         assert rc == 0, err
         assert [s["target"] for s in jobs.starts] == ["cloudrun-l4", "cloudrun-blackwell"]
-        assert (out_auto / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
-        assert (out_auto / "cloud_c" / "c.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW"
+        views_auto = _parse_pulled_views(out)
+        assert views_auto["local_d"].read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        assert (views_auto["cloud_c"] / "c.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW"
 
         # Invalidate ONLY downstream local `s_d` in `cas_auto` so `s_d` is a cold MISS while
         # upstream `s_a` (local) + `s_b` (L4 GCS AC) + `s_c` (Blackwell GCS AC) are cached:
@@ -1244,30 +1272,32 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         # And `work run --budget 0.00` SUCCEEDS even in a 100% cold `cas_cold_local` (running
         # BOTH local `s_a` and local `s_d` cold for $0.00 while hitting L4 & BW GCS AC for $0.00)!
         cas_cold_local = tmp_path / "cas_cold_local"
-        out_auto2 = tmp_path / "out_auto2"
-        rc, _, err = _run_cli(
+        rc, out_auto2, err = _run_cli(
             [
                 "run", "clihet.stages:run_all", "--platform", str(plat),
                 "--budget", "0.00", "--clean", "--env-lock", str(partial_lock),
-                "--cas-dir", str(cas_cold_local), "--input", f"raw={src}", "--out", str(out_auto2),
+                "--cas-dir", str(cas_cold_local), "--input", f"raw={src}", "--pull", "local_d",
             ]
         )
         assert rc == 0, err
         assert len(jobs.starts) == 2
-        assert (out_auto2 / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        assert _parse_pulled_views(out_auto2)["local_d"].read_bytes() == (
+            b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        )
 
         # 3. Explicit `--target local` runs all 4 stages locally with ZERO Cloud Run launches!
-        out_local = tmp_path / "out_local"
-        rc, _, err = _run_cli(
+        rc, out_local, err = _run_cli(
             [
                 "run", "clihet.stages:run_all", "--platform", str(plat), "--target", "local",
                 "--cas-dir", str(tmp_path / "cas_loc"), "--input", f"raw={src}",
-                "--out", str(out_local),
+                "--pull", "local_d",
             ]
         )
         assert rc == 0, err
         assert len(jobs.starts) == 2
-        assert (out_local / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        assert _parse_pulled_views(out_local)["local_d"].read_bytes() == (
+            b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        )
 
         # 4a. Multi-env workflow (`pose` + `upscale`) pinned to single-container
         #     `--target cloudrun-blackwell` fails closed BEFORE launch in BOTH `plan` & `run`!
@@ -1294,19 +1324,20 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert len(jobs.starts) == 2
 
         # 4b. Single-env 4-stage workflow pinned to `--target cloudrun-blackwell` executes in 1 job!
-        out_pin = tmp_path / "out_pin"
-        rc, _, err = _run_cli(
+        rc, out_pin, err = _run_cli(
             [
                 "run", "clihet.stages:run_single_env", "--platform", str(plat),
                 "--target", "cloudrun-blackwell", "--budget", "2.00",
                 "--clean", "--env-lock", str(partial_lock),
                 "--cas-dir", str(tmp_path / "cas_pin"), "--input", f"raw={src}",
-                "--out", str(out_pin),
+                "--pull", "all",
             ]
         )
         assert rc == 0, err
         assert len(jobs.starts) == 3 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
-        assert (out_pin / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_POSE_BW->D_LOCAL"
+        assert _parse_pulled_views(out_pin)["d.txt"].read_bytes() == (
+            b"A:ROOM42->B_L4->C_POSE_BW->D_LOCAL"
+        )
     finally:
         sys.path.remove(str(repo))
         for name in list(sys.modules):
@@ -1893,22 +1924,21 @@ def test_cli_dynamic_workflow_validated_dataclass_indexing_meta_and_non_default_
             ("dynpkg.pipe:wf_chunks_and_meta", b"VID:0:GPU@60"),
             ("dynpkg.pipe:wf_validated_dc", b"VID:SUM:GPU@48"),
         ):
-            for idx, tgt_args in enumerate((
+            for tgt_args in (
                 ["--target", "auto", "--budget", "2.00"],
                 ["--target", "cloudrun-l4", "--budget", "2.00"],
                 ["--target", "local"],
-            )):
-                out_d = tmp_path / f"out_{wf_ref.split(':')[1]}_{idx}"
-                rc, _, err = _run_cli(
+            ):
+                rc, out_dyn, err = _run_cli(
                     [
                         "run", wf_ref, "--platform", str(plat), "--clean",
                         "--env-lock", str(full_lock),
                         "--cas-dir", str(cas_run), "--input", f"raw={src}",
-                        "--out", str(out_d), *tgt_args,
+                        "--pull", "all", *tgt_args,
                     ]
                 )
                 assert rc == 0, (wf_ref, tgt_args, err)
-                assert (out_d / "final.bin").read_bytes() == expected
+                assert _parse_pulled_views(out_dyn)["final.bin"].read_bytes() == expected
 
         # 3. Warm `work plan` hits cache on upstream stage (never builds symbolic proxy on HIT!)
         #    and traces all the way through `refine_gpu` completely!
@@ -2150,30 +2180,28 @@ def test_cli_r3_single_stage_auto_hits_local_store_at_zero_budget_and_explain_mi
                 mod.scale_gpu.run(File.from_path(src), scale=1)
 
         # 1. Single-stage `--target auto --budget 0.00` hits `local_store` (0 Cloud Run launches,
-        #    1 hardware probe!) and exports to `--out`!
-        out_hit = tmp_path / "out_hit"
+        #    1 hardware probe!) and returns canonical CAS view via `--pull all`!
         probe_calls = 0
-        rc, _, err = _run_cli(
+        rc, out_hit, err = _run_cli(
             [
                 "run", "r3single.gpu_op:scale_gpu", "--platform", str(plat),
                 "--budget", "0.00", "--cas-dir", str(cas_dir),
-                "--input", f"raw={src}", "--param", "scale=1", "--out", str(out_hit),
+                "--input", f"raw={src}", "--param", "scale=1", "--pull", "all",
             ]
         )
         assert rc == 0, err
         assert jobs.starts == []
         assert probe_calls == 1
-        assert (out_hit / "scaled.bin").read_bytes() == b"IMG:x1"
+        assert _parse_pulled_views(out_hit)["scaled.bin"].read_bytes() == b"IMG:x1"
 
         # 2. Changing `scale=2` with `--explain-miss --budget 2.00` emits `[miss ...]` diff on
-        #    stderr, launches Cloud Run ONCE, and hydrates & exports output to `--out`!
-        out_miss = tmp_path / "out_miss"
+        #    stderr, launches Cloud Run ONCE, and hydrates & prints CAS view via `--pull all`!
         probe_calls = 0
-        rc, _, err = _run_cli(
+        rc, out_miss, err = _run_cli(
             [
                 "run", "r3single.gpu_op:scale_gpu", "--platform", str(plat),
                 "--budget", "2.00", "--explain-miss", "--cas-dir", str(cas_dir),
-                "--input", f"raw={src}", "--param", "scale=2", "--out", str(out_miss),
+                "--input", f"raw={src}", "--param", "scale=2", "--pull", "all",
             ]
         )
         assert rc == 0, err
@@ -2181,7 +2209,7 @@ def test_cli_r3_single_stage_auto_hits_local_store_at_zero_budget_and_explain_mi
         assert "scale" in err
         assert jobs.starts == ["cloudrun-l4"]
         assert probe_calls == 1
-        assert (out_miss / "scaled.bin").read_bytes() == b"IMG:x2"
+        assert _parse_pulled_views(out_miss)["scaled.bin"].read_bytes() == b"IMG:x2"
     finally:
         sys.path.remove(str(repo))
         for name in list(sys.modules):

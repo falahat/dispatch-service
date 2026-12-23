@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -21,6 +22,7 @@ from .io import check_manifest_relpath, walk_regular_files
 from .store import (
     LocalStore,
     _entry_target,
+    _replace_path_retry,
     _unlink_force,
     _validate_manifest,
     safe_rmtree,
@@ -408,9 +410,18 @@ class GcsCasClient:
             for rel, fp in walk_regular_files(p)
         ]
         manifest = {"kind": "manifest/v0", "entries": sorted(entries, key=lambda e: str(e["path"]))}
-        _validate_manifest(manifest)
+        validated = _validate_manifest(manifest)
+        payload_bytes = sum(int(e["size"]) for e in validated)
+        file_count = len(validated)
         ref = self.put_bytes(canonical_json(manifest).encode("utf-8"), media_type=_MANIFEST_MT)
-        return ArtifactRef(ref.digest, ref.size_bytes, "manifest", _MANIFEST_MT)
+        return ArtifactRef(
+            ref.digest,
+            ref.size_bytes,
+            "manifest",
+            _MANIFEST_MT,
+            payload_bytes=payload_bytes,
+            file_count=file_count,
+        )
 
     def upload_from_local_store(self, ref: ArtifactRef, local_store: LocalStore) -> ArtifactRef:
         """Ensure `ref` (and manifest child blobs) exist in GCS CAS from `local_store`."""
@@ -436,8 +447,10 @@ class GcsCasClient:
                 )
         return ref
 
-    def download_to_local_store(self, ref: ArtifactRef, local_store: LocalStore) -> ArtifactRef:
-        """Ensure `ref` (and manifest child blobs) exist in `local_store` from GCS CAS."""
+    def download_to_local_store(
+        self, ref: ArtifactRef, local_store: LocalStore, *, max_workers: int = 4
+    ) -> ArtifactRef:
+        """Hydrate `ref` (and missing manifest child blobs in parallel) into `local_store`."""
         if ref.kind == "manifest":
             raw_manifest = (
                 local_store.get_bytes(ref.digest)
@@ -454,16 +467,32 @@ class GcsCasClient:
                     missing.append(ArtifactRef(b_digest, int(item["size"]), "blob"))
             if missing:
                 staging = Path(tempfile.mkdtemp(prefix=".gcs_hyd_", dir=local_store.blobs_dir))
+
+                def _fetch_and_store(idx: int, child_ref: ArtifactRef) -> None:
+                    dl = self.download_blob(child_ref, staging / f"blob_{idx}")
+                    put_ref = local_store.put_file(dl)
+                    if put_ref.digest != child_ref.digest:
+                        raise IntegrityError(
+                            f"Hydrated blob digest mismatch: expected {child_ref.digest}, "
+                            f"got {put_ref.digest}"
+                        )
+                    _unlink_force(dl)
+
                 try:
-                    for idx, child_ref in enumerate(missing):
-                        dl = self.download_blob(child_ref, staging / f"blob_{idx}")
-                        put_ref = local_store.put_file(dl)
-                        if put_ref.digest != child_ref.digest:
-                            raise IntegrityError(
-                                f"Hydrated blob digest mismatch: expected {child_ref.digest}, "
-                                f"got {put_ref.digest}"
-                            )
-                        _unlink_force(dl)
+                    workers = min(max(1, max_workers), len(missing))
+                    if workers == 1:
+                        for idx, child_ref in enumerate(missing):
+                            _fetch_and_store(idx, child_ref)
+                    else:
+                        with ThreadPoolExecutor(
+                            max_workers=workers, thread_name_prefix="work-gcs-pull"
+                        ) as pool:
+                            futs = [
+                                pool.submit(_fetch_and_store, idx, child_ref)
+                                for idx, child_ref in enumerate(missing)
+                            ]
+                            for fut in futs:
+                                fut.result()
                 finally:
                     safe_rmtree(staging)
             if not local_store.has_blob(ref.digest):
@@ -473,7 +502,14 @@ class GcsCasClient:
                         f"Hydrated manifest digest mismatch: expected {ref.digest}, "
                         f"got {m_ref.digest}"
                     )
-            return ref
+            return ArtifactRef(
+                ref.digest,
+                len(raw_manifest),
+                "manifest",
+                _MANIFEST_MT,
+                payload_bytes=sum(int(e["size"]) for e in entries),
+                file_count=len(entries),
+            )
 
         if not local_store.has_blob(ref.digest):
             staging = Path(tempfile.mkdtemp(prefix=".gcs_hyd_", dir=local_store.blobs_dir))
@@ -515,33 +551,69 @@ class GcsCasClient:
                     f"Downloaded GCS blob size mismatch for {ref.digest}: "
                     f"expected {ref.size_bytes}, got {size}"
                 )
-            os.replace(tmp, dest_p)
+            _replace_path_retry(tmp, dest_p)
             return dest_p
         except BaseException:
             _unlink_force(tmp)
             raise
 
-    def download_dir(self, ref: ArtifactRef, dest: Path) -> Path:
+    def download_dir(
+        self,
+        ref: ArtifactRef,
+        dest: Path,
+        *,
+        local_store: LocalStore | None = None,
+        max_workers: int = 4,
+    ) -> Path:
+        if local_store is not None:
+            self.download_to_local_store(ref, local_store, max_workers=max_workers)
+            return local_store.export_output(ref, dest)
         entries = _validate_manifest(json.loads(self.get_bytes(ref.digest).decode("utf-8")))
         dest_p = Path(dest)
         dest_p.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=".gcs_mat_", dir=dest_p.parent))
         try:
-            for item in entries:
-                self.download_blob(
-                    ArtifactRef(str(item["address"]), int(item["size"]), "blob"),
-                    _entry_target(staging, str(item["path"])),
-                )
+            workers = min(max(1, max_workers), max(1, len(entries)))
+            if workers == 1:
+                for item in entries:
+                    self.download_blob(
+                        ArtifactRef(str(item["address"]), int(item["size"]), "blob"),
+                        _entry_target(staging, str(item["path"])),
+                    )
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="work-gcs-dir"
+                ) as pool:
+                    futs = [
+                        pool.submit(
+                            self.download_blob,
+                            ArtifactRef(str(item["address"]), int(item["size"]), "blob"),
+                            _entry_target(staging, str(item["path"])),
+                        )
+                        for item in entries
+                    ]
+                    for fut in futs:
+                        fut.result()
             safe_rmtree(dest_p)
-            os.replace(staging, dest_p)
+            _replace_path_retry(staging, dest_p)
             return dest_p
         except BaseException:
             safe_rmtree(staging)
             raise
 
-    def export_output(self, ref: ArtifactRef, dest: Path) -> Path:
+    def export_output(
+        self,
+        ref: ArtifactRef,
+        dest: Path,
+        *,
+        local_store: LocalStore | None = None,
+        max_workers: int = 4,
+    ) -> Path:
+        if local_store is not None:
+            self.download_to_local_store(ref, local_store, max_workers=max_workers)
+            return local_store.export_output(ref, dest)
         if ref.kind == "manifest":
-            return self.download_dir(ref, dest)
+            return self.download_dir(ref, dest, max_workers=max_workers)
         return self.download_blob(ref, dest)
 
     def ac_get(

@@ -852,7 +852,7 @@ def probe_local_then_gcs_cache(
                 stage.return_type,
                 gcs_rec.outputs,
                 gcs_rec.meta,
-                store=GcsReadMaterializer(cr_ex.cas_client),
+                store=GcsReadMaterializer(cr_ex.cas_client, local_store=local_store),
             ),
         )
         return LocalOrGcsProbe(gcs_rec, val, "gcs", ak, eff_dirty, comps)
@@ -975,7 +975,7 @@ def probe_cloud_targets_cache(
                     stage.return_type,
                     alt_rec.outputs,
                     alt_rec.meta,
-                    store=GcsReadMaterializer(alt_ex.cas_client),
+                    store=GcsReadMaterializer(alt_ex.cas_client, local_store=local_store),
                 ),
             )
             return CloudCacheProbe(
@@ -1043,6 +1043,7 @@ def probe_alt_cloud_cache(
     ak: str,
     *,
     is_dirty: bool,
+    local_store: LocalStore | None = None,
 ) -> tuple[ActionRecord, R] | None:
     """Shared post-selection alternate-target GCS AC probe returning `(rec, reconstructed_val)`."""
     alt_rec = cr_ex.lookup_gcs_ac(ak, is_dirty=is_dirty)
@@ -1054,7 +1055,7 @@ def probe_alt_cloud_cache(
             stage.return_type,
             alt_rec.outputs,
             alt_rec.meta,
-            store=GcsReadMaterializer(cr_ex.cas_client),
+            store=GcsReadMaterializer(cr_ex.cas_client, local_store=local_store),
         ),
     )
     return alt_rec, alt_val
@@ -1566,7 +1567,11 @@ class DryRunPlanExecutor:
                 alt_cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
                 if (
                     alt_hit := probe_alt_cloud_cache(
-                        alt_cr_ex, stage, probed_ak, is_dirty=probed_dirty
+                        alt_cr_ex,
+                        stage,
+                        probed_ak,
+                        is_dirty=probed_dirty,
+                        local_store=self.local_store,
                     )
                 ) is not None:
                     alt_rec, alt_val = alt_hit

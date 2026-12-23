@@ -20,6 +20,7 @@ from typing import (
     Any,
     Literal,
     TextIO,
+    TypeVar,
     Union,
     get_args,
     get_origin,
@@ -37,6 +38,7 @@ from .stage import (
     _decode_dc,
     _decode_seq,
     _safe_hints,
+    _unwrap_opt,
     collect_output_handles,
     serialize_stage_output,
     use_executor,
@@ -45,6 +47,7 @@ from .store import (
     LocalStore,
     _entry_target,
     _write_atomic_bytes,
+    manifest_payload_stats,
     safe_rmtree,
 )
 from .types import (
@@ -55,22 +58,32 @@ from .types import (
     IntegrityError,
     ModelRef,
     StageRunRecord,
+    format_bytes,
     validate_filename,
 )
 
 __all__ = [
     "GcsReadMaterializer",
     "OutputArtifact",
+    "PullSpec",
     "RunResult",
     "RunSpec",
+    "build_run_manifest_record",
     "decode_spec_value",
     "encode_call_kwargs",
     "encode_spec_value",
+    "enrich_output_artifact",
     "execute_run_spec",
+    "format_output_manifest",
+    "parse_pull_spec",
+    "resolve_pull_slots",
     "spec_roundtrip_matches",
+    "validate_static_pull_spec",
     "validate_target_ref",
 ]
 
+_T = TypeVar("_T")
+PullSpec = tuple[str, ...] | Literal["all"] | None
 _ZERO = Decimal("0.00")
 _WIRE_TYPE_KEY = "__work_type__"
 _TARGET_REF_RE = re.compile(
@@ -97,18 +110,29 @@ def validate_target_ref(target_ref: str) -> tuple[str, str]:
 
 
 class GcsReadMaterializer:
-    """Read-only `File`/`Dir` materializer backed by a `GcsCasClient`."""
+    """Read-only `File`/`Dir` materializer backed by `GcsCasClient` + optional `LocalStore`."""
 
-    def __init__(self, cas_client: GcsCasClient) -> None:
+    def __init__(
+        self, cas_client: GcsCasClient, *, local_store: LocalStore | None = None
+    ) -> None:
         self._cas = cas_client
+        self._local_store = local_store
 
     def get_bytes(self, digest: str) -> bytes:
+        if self._local_store is not None and self._local_store.has_blob(digest):
+            return self._local_store.get_bytes(digest)
         return self._cas.get_bytes(digest)
 
     def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path:
+        if self._local_store is not None:
+            self._cas.download_to_local_store(ref, self._local_store)
+            return self._local_store.materialize_blob(ref, dest)
         return self._cas.download_blob(ref, dest)
 
     def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path:
+        if self._local_store is not None:
+            self._cas.download_to_local_store(ref, self._local_store)
+            return self._local_store.materialize_dir(ref, dest)
         return self._cas.download_dir(ref, dest)
 
 
@@ -925,6 +949,166 @@ class RunResult:
         )
 
 
+def parse_pull_spec(raw_values: Sequence[str] | None) -> PullSpec:
+    """Parse repeatable/comma-separated `--pull` / `--slot` options into slots or `'all'`."""
+    if not raw_values:
+        return None
+    parsed: list[str] = []
+    seen: set[str] = set()
+    has_all = False
+    for raw in raw_values:
+        if not raw or not raw.strip():
+            raise ValueError("Pull slot specification must be non-empty")
+        for part in raw.split(","):
+            slot = part.strip()
+            if not slot:
+                raise ValueError(f"Empty slot name in pull specification: {raw!r}")
+            if slot == "all":
+                has_all = True
+                continue
+            _validate_slot(slot)
+            if slot not in seen:
+                seen.add(slot)
+                parsed.append(slot)
+    if has_all:
+        if parsed:
+            raise ValueError("Cannot combine 'all' with explicit slot names in --pull")
+        return "all"
+    if not parsed:
+        raise ValueError("Pull slot specification must be non-empty")
+    return tuple(parsed)
+
+
+def resolve_pull_slots(
+    items: Sequence[tuple[str, _T]],
+    *,
+    pull_slots: PullSpec,
+) -> list[tuple[str, _T]]:
+    """Select requested slots (`None` -> empty, `'all'` -> all, else fail-loud exact match)."""
+    if pull_slots is None:
+        return []
+    if pull_slots == "all":
+        return list(items)
+    available = {slot for slot, _ in items}
+    requested = set(pull_slots)
+    if unknown := sorted(requested - available):
+        avail_s = ", ".join(sorted(available)) or "<none>"
+        raise ValueError(f"Unknown output slot(s): {', '.join(unknown)} (available: {avail_s})")
+    return [(slot, val) for slot, val in items if slot in requested]
+
+
+def validate_static_pull_spec(target: Any, *, pull_slots: PullSpec) -> None:
+    """Fail fast at $0 if a flat dataclass return type lacks requested `--pull` slots."""
+    if not isinstance(pull_slots, tuple):
+        return
+    fn = target.fn if isinstance(target, Stage | Workflow) else target
+    if not callable(fn):
+        return
+    ret = _unwrap_opt(_safe_hints(fn).get("return", Any))
+    if not (isinstance(ret, type) and dataclasses.is_dataclass(ret)):
+        return
+    hints = _safe_hints(ret)
+    handle_slots: list[str] = []
+    for f in dataclasses.fields(ret):
+        ft = _unwrap_opt(hints.get(f.name, Any))
+        origin = get_origin(ft) or ft
+        if origin in (File, Dir):
+            handle_slots.append(f.name)
+            continue
+        if (
+            ft in (Any, object)
+            or origin in (list, tuple, Sequence, dict, Mapping)
+            or (isinstance(ft, type) and dataclasses.is_dataclass(ft))
+            or bool(get_args(ft))
+        ):
+            return
+    if unknown := sorted(set(pull_slots) - set(handle_slots)):
+        avail_s = ", ".join(sorted(handle_slots)) or "<none>"
+        raise ValueError(
+            f"Unknown output slot(s) for {ret.__name__}: "
+            f"{', '.join(unknown)} (available: {avail_s})"
+        )
+
+
+def enrich_output_artifact(
+    item: OutputArtifact, get_bytes: Callable[[str], bytes]
+) -> OutputArtifact:
+    """Populate missing `payload_bytes`/`file_count` on legacy manifest `OutputArtifact`s."""
+    if item.ref.kind != "manifest" or (
+        item.ref.payload_bytes is not None and item.ref.file_count is not None
+    ):
+        return item
+    pb, fc = manifest_payload_stats(get_bytes(item.ref.digest))
+    return OutputArtifact(
+        slot=item.slot,
+        filename=item.filename,
+        ref=dataclasses.replace(item.ref, payload_bytes=pb, file_count=fc),
+    )
+
+
+def format_output_manifest(
+    run_id: str, outputs: Sequence[OutputArtifact], *, header: str = ""
+) -> str:
+    """Render a compact output manifest table (`run_id`, slot, digest, payload bytes, files)."""
+    lines: list[str] = []
+    if header:
+        lines.append(header)
+    lines.append(f"run_id: {run_id}")
+    if not outputs:
+        lines.append("  (no artifact outputs)")
+        return "\n".join(lines) + "\n"
+    total_bytes = sum(item.ref.effective_payload_bytes for item in outputs)
+    total_files = sum(
+        item.ref.file_count if item.ref.file_count is not None else 1 for item in outputs
+    )
+    for item in outputs:
+        fc = item.ref.file_count
+        fc_s = f"{fc} file{'s' if fc != 1 else ''}" if fc is not None else "? files"
+        lines.append(
+            f"  {item.slot:<24} {item.ref.digest[:19]}...  "
+            f"{format_bytes(item.ref.effective_payload_bytes):>10}  ({fc_s})"
+        )
+    lines.append(
+        f"Total: {len(outputs)} slot(s), {format_bytes(total_bytes)}, {total_files} file(s)"
+    )
+    lines.append(f"Pull with: work pull {run_id} --slot <slot>")
+    return "\n".join(lines) + "\n"
+
+
+def build_run_manifest_record(
+    *,
+    run_id: str,
+    target_name: str,
+    outputs: Sequence[OutputArtifact],
+    slot_targets: Mapping[str, str] | None = None,
+    bucket: str = "",
+    cas_prefix: str = "",
+    project: str = "",
+    result_object: str = "",
+    cached: bool = False,
+) -> dict[str, Any]:
+    """Build local CAS run manifest record persisted for `work pull <run_id>`."""
+    out_entries: list[dict[str, Any]] = []
+    for item in outputs:
+        entry = item.to_dict()
+        if slot_targets is not None and item.slot in slot_targets:
+            entry["target"] = slot_targets[item.slot]
+        else:
+            entry["target"] = target_name
+        out_entries.append(entry)
+    return {
+        "kind": "work_run_manifest/v0",
+        "run_id": run_id,
+        "target": target_name,
+        "bucket": bucket,
+        "cas_prefix": cas_prefix,
+        "project": project,
+        "result_object": result_object,
+        "cached": cached,
+        "outputs": out_entries,
+    }
+
+
 def _load_target_from_ref(target_ref: str) -> Stage[Any, Any] | Workflow[Any, Any]:
     mod_name, attr = validate_target_ref(target_ref)
     obj = getattr(importlib.import_module(mod_name), attr)
@@ -936,6 +1120,8 @@ def _load_target_from_ref(target_ref: str) -> Stage[Any, Any] | Workflow[Any, An
 def _evict_modules_under(root: Path, root_pkg: str = "") -> None:
     resolved = root.resolve()
     for name, mod in list(sys.modules.items()):
+        if name == "work" or name.startswith("work."):
+            continue
         if root_pkg and (name == root_pkg or name.startswith(f"{root_pkg}.")):
             del sys.modules[name]
             continue
@@ -1067,17 +1253,20 @@ def execute_run_spec(
                 )
 
             out_artifacts = tuple(
-                OutputArtifact(
-                    slot=slot,
-                    filename=h.filename,
-                    ref=(
-                        h.ref
-                        or (
-                            store.put_file(h.path)
-                            if isinstance(h, File)
-                            else store.put_dir(h.path)
-                        )
+                enrich_output_artifact(
+                    OutputArtifact(
+                        slot=slot,
+                        filename=h.filename,
+                        ref=(
+                            h.ref
+                            or (
+                                store.put_file(h.path)
+                                if isinstance(h, File)
+                                else store.put_dir(h.path)
+                            )
+                        ),
                     ),
+                    store.get_bytes,
                 )
                 for slot, h in collect_output_handles(raw_out)
             )

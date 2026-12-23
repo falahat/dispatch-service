@@ -132,6 +132,22 @@ def _mirror_file_write_once(src: Path, target: Path) -> bool:
         raise
 
 
+def _replace_path_retry(
+    src: Path, dst: Path, *, max_attempts: int = 5, base_delay_s: float = 0.05
+) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows `PermissionError`."""
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= max_attempts - 1:
+                raise
+            time.sleep(min(0.8, base_delay_s * (2**attempt)))
+
+
 def _write_atomic_bytes(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
@@ -180,6 +196,12 @@ def _validate_manifest(raw: Any) -> list[dict[str, Any]]:
     return list(raw["entries"])
 
 
+def manifest_payload_stats(raw_manifest: bytes) -> tuple[int, int]:
+    """Return `(payload_bytes, file_count)` from a validated `manifest/v0` JSON blob."""
+    entries = _validate_manifest(json.loads(raw_manifest.decode("utf-8")))
+    return sum(int(e["size"]) for e in entries), len(entries)
+
+
 class Store(Protocol):
     def put_bytes(self, data: bytes, *, media_type: str = _OCTET) -> ArtifactRef: ...
     def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef: ...
@@ -190,6 +212,7 @@ class Store(Protocol):
     def get_bytes(self, digest: str) -> bytes: ...
     def materialize_blob(self, ref: ArtifactRef, dest: Path) -> Path: ...
     def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path: ...
+    def materialize_view(self, ref: ArtifactRef) -> Path: ...
     def export_output(self, ref: ArtifactRef, dest: Path) -> Path: ...
     def ac_get(self, action_key: str, *, dirty: bool = False) -> ActionRecord | None: ...
     def ac_put(
@@ -205,6 +228,8 @@ class Store(Protocol):
     def ref_rm(self, uri: str) -> bool: ...
     def record_invocation(self, job_id: str, invocation: Mapping[str, Any]) -> None: ...
     def get_invocation(self, job_id: str) -> dict[str, Any] | None: ...
+    def record_run(self, run_id: str, manifest: Mapping[str, Any]) -> None: ...
+    def get_run(self, run_id: str) -> dict[str, Any] | None: ...
     def record_stage_run(self, record: StageRunRecord) -> bool: ...
     def record_stage_runs(self, records: Sequence[StageRunRecord]) -> int: ...
     def query_stage_runs(
@@ -230,6 +255,8 @@ _SCHEMA = (
     "media_type TEXT NOT NULL DEFAULT '', updated_ts INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS invocations (job_id TEXT PRIMARY KEY,"
     "invocation_json TEXT NOT NULL, created_ts INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY,"
+    "manifest_json TEXT NOT NULL, created_ts INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS stage_runs ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "run_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,"
@@ -430,6 +457,18 @@ class _SqliteAcIndex:
         rows = self._rows("SELECT invocation_json FROM invocations WHERE job_id=?", (job_id,))
         return dict(json.loads(str(rows[0][0]))) if rows else None
 
+    def record_run(self, run_id: str, manifest: Mapping[str, Any]) -> None:
+        self._run(
+            "INSERT INTO runs (run_id,manifest_json,created_ts) VALUES (?,?,?) "
+            "ON CONFLICT(run_id) DO UPDATE SET manifest_json=excluded.manifest_json,"
+            "created_ts=excluded.created_ts",
+            (run_id, canonical_json(dict(manifest)), int(time.time() * 1000)),
+        )
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        rows = self._rows("SELECT manifest_json FROM runs WHERE run_id=?", (run_id,))
+        return dict(json.loads(str(rows[0][0]))) if rows else None
+
     def record_stage_run(self, record: StageRunRecord) -> bool:
         return self._run(_STAGE_RUN_INSERT_SQL, _stage_run_params(record)) > 0
 
@@ -490,9 +529,18 @@ class _IndexedStoreMixin:
 
     def put_manifest(self, entries: Sequence[dict[str, Any]]) -> ArtifactRef:
         manifest = {"kind": "manifest/v0", "entries": sorted(entries, key=lambda e: str(e["path"]))}
-        _validate_manifest(manifest)
+        validated = _validate_manifest(manifest)
+        payload_bytes = sum(int(e["size"]) for e in validated)
+        file_count = len(validated)
         ref = self.put_bytes(canonical_json(manifest).encode("utf-8"), media_type=_MANIFEST_MT)
-        return ArtifactRef(ref.digest, ref.size_bytes, "manifest", _MANIFEST_MT)
+        return ArtifactRef(
+            ref.digest,
+            ref.size_bytes,
+            "manifest",
+            _MANIFEST_MT,
+            payload_bytes=payload_bytes,
+            file_count=file_count,
+        )
 
     def ac_get_history(self, op: str, *, limit: int = 2) -> list[tuple[str, dict[str, Any]]]:
         return self._index.ac_history(op, limit=limit)
@@ -505,6 +553,12 @@ class _IndexedStoreMixin:
 
     def get_invocation(self, job_id: str) -> dict[str, Any] | None:
         return self._index.get_invocation(job_id)
+
+    def record_run(self, run_id: str, manifest: Mapping[str, Any]) -> None:
+        self._index.record_run(run_id, manifest)
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        return self._index.get_run(run_id)
 
     def ref_put(self, uri: str, digest: str, *, media_type: str = "") -> dict[str, Any]:
         return self._index.ref_put(uri, digest, media_type)
@@ -751,7 +805,7 @@ class LocalStore(_IndexedStoreMixin):
                 else:
                     self.materialize_blob(bref, target)
             safe_rmtree(dest_path)
-            os.replace(staging, dest_path)
+            _replace_path_retry(staging, dest_path)
         except BaseException:
             safe_rmtree(staging)
             raise
@@ -759,6 +813,61 @@ class LocalStore(_IndexedStoreMixin):
 
     def materialize_dir(self, ref: ArtifactRef, dest: Path) -> Path:
         return self._extract_manifest(ref, dest, copy_only=False)
+
+    def view_path(self, ref: ArtifactRef) -> Path:
+        """Return canonical read-only CAS view path, materializing hardlinked directory views."""
+        return self.materialize_view(ref)
+
+    def materialize_view(self, ref: ArtifactRef) -> Path:
+        """Return canonical zero-copy read-only view inside `<cas_dir>/views/<digest_hex>`."""
+        if ref.kind == "blob":
+            src = self._require_blob(ref.digest)
+            if sha256_file(src) != ref.digest:
+                raise IntegrityError(f"Local CAS blob corrupted for {ref.digest}")
+            return src
+        digest_hex = validate_digest(ref.digest)
+        views_dir = self.cas_dir / "views"
+        target_dir = views_dir / digest_hex
+        if target_dir.is_dir():
+            return target_dir
+        entries = _validate_manifest(json.loads(self.get_bytes(ref.digest).decode("utf-8")))
+        views_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".view_{digest_hex[:12]}_", dir=views_dir))
+        linked_sources: list[Path] = []
+        try:
+            for e in entries:
+                bref = ArtifactRef(e["address"], e["size"], "blob")
+                src_blob = self._require_blob(bref.digest)
+                if sha256_file(src_blob) != bref.digest:
+                    raise IntegrityError(f"Local CAS blob corrupted for {bref.digest}")
+                dst_file = _entry_target(staging, e["path"])
+                if safe_link_or_copy(src_blob, dst_file):
+                    linked_sources.append(src_blob)
+                else:
+                    os.chmod(dst_file, 0o444)
+            if target_dir.is_dir():
+                safe_rmtree(staging)
+                for src_blob in linked_sources:
+                    os.chmod(src_blob, 0o444)
+                return target_dir
+            try:
+                _replace_path_retry(staging, target_dir)
+            except OSError:
+                if target_dir.is_dir():
+                    safe_rmtree(staging)
+                    for src_blob in linked_sources:
+                        os.chmod(src_blob, 0o444)
+                    return target_dir
+                raise
+            return target_dir
+        except BaseException:
+            safe_rmtree(staging)
+            for src_blob in linked_sources:
+                try:
+                    os.chmod(src_blob, 0o444)
+                except OSError:
+                    pass
+            raise
 
     def export_output(self, ref: ArtifactRef, dest: Path) -> Path:
         if ref.kind == "blob":

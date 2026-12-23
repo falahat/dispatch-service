@@ -74,7 +74,14 @@ class StageEstimate:
     ) -> StageEstimate:
         wall_s = max(0.0, float(record.provenance.wall_s))
         out_bytes = sum(
-            max(0, int(e.get("size", 0))) for e in record.outputs.values() if isinstance(e, Mapping)
+            max(
+                0,
+                int(e["payload_bytes"])
+                if (e.get("kind") == "manifest" and e.get("payload_bytes") is not None)
+                else int(e.get("size", 0)),
+            )
+            for e in record.outputs.values()
+            if isinstance(e, Mapping)
         )
         usd = (
             cost_usd_per_hour * Decimal(str(wall_s)) / Decimal(3600)

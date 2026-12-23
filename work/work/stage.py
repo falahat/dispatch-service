@@ -287,6 +287,11 @@ def _persist_handle(
     }
     if include_mt:
         desc["media_type"] = ref.media_type
+    if not is_file:
+        if ref.payload_bytes is not None:
+            desc["payload_bytes"] = ref.payload_bytes
+        if ref.file_count is not None:
+            desc["file_count"] = ref.file_count
     return desc
 
 
@@ -935,9 +940,13 @@ def reconstruct_stage_output(
         entry = outputs[slot]
         raw_k = str(entry.get("kind", "manifest" if origin is Dir else "blob"))
         kind: ArtifactKind = "manifest" if raw_k == "manifest" else "blob"
+        raw_pb = entry.get("payload_bytes") if kind == "manifest" else None
+        raw_fc = entry.get("file_count") if kind == "manifest" else None
         ref = ArtifactRef(
             str(entry["address"]), int(entry.get("size", 0)), kind,
             str(entry.get("media_type", "application/octet-stream")),
+            payload_bytes=int(raw_pb) if raw_pb is not None else None,
+            file_count=int(raw_fc) if raw_fc is not None else None,
         )
         raw_m = desc.get("meta")
         tm = None if (raw_m is None or meta_t is type(None)) else _coerce_value(meta_t, raw_m)

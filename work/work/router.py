@@ -134,6 +134,7 @@ class AutoRoutingExecutor:
         self._cloudrun_factory = cloudrun_executor_factory
         self._cloudrun_executors: dict[str, CloudRunPushExecutor] = {}
         self._ref_sources: dict[str, GcsCasClient] = {}
+        self._ref_target_names: dict[str, str] = {}
         self.routed_stages: list[StageRouteRecord] = []
         self.checked_stage_count: int = 0
         self.last_provenance: Provenance | None = None
@@ -171,10 +172,17 @@ class AutoRoutingExecutor:
         self._cloudrun_executors[cr_target.name] = cr_ex
         return cr_ex
 
-    def _register_output_refs(self, value: Any, cas_client: GcsCasClient) -> None:
+    def _register_output_refs(
+        self, value: Any, cas_client: GcsCasClient, target_name: str = ""
+    ) -> None:
         for handle in iter_handles(value):
             if handle.ref is not None:
                 self._ref_sources[handle.ref.digest] = cas_client
+                if target_name:
+                    self._ref_target_names[handle.ref.digest] = target_name
+
+    def ref_source_target(self, digest: str) -> str | None:
+        return self._ref_target_names.get(digest)
 
     def _find_remote_source(self, digest: str) -> GcsCasClient:
         if (src := self._ref_sources.get(digest)) is not None:
@@ -269,7 +277,9 @@ class AutoRoutingExecutor:
         prov = dataclasses.replace(probe.hit.record.provenance, cached=True)
         probe.hit.executor.last_provenance = prov
         if probe.hit.source == "gcs":
-            self._register_output_refs(probe.hit.value, probe.hit.executor.cas_client)
+            self._register_output_refs(
+                probe.hit.value, probe.hit.executor.cas_client, probe.hit.executor.target.name
+            )
         self.last_provenance = prov
         return probe.hit.value
 
@@ -368,7 +378,9 @@ class AutoRoutingExecutor:
             prov = dataclasses.replace(hit.record.provenance, cached=True)
             hit.executor.last_provenance = prov
             if hit.source == "gcs":
-                self._register_output_refs(hit.value, hit.executor.cas_client)
+                self._register_output_refs(
+                    hit.value, hit.executor.cas_client, hit.executor.target.name
+                )
             self.last_provenance = prov
             record_stage_cache_hit(
                 self.local_store,
@@ -396,13 +408,17 @@ class AutoRoutingExecutor:
         )
         if chosen.node not in probe.probed_nodes:
             alt_hit = probe_alt_cloud_cache(
-                cr_ex, stage, probe.action_key, is_dirty=probe.is_dirty
+                cr_ex,
+                stage,
+                probe.action_key,
+                is_dirty=probe.is_dirty,
+                local_store=self.local_store,
             )
             if alt_hit is not None:
                 alt_rec, val = alt_hit
                 prov = dataclasses.replace(alt_rec.provenance, cached=True)
                 cr_ex.last_provenance = prov
-                self._register_output_refs(val, cr_ex.cas_client)
+                self._register_output_refs(val, cr_ex.cas_client, cr_ex.target.name)
                 self.last_provenance = prov
                 record_stage_cache_hit(
                     self.local_store,
@@ -447,10 +463,10 @@ class AutoRoutingExecutor:
                 stage.return_type,
                 outcome.result.stage_outputs,
                 outcome.result.stage_meta,
-                store=GcsReadMaterializer(cr_ex.cas_client),
+                store=GcsReadMaterializer(cr_ex.cas_client, local_store=self.local_store),
             ),
         )
-        self._register_output_refs(val, cr_ex.cas_client)
+        self._register_output_refs(val, cr_ex.cas_client, cr_ex.target.name)
         prov = cr_ex.last_provenance or Provenance(
             outcome.run_id,
             stage.op,

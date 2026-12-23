@@ -34,7 +34,7 @@ from .planner import (
     record_stage_cache_hit,
 )
 from .stage import Stage, Workflow, collect_output_handles, reconstruct_stage_output
-from .store import LocalStore, Store, _entry_target
+from .store import LocalStore, Store
 from .types import (
     BudgetExceededError,
     CacheHit,
@@ -44,13 +44,20 @@ from .types import (
     Resources,
     StageRunRecord,
     SubmittedJob,
+    validate_filename,
 )
 from .wire import (
     GcsReadMaterializer,
     OutputArtifact,
+    PullSpec,
     RunResult,
     RunSpec,
+    _validate_slot,
+    build_run_manifest_record,
     encode_call_kwargs,
+    enrich_output_artifact,
+    resolve_pull_slots,
+    validate_static_pull_spec,
     validate_target_ref,
 )
 
@@ -192,8 +199,8 @@ class CloudRunRunOutcome:
     cached: bool
     task_timeout_s: int
     result: RunResult
-    exported_paths: tuple[Path, ...] = ()
     wall_s: float = 0.0
+    pulled_views: tuple[tuple[str, Path], ...] = ()
 
 
 def parse_telemetry_run(
@@ -356,19 +363,50 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 stage.return_type,
                 rec.outputs,
                 rec.meta,
-                store=GcsReadMaterializer(self.cas_client),
+                store=GcsReadMaterializer(self.cas_client, local_store=self.local_store),
             ),
         )
 
-    def _export_result_outputs(self, result: RunResult, out_dir: Path) -> tuple[Path, ...]:
-        dest_root = Path(out_dir).resolve()
-        dest_root.mkdir(parents=True, exist_ok=True)
-        return tuple(
-            self.cas_client.export_output(
-                item.ref,
-                _entry_target(dest_root, item.filename if item.ref.kind == "blob" else item.slot),
-            )
-            for item in result.outputs
+    def _hydrate_selected_outputs(
+        self,
+        result: RunResult,
+        *,
+        pull_slots: PullSpec,
+    ) -> tuple[tuple[str, Path], ...]:
+        """Hydrate selected outputs strictly CAS-to-CAS and materialize zero-copy CAS views."""
+        selected = resolve_pull_slots(
+            [(item.slot, item) for item in result.outputs],
+            pull_slots=pull_slots,
+        )
+        if not selected:
+            return ()
+        if self.local_store is None:
+            raise ValueError("pull_slots requires CloudRunPushExecutor(local_store=...)")
+        views: list[tuple[str, Path]] = []
+        for slot, item in selected:
+            _validate_slot(slot)
+            validate_filename(item.filename)
+            self.cas_client.download_to_local_store(item.ref, self.local_store)
+            views.append((slot, self.local_store.materialize_view(item.ref)))
+        return tuple(views)
+
+    def _record_local_run(
+        self, result: RunResult, *, result_object: str, cached: bool
+    ) -> None:
+        if self.local_store is None:
+            return
+        self.local_store.record_run(
+            result.run_id,
+            build_run_manifest_record(
+                run_id=result.run_id,
+                target_name=self.target.name,
+                outputs=result.outputs,
+                bucket=self.target.bucket,
+                cas_prefix=self.target.cas_prefix,
+                project=self.target.project,
+                result_object=result_object,
+                cached=cached,
+            ),
         )
 
     def _publish_telemetry(
@@ -565,7 +603,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         target_obj: Stage[Any, Any] | Workflow[Any, Any],
         call_kwargs: Mapping[str, Any],
         *,
-        out_dir: Path | None = None,
+        pull_slots: PullSpec = None,
         budget_usd: Decimal | None = None,
         cost_estimate_usd: Decimal | None = None,
         cancel_event: threading.Event | None = None,
@@ -575,6 +613,9 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
     ) -> CloudRunRunOutcome:
         """Push a `@stage` or `@workflow` directly to Cloud Run Jobs with fail-closed timeout."""
         validate_target_ref(target_ref)
+        validate_static_pull_spec(target_obj, pull_slots=pull_slots)
+        if pull_slots is not None and self.local_store is None:
+            raise ValueError("pull_slots requires CloudRunPushExecutor(local_store=...)")
         if budget_usd is not None and (
             budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO
         ):
@@ -603,7 +644,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 self.last_provenance = prov
                 val = reconstruct_stage_output(
                     target_obj.return_type, rec.outputs, rec.meta,
-                    store=GcsReadMaterializer(self.cas_client),
+                    store=GcsReadMaterializer(self.cas_client, local_store=self.local_store),
                 )
                 record_stage_cache_hit(
                     self.local_store,
@@ -614,17 +655,22 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                     is_dirty=is_dirty,
                     head_sha=head_sha,
                 )
+                hit_run_id = f"hit_{uuid.uuid4().hex[:16]}"
                 hit_res = RunResult(
-                    run_id="cache-hit", status="succeeded",
+                    run_id=hit_run_id, status="succeeded",
                     outputs=tuple(
-                        OutputArtifact(slot=s, filename=h.filename, ref=h.ref)
+                        enrich_output_artifact(
+                            OutputArtifact(slot=s, filename=h.filename, ref=h.ref),
+                            self.cas_client.get_bytes,
+                        )
                         for s, h in collect_output_handles(val) if h.ref is not None
                     ),
                     stage_outputs=rec.outputs, stage_meta=rec.meta, provenance=prov.to_dict(),
                 )
-                exported = self._export_result_outputs(hit_res, out_dir) if out_dir else ()
+                self._record_local_run(hit_res, result_object="", cached=True)
+                views = self._hydrate_selected_outputs(hit_res, pull_slots=pull_slots)
                 return CloudRunRunOutcome(
-                    "cache-hit", self.target.name, "", True, 0, hit_res, exported, 0.0
+                    hit_run_id, self.target.name, "", True, 0, hit_res, 0.0, views
                 )
 
         # Estimate & validate target outside lock so dry-run trace / I/O never holds budget lock.
@@ -782,10 +828,11 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             telemetry_published = True
             if run_res.provenance:
                 self.last_provenance = Provenance.from_dict(run_res.provenance)
-            exported = self._export_result_outputs(run_res, out_dir) if out_dir is not None else ()
+            self._record_local_run(run_res, result_object=result_obj, cached=False)
+            views = self._hydrate_selected_outputs(run_res, pull_slots=pull_slots)
             return CloudRunRunOutcome(
                 run_id, self.target.name, exec_name, False,
-                task_timeout_s, run_res, exported, wall_s,
+                task_timeout_s, run_res, wall_s, views,
             )
         finally:
             if started and not confirmed_terminal:
@@ -840,7 +887,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             R,
             reconstruct_stage_output(
                 stage.return_type, outcome.result.stage_outputs, outcome.result.stage_meta,
-                store=GcsReadMaterializer(self.cas_client),
+                store=GcsReadMaterializer(self.cas_client, local_store=self.local_store),
             ),
         )
 
@@ -860,7 +907,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             R,
             reconstruct_stage_output(
                 stage.return_type, outcome.result.stage_outputs, outcome.result.stage_meta,
-                store=GcsReadMaterializer(self.cas_client),
+                store=GcsReadMaterializer(self.cas_client, local_store=self.local_store),
             ),
         )
         prov = self.last_provenance or Provenance(

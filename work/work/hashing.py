@@ -21,7 +21,7 @@ from typing import Any
 from .io import walk_regular_files
 
 _NON_OP_CHAR_RE = re.compile(r"[^a-z0-9_]+")
-_OP_VALID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_OP_VALID_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z")
 
 
 def sha256_bytes(data: bytes) -> str:

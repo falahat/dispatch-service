@@ -27,8 +27,8 @@ from .types import ActionRecord, ArtifactRef, CasMissError, IntegrityError, vali
 _OCTET = "application/octet-stream"
 _MANIFEST_MT = "application/vnd.dispatch.manifest+json"
 _MAX_MANIFEST_ENTRIES = 65536
-_REF_URI_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$")
-_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_REF_URI_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}\Z")
+_IDENT_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,64}\Z")
 _O_WRITE_ONCE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 
 

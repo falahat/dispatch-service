@@ -76,7 +76,10 @@ def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
 
 _GS_URI_RE = re.compile(r"gs://\S+", re.IGNORECASE)
 _NO_SUCH_OBJ_PATH_RE = re.compile(r"(?<=No such object:\s)\S+", re.IGNORECASE)
-_GS_OBJECT_DNE_RE = re.compile(r"gs://[^/\s]+/\S+\s+does not exist\b", re.IGNORECASE)
+_GS_OBJECT_DNE_RE = re.compile(
+    r"gs://[^/\s]+/\S+\s+(?:does not exist\b|not found(?:\s*:\s*404\b\.?|\b(?!\s*:\s*\d)))",
+    re.IGNORECASE,
+)
 _GCS_INFRA_ERR_RE = re.compile(
     r"\b(bucket|project|account|credentials?|distribution|python\d*"
     r"|command not found|executable)\b"

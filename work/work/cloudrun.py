@@ -43,7 +43,7 @@ from .gcs import (
 from .hashing import compute_action_key, sha256_bytes, sha256_file, stage_code_digest
 from .io import check_manifest_relpath
 from .models import ModelLockEntry, hash_manifest_dir, load_models_lock, resolve_model_ref
-from .overlay import extract_dirty_overlay, pack_git_dirty_bundle
+from .overlay import extract_dirty_overlay, pack_git_dirty_bundle, resolve_git_toplevel
 from .stage import (
     Stage,
     Workflow,
@@ -107,6 +107,7 @@ _TARGET_REF_RE = re.compile(
 )
 _ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _ENV_SAFE_RE = re.compile(r"\A[A-Za-z0-9_./:-]+\Z")
+_SLOT_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _EXEC_TERMINAL_RE = re.compile(
     r"(already (?:completed|finished|cancelled|succeeded|failed)"
     r"|cannot be cancelled"
@@ -482,22 +483,59 @@ class RunSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunSpec:
+        if not isinstance(data, Mapping):
+            raise IntegrityError(f"RunSpec must be a mapping, got {type(data).__name__}")
         if data.get("kind") != "work_run_spec/v0":
             raise IntegrityError(f"Unsupported RunSpec kind: {data.get('kind')!r}")
+        inputs_raw = data.get("inputs", {})
+        params_raw = data.get("params", {})
+        if not isinstance(inputs_raw, Mapping):
+            raise IntegrityError(
+                f"RunSpec.inputs must be a mapping, got {type(inputs_raw).__name__}"
+            )
+        if not isinstance(params_raw, Mapping):
+            raise IntegrityError(
+                f"RunSpec.params must be a mapping, got {type(params_raw).__name__}"
+            )
+        dirty_raw = data.get("dirty", False)
+        if not isinstance(dirty_raw, bool):
+            raise IntegrityError(f"RunSpec.dirty must be a bool, got {dirty_raw!r}")
         b_raw = data.get("dirty_bundle_ref")
+        if b_raw is not None and not isinstance(b_raw, Mapping):
+            raise IntegrityError(
+                f"RunSpec.dirty_bundle_ref must be a mapping or null, got {type(b_raw).__name__}"
+            )
+        del_raw = data.get("dirty_deleted_paths", ())
+        if isinstance(del_raw, str | bytes) or not isinstance(del_raw, Sequence):
+            raise IntegrityError(
+                f"RunSpec.dirty_deleted_paths must be a list of str, got {type(del_raw).__name__}"
+            )
+        deleted_paths: list[str] = []
+        for item in del_raw:
+            if not isinstance(item, str):
+                raise IntegrityError(
+                    f"RunSpec.dirty_deleted_paths entries must be str, got {item!r}"
+                )
+            deleted_paths.append(item)
         return cls(
             run_id=str(data["run_id"]),
             target_ref=str(data["target_ref"]),
-            inputs=dict(data.get("inputs", {})),
-            params=dict(data.get("params", {})),
-            dirty=bool(data.get("dirty", False)),
-            dirty_bundle_ref=ArtifactRef.from_dict(b_raw) if isinstance(b_raw, Mapping) else None,
-            dirty_deleted_paths=tuple(str(p) for p in data.get("dirty_deleted_paths", ())),
+            inputs=dict(inputs_raw),
+            params=dict(params_raw),
+            dirty=dirty_raw,
+            dirty_bundle_ref=ArtifactRef.from_dict(b_raw) if b_raw is not None else None,
+            dirty_deleted_paths=tuple(deleted_paths),
             env_compat_key=str(data.get("env_compat_key", "local")),
             identity_hex=str(data.get("identity_hex", "local")),
             result_relpath=str(data.get("result_relpath", "")),
             target_name=str(data.get("target_name", "cloudrun")),
         )
+
+
+def _validate_slot(slot: str) -> str:
+    if not isinstance(slot, str) or not _SLOT_RE.match(slot) or ".." in slot:
+        raise ValueError(f"Invalid output slot name: {slot!r}")
+    return slot
 
 
 @dataclass(frozen=True)
@@ -506,16 +544,27 @@ class OutputArtifact:
     filename: str
     ref: ArtifactRef
 
+    def __post_init__(self) -> None:
+        _validate_slot(self.slot)
+        validate_filename(self.filename)
+
     def to_dict(self) -> dict[str, Any]:
         return {"slot": self.slot, "filename": self.filename, "ref": self.ref.to_dict()}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> OutputArtifact:
-        return cls(
-            str(data["slot"]),
-            validate_filename(str(data["filename"])),
-            ArtifactRef.from_dict(data["ref"]),
-        )
+        if not isinstance(data, Mapping):
+            raise IntegrityError(f"OutputArtifact must be a mapping, got {type(data).__name__}")
+        slot_raw, fname_raw, ref_raw = data.get("slot"), data.get("filename"), data.get("ref")
+        if not isinstance(slot_raw, str) or not isinstance(fname_raw, str):
+            raise IntegrityError(
+                f"OutputArtifact.slot and filename must be str, got {slot_raw!r}, {fname_raw!r}"
+            )
+        if not isinstance(ref_raw, Mapping):
+            raise IntegrityError(
+                f"OutputArtifact.ref must be a mapping, got {type(ref_raw).__name__}"
+            )
+        return cls(slot_raw, fname_raw, ArtifactRef.from_dict(ref_raw))
 
 
 @dataclass(frozen=True)
@@ -544,18 +593,36 @@ class RunResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunResult:
-        if data.get("kind") != "work_run_result/v0":
-            raise IntegrityError(f"Unsupported RunResult kind: {data.get('kind')!r}")
+        if not isinstance(data, Mapping) or data.get("kind") != "work_run_result/v0":
+            kind = data.get("kind") if isinstance(data, Mapping) else type(data).__name__
+            raise IntegrityError(f"Unsupported RunResult kind: {kind!r}")
+        status_raw = data.get("status")
+        if status_raw not in ("succeeded", "failed"):
+            raise IntegrityError(f"Invalid RunResult.status: {status_raw!r}")
         status: Literal["succeeded", "failed"] = (
-            "succeeded" if str(data.get("status", "failed")) == "succeeded" else "failed"
+            "succeeded" if status_raw == "succeeded" else "failed"
         )
+        outputs_raw = data.get("outputs", ())
+        if isinstance(outputs_raw, str | bytes) or not isinstance(outputs_raw, Sequence):
+            raise IntegrityError(
+                f"RunResult.outputs must be a sequence, got {type(outputs_raw).__name__}"
+            )
+        so_raw = data.get("stage_outputs", {})
+        sm_raw = data.get("stage_meta", {})
+        prov_raw = data.get("provenance", {})
+        if (
+            not isinstance(so_raw, Mapping)
+            or not isinstance(sm_raw, Mapping)
+            or not isinstance(prov_raw, Mapping)
+        ):
+            raise IntegrityError("RunResult stage_outputs/stage_meta/provenance must be mappings")
         return cls(
             run_id=str(data["run_id"]),
             status=status,
-            outputs=tuple(OutputArtifact.from_dict(o) for o in data.get("outputs", ())),
-            stage_outputs={str(k): dict(v) for k, v in dict(data.get("stage_outputs", {})).items()},
-            stage_meta=dict(data.get("stage_meta", {})),
-            provenance=dict(data.get("provenance", {})),
+            outputs=tuple(OutputArtifact.from_dict(o) for o in outputs_raw),
+            stage_outputs={str(k): dict(v) for k, v in so_raw.items()},
+            stage_meta=dict(sm_raw),
+            provenance=dict(prov_raw),
             error=str(data.get("error", "")),
         )
 
@@ -679,10 +746,14 @@ def execute_run_spec(
             for k, v in spec.params.items():
                 call_kwargs[k] = _decode_spec_value(v, hints.get(k, Any))
 
-            ml_path = models_lock_path or (
-                (eff_src / "models.lock.json") if (eff_src / "models.lock.json").is_file() else None
-            )
-            models_lock = load_models_lock(ml_path) if (ml_path and ml_path.is_file()) else {}
+            if models_lock_path is not None:
+                ml_p = Path(models_lock_path)
+                if not ml_p.is_file():
+                    raise FileNotFoundError(f"Models lockfile not found: {ml_p}")
+                models_lock = load_models_lock(ml_p)
+            else:
+                default_ml = eff_src / "models.lock.json"
+                models_lock = load_models_lock(default_ml) if default_ml.is_file() else {}
 
             ex = LocalInProcExecutor(
                 store,
@@ -814,7 +885,9 @@ class CloudRunPushExecutor:
         self.target, self.platform = target, platform
         self.env_lock = env_lock or EnvLock()
         self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
-        self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
+        self.repo_root = resolve_git_toplevel(
+            Path(repo_root) if repo_root is not None else Path.cwd()
+        )
         self.identity_hex = validate_identity(identity_hex)
         self.clean, self._explicit_dirty, self.interactive = clean, dirty, interactive
         self.budget_usd = eff_budget
@@ -910,11 +983,12 @@ class CloudRunPushExecutor:
         )
 
     def _export_result_outputs(self, result: RunResult, out_dir: Path) -> tuple[Path, ...]:
-        dest_root = Path(out_dir)
+        dest_root = Path(out_dir).resolve()
         dest_root.mkdir(parents=True, exist_ok=True)
         return tuple(
             self.cas_client.export_output(
-                item.ref, dest_root / (item.filename if item.ref.kind == "blob" else item.slot)
+                item.ref,
+                _entry_target(dest_root, item.filename if item.ref.kind == "blob" else item.slot),
             )
             for item in result.outputs
         )

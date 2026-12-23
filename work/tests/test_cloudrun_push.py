@@ -35,8 +35,10 @@ from work import (
     GcsCasClient,
     IntegrityError,
     NoQualifiedTargetError,
+    OutputArtifact,
     PlatformConfig,
     Provenance,
+    RunResult,
     RunSpec,
     TargetSpec,
     cli,
@@ -52,7 +54,9 @@ from work import (
 from work.cloudrun import _decode_spec_value, _encode_spec_value, _win_to_wsl_path
 from work.gcs import is_gcs_not_found, validate_identity, validate_run_id
 from work.hashing import sha256_bytes
-from work.overlay import _assert_no_symlink_inside, _git_dirty_paths
+from work.overlay import _assert_no_symlink_inside, _git_dirty_paths, resolve_git_toplevel
+from work.store import normalize_ref_uri
+from work.types import _GPU_SPEC_RE, validate_digest, validate_filename
 
 
 class FsGcsTransport:
@@ -971,11 +975,13 @@ def test_review_issue1_git_revision_validation_fail_loud_missing_base_and_copy_n
         b"C  crdemo/copied.py\x00crdemo/orig.py\x00"
         b"R  crdemo/moved.py\x00crdemo/old.py\x00"
     )
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, fake_porcelain, b""),
-    )
+
+    def _fake_git(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, str(repo) + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, fake_porcelain, b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_git)
     mod_paths, del_paths = _git_dirty_paths(repo, respect_gitignore=True)
     assert mod_paths == ["crdemo/copied.py", "crdemo/moved.py"]
     assert del_paths == ["crdemo/old.py"]
@@ -1570,6 +1576,249 @@ def test_round2_bug5_missing_env_lock_clean_requires_image_rev_and_plan_explicit
         assert "BLOCKED" in p_out.getvalue() and "No target satisfies" in p_err.getvalue()
     finally:
         sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_round3_bug1_output_artifact_slot_traversal_and_z_anchors(tmp_path: Path) -> None:
+    # 1. All regex validators in types/store MUST reject trailing newlines (\Z, not $).
+    with pytest.raises(ValueError):
+        validate_filename("ok.txt\n")
+    with pytest.raises(ValueError):
+        validate_digest("sha256:" + "a" * 64 + "\n")
+    assert _GPU_SPEC_RE.match("16g\n") is None
+    with pytest.raises(ValueError):
+        normalize_ref_uri("clips/in.mp4\n")
+
+    # 2. OutputArtifact validates both slot and filename on construction and from_dict.
+    ref = ArtifactRef(sha256_bytes(b"out"), 3, "manifest", "application/vnd.dispatch.manifest+json")
+    for bad_slot in ("", ".", "..", "../escape", "a/b", "a\\b", "C:foo", "ok\n", "foo..bar"):
+        with pytest.raises(ValueError, match="Invalid output slot"):
+            OutputArtifact(slot=bad_slot, filename="out.bin", ref=ref)
+        with pytest.raises(ValueError, match="Invalid output slot"):
+            OutputArtifact.from_dict(
+                {"slot": bad_slot, "filename": "out.bin", "ref": ref.to_dict()}
+            )
+    with pytest.raises(ValueError, match="Invalid logical filename"):
+        OutputArtifact(slot="frames", filename="out.bin\n", ref=ref)
+
+    # 3. _export_result_outputs enforces _entry_target so download_dir safe_rmtree can NEVER wipe
+    #    out_dir or escape it even if an OutputArtifact was forcibly mutated post-init!
+    gcs = FsGcsTransport(tmp_path / "gcs_r3b1")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    bw = _make_target()
+    platform = PlatformConfig("demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130")})
+    ex = CloudRunPushExecutor(bw, platform, budget_usd=Decimal("1.00"), cas_client=cas)
+
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+    sentinel = out_dir / "keep_me.txt"
+    sentinel.write_text("do not delete", encoding="utf-8")
+
+    # Mutate a valid OutputArtifact to bypass __post_init__ and verify _entry_target catches it.
+    for bad_slot in (".", "../escape"):
+        malicious = OutputArtifact(slot="frames", filename="out.bin", ref=ref)
+        object.__setattr__(malicious, "slot", bad_slot)
+        res = RunResult(run_id="run1", status="succeeded", outputs=(malicious,))
+        with pytest.raises(ValueError):
+            ex._export_result_outputs(res, out_dir)
+        assert sentinel.read_text(encoding="utf-8") == "do not delete"
+
+    # Legitimate single-segment slots (including leading underscore and numeric index) succeed.
+    blob_ref = cas.put_bytes(b"hello")
+    good_res = RunResult(
+        run_id="run1",
+        status="succeeded",
+        outputs=(OutputArtifact(slot="_0", filename="result.txt", ref=blob_ref),),
+    )
+    exported = ex._export_result_outputs(good_res, out_dir)
+    assert exported == ((out_dir / "result.txt").resolve(),)
+    assert (out_dir / "result.txt").read_bytes() == b"hello"
+
+
+def test_round3_bug2_subdir_repo_root_canonicalization_and_missing_mod_fail_loud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "r3_repo"
+    _init_demo_repo(repo)
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "demo"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["crdemo"]\n'
+        '[targets.cloudrun-blackwell]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-central1"\n'
+        'job = "pose-stage-blackwell"\nbucket = "demo-bucket"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    # Modify a tracked file inside crdemo/ so working tree is dirty.
+    s3_path = repo / "crdemo" / "s3.py"
+    s3_path.write_text(s3_path.read_text(encoding="utf-8") + "\n# dirty edit\n", encoding="utf-8")
+
+    subdir = repo / "crdemo"
+    assert resolve_git_toplevel(subdir) == repo.resolve()
+
+    gcs = FsGcsTransport(tmp_path / "gcs_r3b2")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    bundle_ref, deleted = pack_git_dirty_bundle(
+        subdir, cas_client=cas, code_roots=("crdemo",)
+    )
+    assert bundle_ref is not None
+    assert deleted == ()
+    with tarfile.open(fileobj=io.BytesIO(cas.get_bytes(bundle_ref.digest)), mode="r:*") as tf:
+        assert "crdemo/s3.py" in tf.getnames()
+
+    # Running from subdirectory MUST canonicalize repo_root and compute identical stage_code_digest.
+    bw = _make_target()
+    platform = load_platform_config(plat)
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"clip")
+    sys.path.insert(0, str(repo))
+    try:
+        s3_mod = importlib.import_module("crdemo.s3")
+        ex_root = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=True, budget_usd=Decimal("2.00"), cas_client=cas
+        )
+        ex_sub = CloudRunPushExecutor(
+            bw, platform, repo_root=subdir, dirty=True, budget_usd=Decimal("2.00"), cas_client=cas
+        )
+        assert ex_sub.repo_root == repo.resolve()
+        _, comp_root = ex_root.check_stage_cache(s3_mod.finish, (), {"prev": File.from_path(src)})
+        _, comp_sub = ex_sub.check_stage_cache(s3_mod.finish, (), {"prev": File.from_path(src)})
+        assert comp_root == comp_sub
+
+        # CLI helper `_make_cloudrun_executor` also resolves toplevel from subdir OR --platform.
+        monkeypatch.chdir(subdir)
+        ns_sub = cli.build_parser().parse_args(
+            ["run", "crdemo.s3:finish", "--target", "cloudrun-blackwell", "--budget", "1.00"]
+        )
+        ex_cli_sub = cli._make_cloudrun_executor(
+            bw, platform, ns_sub, local_store=None, stderr=io.StringIO()
+        )
+        assert ex_cli_sub.repo_root == repo.resolve()
+
+        unrelated = tmp_path / "elsewhere"
+        unrelated.mkdir()
+        monkeypatch.chdir(unrelated)
+        ns_plat = cli.build_parser().parse_args(
+            [
+                "run", "crdemo.s3:finish", "--platform", str(plat),
+                "--target", "cloudrun-blackwell", "--budget", "1.00",
+            ]
+        )
+        ex_cli_plat = cli._make_cloudrun_executor(
+            bw, platform, ns_plat, local_store=None, stderr=io.StringIO()
+        )
+        assert ex_cli_plat.repo_root == repo.resolve()
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+    # If git reports a modified/untracked path that is missing on disk, fail loud (never silently
+    # rewrite it into `deleted`)!
+    monkeypatch.setattr(
+        "work.overlay._git_dirty_paths",
+        lambda *_a, **_kw: (["crdemo/vanished.py"], []),
+    )
+    with pytest.raises(FileNotFoundError, match="missing on disk"):
+        pack_git_dirty_bundle(repo, cas_client=cas, code_roots=("crdemo",))
+
+
+def test_round3_bug3_gcs_sdk_object_not_found_404_format() -> None:
+    # Object-level `gcloud storage` GcsNotFoundError MUST return True (even if bucket name has
+    # "bucket" in it).
+    for obj_404 in (
+        "ERROR: (gcloud.storage.cat) gs://demo-bucket/staging/cas/obj not found: 404.",
+        "ERROR: (gcloud.storage.cat) gs://demo-bucket/staging/cas/ab/abc not found: 404",
+        "ERROR: (gcloud.storage.cat) gs://my-bucket/obj not found: 404.",
+        "ERROR: (gcloud.storage.cat) gs://demo-bucket/obj does not exist.",
+    ):
+        assert is_gcs_not_found(obj_404) is True, obj_404
+
+    # Bucket-level 404s, trailing-slash bucket URIs, and non-404 errors MUST return False!
+    for non_obj_404 in (
+        "ERROR: (gcloud.storage.cat) gs://demo-bucket not found: 404.",
+        "ERROR: (gcloud.storage.cat) gs://demo-bucket/ not found: 404.",
+        "ERROR: (gcloud.storage.cat) Bucket gs://demo-bucket/obj not found: 404.",
+        "ERROR: (gcloud.storage.cat) gs://demo-bucket/obj not found: 503.",
+    ):
+        assert is_gcs_not_found(non_obj_404) is False, non_obj_404
+
+
+def test_round3_bug4_no_silent_fallbacks_in_exec_spec_and_run_spec_from_dict(
+    tmp_path: Path,
+) -> None:
+    # 1. RunSpec.from_dict rejects malformed dirty / dirty_bundle_ref / dirty_deleted_paths / maps.
+    base_spec: dict[str, Any] = {
+        "kind": "work_run_spec/v0",
+        "run_id": "run1",
+        "target_ref": "crdemo.s3:finish",
+        "inputs": {},
+        "params": {},
+        "dirty": False,
+        "dirty_bundle_ref": None,
+        "dirty_deleted_paths": [],
+    }
+    assert RunSpec.from_dict(base_spec).dirty is False
+
+    for bad_patch in (
+        {"dirty": "false"},
+        {"dirty": 1},
+        {"dirty": None},
+        {"dirty": True, "dirty_bundle_ref": "not-a-mapping"},
+        {"dirty": True, "dirty_bundle_ref": 123},
+        {"dirty": True, "dirty_deleted_paths": "crdemo/s3.py"},
+        {"dirty": True, "dirty_deleted_paths": [123]},
+        {"inputs": ["bad"]},
+        {"params": "bad"},
+    ):
+        with pytest.raises(IntegrityError):
+            RunSpec.from_dict({**base_spec, **bad_patch})
+
+    # RunResult.from_dict rejects invalid status or malformed containers.
+    with pytest.raises(IntegrityError, match="Invalid RunResult.status"):
+        RunResult.from_dict({"kind": "work_run_result/v0", "run_id": "run1", "status": "unknown"})
+    with pytest.raises(IntegrityError, match="outputs must be a sequence"):
+        RunResult.from_dict(
+            {"kind": "work_run_result/v0", "run_id": "run1", "status": "succeeded", "outputs": "x"}
+        )
+
+    # 2. execute_run_spec fails loud when explicit models_lock_path does not exist!
+    repo = tmp_path / "r3b4_repo"
+    _init_demo_repo(repo)
+    backing = tmp_path / "backing"
+    spec_path = backing / "runs" / "r3b4" / "request.json"
+    spec_path.parent.mkdir(parents=True)
+    blob_ref = ArtifactRef(sha256_bytes(b"hello"), 5, "blob")
+    spec = RunSpec(
+        run_id="r3b4",
+        target_ref="crdemo.s3:finish",
+        inputs={
+            "prev": {
+                "__handle__": "file",
+                "ref": blob_ref.to_dict(),
+                "filename": "in.bin",
+                "meta": None,
+            }
+        },
+        params={},
+        dirty=False,
+    )
+    spec_path.write_text(json.dumps(spec.to_dict()), encoding="utf-8")
+    try:
+        with pytest.raises(FileNotFoundError, match="Models lockfile not found"):
+            execute_run_spec(
+                spec_path,
+                cas_dir=tmp_path / "cas",
+                backing_dir=backing,
+                app_src=repo,
+                models_lock_path=tmp_path / "missing_models.lock.json",
+                stderr=io.StringIO(),
+            )
+    finally:
         for name in list(sys.modules):
             if name == "crdemo" or name.startswith("crdemo."):
                 del sys.modules[name]

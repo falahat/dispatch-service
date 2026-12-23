@@ -16,10 +16,10 @@ GpuRequirement = Literal["none", "required"]
 GpuMode = Literal["shared", "mps", "exclusive"]
 EgressPolicy = Literal["none", "allowed"]
 
-_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_FILENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _GPU_SPEC_RE = re.compile(
-    r"^(?P<num>[0-9]+(?:\.[0-9]+)?)(?P<unit>g|gb|m|mb)(?::(?P<mode>shared|mps|exclusive))?$",
+    r"\A(?P<num>[0-9]+(?:\.[0-9]+)?)(?P<unit>g|gb|m|mb)(?::(?P<mode>shared|mps|exclusive))?\Z",
     re.IGNORECASE,
 )
 MAX_META_BYTES = 4096

@@ -17,9 +17,27 @@ from .store import _entry_target, _unlink_force, safe_link_or_copy, safe_rmtree
 from .types import ArtifactRef, BundleLimitError, IntegrityError
 
 _TAR_MT = "application/x-tar"
-_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"\A[A-Za-z]:")
 _DEFAULT_MAX_OVERLAY_BYTES = 256 * 1024 * 1024
 _ALWAYS_INCLUDE_ROOT_FILES: frozenset[str] = frozenset({"models.lock.json", "platform.toml"})
+
+
+def resolve_git_toplevel(path: Path) -> Path:
+    """Resolve `path` to its git worktree toplevel when inside a git repo, else `path.resolve()`."""
+    resolved = Path(path).resolve()
+    probe_dir = resolved if resolved.is_dir() else resolved.parent
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(probe_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return resolved
+    if proc.returncode == 0 and (top := proc.stdout.strip()):
+        return Path(top).resolve()
+    return resolved
 
 
 def _matches_code_roots(rel_posix: str, code_roots: Sequence[str]) -> bool:
@@ -90,7 +108,7 @@ def _git_diff_against_base(
             if p:
                 (deleted if code == "D" else modified).add(p)
 
-    u_cmd = ["git", "-C", str(repo_root), "ls-files", "--others", "-z"]
+    u_cmd = ["git", "-C", str(repo_root), "ls-files", "--others", "--full-name", "-z"]
     if respect_gitignore:
         u_cmd.append("--exclude-standard")
     u_p = subprocess.run(u_cmd, capture_output=True, check=False)
@@ -108,25 +126,26 @@ def _git_dirty_paths(
     repo_root: Path, *, respect_gitignore: bool, base_revision: str = ""
 ) -> tuple[list[str], list[str]]:
     """Return `(modified_or_untracked_rel_paths, deleted_rel_paths)` via NUL-delimited git."""
+    root = resolve_git_toplevel(repo_root)
     if base_revision:
         rev = validate_git_revision(base_revision)
         probe = subprocess.run(
-            ["git", "-C", str(repo_root), "cat-file", "-e", f"{rev}^{{commit}}"],
+            ["git", "-C", str(root), "cat-file", "-e", f"{rev}^{{commit}}"],
             capture_output=True, check=False,
         )
         if probe.returncode != 0:
             raise RuntimeError(
-                f"Base image_revision {rev!r} not found in git history of {repo_root}; "
+                f"Base image_revision {rev!r} not found in git history of {root}; "
                 "fetch the commit or update env.lock.json before running dirty push."
             )
-        return _git_diff_against_base(repo_root, rev, respect_gitignore=respect_gitignore)
-    cmd = ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        return _git_diff_against_base(root, rev, respect_gitignore=respect_gitignore)
+    cmd = ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
     if not respect_gitignore:
         cmd.append("--ignored=matching")
     proc = subprocess.run(cmd, capture_output=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"git status failed in {repo_root}: {proc.stderr.decode('utf-8', errors='replace')}"
+            f"git status failed in {root}: {proc.stderr.decode('utf-8', errors='replace')}"
         )
     tokens = proc.stdout.decode("utf-8", errors="surrogateescape").split("\0")
     modified, deleted, idx = set[str](), set[str](), 0
@@ -141,7 +160,7 @@ def _git_dirty_paths(
             idx += 1
             if "R" in (x, y) and old_path:
                 deleted.add(old_path)
-            modified.add(raw_path)
+            (deleted if y == "D" else modified).add(raw_path)
         elif x == "D" or y == "D":
             deleted.add(raw_path)
         else:
@@ -159,7 +178,7 @@ def pack_git_dirty_bundle(
     base_revision: str = "",
 ) -> tuple[ArtifactRef | None, tuple[str, ...]]:
     """Build deterministic bounded `.tar` of git-modified/untracked files under `code_roots`."""
-    root = Path(repo_root).resolve()
+    root = resolve_git_toplevel(repo_root)
     raw_mod, raw_del = _git_dirty_paths(
         root, respect_gitignore=respect_gitignore, base_revision=base_revision
     )
@@ -176,8 +195,9 @@ def pack_git_dirty_bundle(
         target = _entry_target(root, checked)
         _assert_no_symlink_inside(target, root)
         if not target.exists():
-            deleted.append(checked)
-            continue
+            raise FileNotFoundError(
+                f"Git reported modified/untracked path missing on disk: {target}"
+            )
         if target.is_dir():
             continue
         if not target.is_file():

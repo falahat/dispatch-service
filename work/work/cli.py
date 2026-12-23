@@ -44,6 +44,7 @@ from .executor import (
 )
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
+from .overlay import resolve_git_toplevel
 from .stage import (
     Stage,
     Workflow,
@@ -53,7 +54,7 @@ from .stage import (
     collect_output_handles,
     use_executor,
 )
-from .store import LocalStore, Store
+from .store import LocalStore, Store, _entry_target
 from .types import (
     ActionRecord,
     ArtifactRef,
@@ -65,7 +66,7 @@ from .types import (
 )
 
 _CmdHandler = Callable[[argparse.Namespace, TextIO, TextIO], int]
-_MAP_BRACKET_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$")
+_MAP_BRACKET_RE = re.compile(r"\A([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]\Z")
 _ZERO = Decimal("0.00")
 
 
@@ -263,12 +264,27 @@ def _probe_local_target() -> TargetSpec:
     )
 
 
-def _load_models_lock_for_cli(args: argparse.Namespace) -> dict[str, ModelLockEntry]:
+def _resolve_cli_repo_root(args: argparse.Namespace) -> Path:
+    platform_arg = getattr(args, "platform", None)
+    if platform_arg:
+        return resolve_git_toplevel(Path(str(platform_arg)).resolve().parent)
+    return resolve_git_toplevel(Path.cwd())
+
+
+def _load_models_lock_for_cli(
+    args: argparse.Namespace, *, repo_root: Path | None = None
+) -> dict[str, ModelLockEntry]:
     raw = getattr(args, "models_lock", None)
-    path = Path(str(raw)) if raw else Path("models.lock.json")
-    if raw is not None and not path.is_file():
-        raise FileNotFoundError(f"Models lockfile not found: {path}")
-    return load_models_lock(path) if path.is_file() else {}
+    if raw is not None:
+        path = Path(str(raw))
+        if not path.is_file():
+            raise FileNotFoundError(f"Models lockfile not found: {path}")
+        return load_models_lock(path)
+    cands = (Path("models.lock.json"), *((repo_root / "models.lock.json",) if repo_root else ()))
+    for cand in cands:
+        if cand.is_file():
+            return load_models_lock(cand)
+    return {}
 
 
 def _open_local_store(
@@ -300,11 +316,14 @@ def _resolve_models_root(args: argparse.Namespace) -> Path | None:
 
 
 def _load_platform_for_cli(platform_arg: str | None) -> PlatformConfig:
-    path = Path(platform_arg or "platform.toml")
-    if path.is_file():
-        return load_platform_config(path)
     if platform_arg is not None:
-        raise FileNotFoundError(f"Platform config not found: {path}")
+        path = Path(platform_arg)
+        if not path.is_file():
+            raise FileNotFoundError(f"Platform config not found: {path}")
+        return load_platform_config(path)
+    for cand in (Path("platform.toml"), resolve_git_toplevel(Path.cwd()) / "platform.toml"):
+        if cand.is_file():
+            return load_platform_config(cand)
     return PlatformConfig(
         Path.cwd().name or "work",
         "default",
@@ -322,15 +341,20 @@ def _resolve_exec_target_arg(args: argparse.Namespace) -> str:
     return exec_target
 
 
-def _load_env_lock_for_cli(args: argparse.Namespace) -> EnvLock | None:
+def _load_env_lock_for_cli(
+    args: argparse.Namespace, *, repo_root: Path | None = None
+) -> EnvLock | None:
     raw = getattr(args, "env_lock", None)
     if raw is not None:
         p = Path(str(raw))
         if not p.is_file():
             raise FileNotFoundError(f"Env lockfile not found: {p}")
         return load_env_lock(p)
-    default_p = Path("env.lock.json")
-    return load_env_lock(default_p) if default_p.is_file() else None
+    cands = (Path("env.lock.json"), *((repo_root / "env.lock.json",) if repo_root else ()))
+    for cand in cands:
+        if cand.is_file():
+            return load_env_lock(cand)
+    return None
 
 
 def _make_cloudrun_executor(
@@ -341,13 +365,14 @@ def _make_cloudrun_executor(
     local_store: LocalStore | None,
     stderr: TextIO,
 ) -> CloudRunPushExecutor:
+    repo_root = _resolve_cli_repo_root(args)
     cfg = load_client_config()
     return CloudRunPushExecutor(
         cr_target,
         platform,
-        env_lock=_load_env_lock_for_cli(args),
-        models_lock=_load_models_lock_for_cli(args),
-        repo_root=Path.cwd(),
+        env_lock=_load_env_lock_for_cli(args, repo_root=repo_root),
+        models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
+        repo_root=repo_root,
         identity_hex=cfg.identity_hex or "local",
         clean=bool(args.clean),
         dirty=True if args.dirty else (False if args.clean else None),
@@ -461,16 +486,17 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 stdout.write(f"OK ({cr_target.name}; {tag}; outputs={n_out})\n")
             return 0
 
+        repo_root = _resolve_cli_repo_root(args)
         if args.clean:
-            lock = _load_env_lock_for_cli(args)
+            lock = _load_env_lock_for_cli(args, repo_root=repo_root)
             rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
             ensure_clean_or_warn(
-                repo_root=Path.cwd(), clean_required=True, image_revision=rev,
+                repo_root=repo_root, clean_required=True, image_revision=rev,
                 interactive=False, stderr=stderr,
             )
         ex = LocalInProcExecutor(
             store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
-            models_lock=_load_models_lock_for_cli(args),
+            models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
             models_root=_resolve_models_root(args),
             stderr=stderr,
         )
@@ -482,13 +508,13 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
 
 def _emit_run_result(result: Any, store: Store, out_arg: str | None, stdout: TextIO) -> None:
     if out_arg:
-        out_dir = Path(out_arg)
+        out_dir = Path(out_arg).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         for slot, h in collect_output_handles(result):
             ref = h.ref or (
                 store.put_file(h.path) if isinstance(h, File) else store.put_dir(h.path)
             )
-            dest = out_dir / (h.filename if isinstance(h, File) else slot)
+            dest = _entry_target(out_dir, h.filename if isinstance(h, File) else slot)
             stdout.write(f"Copied output -> {store.export_output(ref, dest)}\n")
     else:
         stdout.write(f"OK: {result!r}\n")
@@ -592,9 +618,10 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         if rec is None and args.explain_miss:
             miss_reasons = _plan_miss_reasons(store, target.op, comps)
     else:
+        repo_root = _resolve_cli_repo_root(args)
         lex = LocalInProcExecutor(
             store, dirty=not args.clean,
-            models_lock=_load_models_lock_for_cli(args),
+            models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
             models_root=_resolve_models_root(args),
         )
         prep = lex._prepare(target, (), kw)

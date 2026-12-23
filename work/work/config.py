@@ -22,6 +22,8 @@ TargetTier = Literal["cloud", "lan", "local"]
 
 _TARGET_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GCP_IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+_GCS_PREFIX_SEG_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_MOUNT_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]+\Z")
 _GIT_REV_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 
@@ -54,13 +56,18 @@ def _validate_gcp_ident(field_name: str, value: str) -> str:
 
 
 def _validate_gcs_prefix(field_name: str, prefix: str) -> str:
+    if not isinstance(prefix, str):
+        raise ValueError(f"Invalid Cloud Run {field_name}: {prefix!r}")
     cleaned = prefix.strip().strip("/")
     if (
         not cleaned
         or "\\" in cleaned
         or "//" in cleaned
-        or any(ch in "*?[]" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
-        or any(seg in (".", "..") for seg in cleaned.split("/"))
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned)
+        or any(
+            seg in (".", "..") or not _GCS_PREFIX_SEG_RE.match(seg)
+            for seg in cleaned.split("/")
+        )
     ):
         raise ValueError(f"Invalid Cloud Run {field_name}: {prefix!r}")
     return cleaned
@@ -71,17 +78,15 @@ def _validate_cas_prefix(prefix: str) -> str:
 
 
 def _validate_mount_path(mount: str) -> str:
-    cleaned = mount.strip().rstrip("/") or "/"
     if (
-        not cleaned.startswith("/")
-        or "\\" in cleaned
-        or "//" in cleaned
-        or any(ord(c) < 0x20 for c in cleaned)
-        or any(seg in (".", "..") for seg in cleaned.split("/"))
-        or cleaned == "/"
+        not isinstance(mount, str)
+        or not _MOUNT_PATH_RE.fullmatch(mount)
+        or mount.endswith("/")
+        or "//" in mount
+        or any(seg in (".", "..") for seg in mount.split("/")[1:])
     ):
         raise ValueError(f"Invalid Cloud Run gcs_cas_mount: {mount!r}")
-    return cleaned
+    return mount
 
 
 @dataclass(frozen=True)
@@ -123,6 +128,10 @@ class CloudRunTargetSpec:
     kind: Literal["cloudrun"] = "cloudrun"
     cas_prefix: str = "staging/cas"
     telemetry_prefix: str = "telemetry/runs"
+    weights_prefix: str = "weights"
+    cpu: int | None = None
+    gpu_type: str | None = None
+    scratch_gb: int = 46
     vram_mb: int = 0
     ram_mb: int = 0
     egress: EgressPolicy = "none"
@@ -139,15 +148,41 @@ class CloudRunTargetSpec:
         _validate_gcp_ident("region", self.region)
         _validate_gcp_ident("job", self.job)
         _validate_gcp_ident("bucket", self.bucket)
-        object.__setattr__(self, "cas_prefix", _validate_cas_prefix(self.cas_prefix))
+        object.__setattr__(self, "cas_prefix", _validate_gcs_prefix("cas_prefix", self.cas_prefix))
         object.__setattr__(
             self,
             "telemetry_prefix",
             _validate_gcs_prefix("telemetry_prefix", self.telemetry_prefix),
         )
+        object.__setattr__(
+            self, "weights_prefix", _validate_gcs_prefix("weights_prefix", self.weights_prefix)
+        )
         object.__setattr__(self, "gcs_cas_mount", _validate_mount_path(self.gcs_cas_mount))
+        if self.cpu is not None:
+            if isinstance(self.cpu, bool) or not isinstance(self.cpu, int) or self.cpu < 1:
+                raise ValueError(f"cpu must be an integer >= 1, got {self.cpu!r}")
+        if self.gpu_type is not None:
+            if not isinstance(self.gpu_type, str):
+                raise ValueError(f"Invalid Cloud Run target gpu_type: {self.gpu_type!r}")
+            cleaned_gpu = self.gpu_type.strip()
+            if not cleaned_gpu:
+                object.__setattr__(self, "gpu_type", None)
+            else:
+                _validate_gcp_ident("gpu_type", cleaned_gpu)
+                object.__setattr__(self, "gpu_type", cleaned_gpu)
+        if (
+            isinstance(self.scratch_gb, bool)
+            or not isinstance(self.scratch_gb, int)
+            or not (1 <= self.scratch_gb <= 100)
+        ):
+            raise ValueError(f"scratch_gb must be an integer in 1..100, got {self.scratch_gb!r}")
         if self.vram_mb < 0 or self.ram_mb < 0:
             raise ValueError(f"Negative hardware bounds in CloudRunTargetSpec: {self}")
+        if self.gpu_type is not None and self.vram_mb <= 0:
+            raise ValueError(
+                f"Cloud Run target {self.name!r} sets gpu_type={self.gpu_type!r} "
+                f"but vram_mb={self.vram_mb}; GPU targets must declare vram_mb > 0"
+            )
         if self.cost_usd_per_hour.is_nan() or self.cost_usd_per_hour.is_infinite():
             raise ValueError(f"Non-finite cost_usd_per_hour in CloudRunTargetSpec: {self}")
         if self.cost_usd_per_hour < Decimal("0"):
@@ -271,6 +306,22 @@ def load_platform_config(path: Path) -> PlatformConfig:
                 "placeholders (empirical telemetry or hard timeout ceiling is used instead)."
             )
         name = str(k)
+        raw_cpu = t.get("cpu")
+        if raw_cpu is not None and (isinstance(raw_cpu, bool) or not isinstance(raw_cpu, int)):
+            raise ValueError(f"[targets.{name}] cpu must be an integer, got {raw_cpu!r}")
+        raw_gpu_type = t.get("gpu_type")
+        if raw_gpu_type is not None and not isinstance(raw_gpu_type, str):
+            raise ValueError(f"[targets.{name}] gpu_type must be a string, got {raw_gpu_type!r}")
+        raw_scratch = t.get("scratch_gb", 46)
+        if isinstance(raw_scratch, bool) or not isinstance(raw_scratch, int):
+            raise ValueError(
+                f"[targets.{name}] scratch_gb must be an integer, got {raw_scratch!r}"
+            )
+        raw_weights = t.get("weights_prefix", "weights")
+        if not isinstance(raw_weights, str):
+            raise ValueError(
+                f"[targets.{name}] weights_prefix must be a string, got {raw_weights!r}"
+            )
         targets[name] = CloudRunTargetSpec(
             name=name,
             kind="cloudrun",
@@ -280,6 +331,10 @@ def load_platform_config(path: Path) -> PlatformConfig:
             bucket=str(t.get("bucket", "")),
             cas_prefix=str(t.get("cas_prefix", "staging/cas")),
             telemetry_prefix=str(t.get("telemetry_prefix", "telemetry/runs")),
+            weights_prefix=raw_weights,
+            cpu=raw_cpu,
+            gpu_type=raw_gpu_type,
+            scratch_gb=raw_scratch,
             vram_mb=int(t.get("vram_mb", 0)),
             ram_mb=int(t.get("ram_mb", 0)),
             egress="allowed" if str(t.get("egress", "none")) == "allowed" else "none",

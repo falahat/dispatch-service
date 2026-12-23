@@ -25,8 +25,12 @@ from .cloudrun import (
     sync_telemetry_from_target,
 )
 from .cloudrun_deploy import (
+    CloudRunDeployTransport,
+    GcloudRunDeployTransport,
     prepare_container_environment,
+    reconcile_cloudrun_job,
     resolve_exec_spec_config,
+    run_cloudrun_smoke,
     verify_cuda_available,
 )
 from .config import (
@@ -411,6 +415,10 @@ def _make_gcs_cas_client(cr_target: CloudRunTargetSpec) -> GcsCasClient:
         telemetry_prefix=cr_target.telemetry_prefix,
         project=cr_target.project,
     )
+
+
+def _make_deploy_transport() -> CloudRunDeployTransport:
+    return GcloudRunDeployTransport()
 
 
 def _make_cloudrun_executor(
@@ -1337,16 +1345,135 @@ def _cmd_history(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> i
     return 0
 
 
+def _cmd_deploy(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    platform = _load_platform_for_cli(getattr(args, "platform", None))
+    repo_root = _resolve_cli_repo_root(args)
+    env_lock = _load_env_lock_for_cli(args, repo_root=repo_root)
+    if env_lock is None:
+        raise FileNotFoundError(
+            "env.lock.json not found; run `work env lock` or pass --env-lock"
+        )
+    if args.target:
+        targets = [platform.target_for(args.target)]
+    else:
+        if not platform.targets:
+            raise ValueError("No Cloud Run targets declared in platform.toml")
+        targets = [platform.targets[k] for k in sorted(platform.targets)]
+
+    transport = None if args.dry_run else _make_deploy_transport()
+    for cr_target in targets:
+        res = reconcile_cloudrun_job(
+            cr_target,
+            platform,
+            env_lock,
+            env_name=args.env_name,
+            transport=transport,
+            dry_run=bool(args.dry_run),
+            apply_lifecycle=bool(args.apply_lifecycle),
+            use_cache=False,
+            stderr=stderr,
+        )
+        stdout.write(
+            f"{res.action.upper()} {res.target_name} job={res.job} hash={res.spec_hash}\n"
+        )
+        if res.command:
+            stdout.write("  " + " ".join(shlex.quote(tok) for tok in res.command) + "\n")
+        if res.lifecycle_applied:
+            stdout.write(f"LIFECYCLE gs://{cr_target.bucket}\n")
+        elif args.dry_run and res.lifecycle_policy is not None:
+            stdout.write(
+                f"LIFECYCLE (dry-run) gs://{cr_target.bucket}:\n"
+                + json.dumps(res.lifecycle_policy, indent=2, sort_keys=True)
+                + "\n"
+            )
+    return 0
+
+
 def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    if args.clean and args.dirty:
+        raise ValueError("Cannot pass both --clean and --dirty")
     t0 = time.monotonic()
-    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
-    target = _load_target_obj(args.spec)
-    kw = _parse_call_kwargs(args, store, target)
-    with use_executor(LocalInProcExecutor(store, dirty=True, stderr=stderr)):
-        result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
-    for _, h in collect_output_handles(result):
-        if h.ref is not None and not store.has_blob(h.ref.digest):
-            raise RuntimeError(f"Smoke output missing from CAS: {h.ref.digest}")
+    raw_target = (getattr(args, "exec_target", None) or "").strip()
+    if args.local and raw_target and raw_target != "local":
+        raise ValueError(f"Cannot combine --local with --target {raw_target!r}")
+    exec_target = "local" if (args.local or not raw_target) else raw_target
+    if exec_target == "auto":
+        raise ValueError(
+            "work smoke requires an explicit Cloud Run --target <name> or local execution"
+        )
+
+    if exec_target != "local":
+        if args.spec:
+            raise ValueError(
+                "work smoke --target <cloudrun> runs the built-in container self-test "
+                "and does not accept a positional spec"
+            )
+        budget = Decimal(args.budget)
+        if budget <= _ZERO:
+            raise BudgetExceededError(
+                f"Cloud Run smoke target {exec_target!r} requires --budget > 0.00 (got ${budget})"
+            )
+        platform = _load_platform_for_cli(getattr(args, "platform", None))
+        cr_target = platform.target_for(exec_target)
+        with _open_local_store(
+            args.cas_dir, getattr(args, "backing_cas_dir", None), async_backing=False
+        ) as store:
+            cr_ex = _make_cloudrun_executor(
+                cr_target, platform, args, local_store=store, stderr=stderr
+            )
+            outcome, report = run_cloudrun_smoke(cr_ex, budget_usd=budget)
+        cuda_info = report.get("cuda") or {}
+        cuda_tag = (
+            f"cuda={cuda_info.get('device_name', 'ok')}({cuda_info.get('total_vram_mb')}MiB)"
+            if cuda_info.get("checked")
+            else "cuda=cpu-only"
+        )
+        scratch_gb = (report.get("scratch") or {}).get("free_gb", "?")
+        stdout.write(
+            f"SMOKE PASS {cr_target.name} (execution={outcome.execution_name}; "
+            f"timeout={outcome.task_timeout_s}s; {cuda_tag}; scratch_free={scratch_gb}GiB) "
+            f"in {time.monotonic() - t0:.2f}s\n"
+        )
+        return 0
+
+    if not args.spec:
+        raise ValueError(
+            "work smoke requires a stage/workflow spec unless --target <cloudrun> is specified"
+        )
+    platform = _load_platform_for_cli(getattr(args, "platform", None))
+    repo_root = _resolve_cli_repo_root(args)
+    env_lock = _load_env_lock_for_cli(args, repo_root=repo_root)
+    with _open_local_store(
+        args.cas_dir, getattr(args, "backing_cas_dir", None), async_backing=False
+    ) as store:
+        target = _load_target_obj(args.spec)
+        kw = _parse_call_kwargs(args, store, target)
+        ex = LocalInProcExecutor(
+            store,
+            dirty=True if args.dirty else (False if args.clean else None),
+            clean=bool(args.clean),
+            platform=platform,
+            env_lock=env_lock,
+            repo_root=repo_root,
+            models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
+            models_root=_resolve_models_root(args),
+            stderr=stderr,
+        )
+        with use_executor(ex):
+            result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
+        if args.clean and ex.prepared_stage_count == 0:
+            validate_clean_env(
+                platform,
+                target.env if isinstance(target, Stage) else None,
+                env_lock=env_lock,
+                repo_root=repo_root,
+                require_locked_revision=False,
+                identity_hex=store.identity_hex,
+                stderr=stderr,
+            )
+        for _, h in collect_output_handles(result):
+            if h.ref is not None and not store.has_blob(h.ref.digest):
+                raise RuntimeError(f"Smoke output missing from CAS: {h.ref.digest}")
     stdout.write(f"SMOKE PASS {args.spec} in {time.monotonic() - t0:.2f}s\n")
     return 0
 
@@ -1462,9 +1589,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--json", dest="as_json", action="store_true", default=False)
     p_hist.add_argument("--sync-target", action="append", default=[])
 
+    p_deploy = _add_sub(sub, "deploy", _cmd_deploy)
+    _opts(
+        p_deploy,
+        ("--target", None),
+        ("--platform", None),
+        ("--env-lock", None),
+    )
+    p_deploy.add_argument("--env", dest="env_name", default=None)
+    _flags(p_deploy, "--dry-run", "--apply-lifecycle")
+
     p_smoke = _add_sub(sub, "smoke", _cmd_smoke, [cas_p, io_p])
-    p_smoke.add_argument("spec")
-    p_smoke.add_argument("--local", action="store_true", default=True)
+    p_smoke.add_argument("spec", nargs="?", default=None)
+    p_smoke.add_argument("--target", dest="exec_target", default=None)
+    p_smoke.add_argument("--local", action="store_true", default=False)
+    _flags(p_smoke, "--dirty", "--clean")
+    _opts(
+        p_smoke,
+        ("--budget", "0.00"),
+        ("--platform", None),
+        ("--env-lock", None),
+        ("--models-lock", None),
+        ("--models-root", None),
+    )
     return parser
 
 

@@ -16,6 +16,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, TypeVar, cast
 
+from .cloudrun_deploy import (
+    CloudRunDeployTransport,
+    GcloudRunDeployTransport,
+    reconcile_cloudrun_job,
+)
 from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
 from .executor import TargetSpec, compute_cost_usd, quantize_usd, select_target
 from .gcs import GcsCasClient, resolve_gcloud_command, validate_run_id
@@ -105,12 +110,23 @@ class CloudRunJobTransport(Protocol):
 class GcloudRunJobTransport:
     """Direct `gcloud run jobs execute` transport (zero Bigboi, zero pull-runners)."""
 
-    def __init__(self, *, gcloud_prefix: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        gcloud_prefix: Sequence[str] | None = None,
+        uses_wsl: bool | None = None,
+    ) -> None:
         self._prefix = tuple(gcloud_prefix) if gcloud_prefix is not None else None
+        self._uses_wsl: bool | None = (
+            (False if gcloud_prefix is not None else None) if uses_wsl is None else uses_wsl
+        )
 
     def _cmd_base(self) -> tuple[str, ...]:
         if self._prefix is None:
-            self._prefix, _ = resolve_gcloud_command()
+            resolved_prefix, resolved_wsl = resolve_gcloud_command()
+            self._prefix = resolved_prefix
+            if self._uses_wsl is None:
+                self._uses_wsl = resolved_wsl
         return self._prefix
 
     def start_execution(
@@ -313,6 +329,9 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         budget_usd: Decimal | None = None,
         cas_client: GcsCasClient | None = None,
         job_transport: CloudRunJobTransport | None = None,
+        deploy_transport: CloudRunDeployTransport | None = None,
+        auto_reconcile: bool = True,
+        apply_lifecycle: bool = False,
         local_store: LocalStore | None = None,
         poll_interval_s: float = 5.0,
         stderr: TextIO | None = None,
@@ -338,6 +357,23 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         self.job_transport: CloudRunJobTransport = (
             job_transport if job_transport is not None else GcloudRunJobTransport()
         )
+        self.auto_reconcile = auto_reconcile
+        self.apply_lifecycle = apply_lifecycle
+        if deploy_transport is not None:
+            self.deploy_transport: CloudRunDeployTransport | None = deploy_transport
+        elif (
+            hasattr(self.job_transport, "describe_job_spec_hash")
+            and hasattr(self.job_transport, "upsert_job")
+            and hasattr(self.job_transport, "apply_bucket_lifecycle")
+        ):
+            self.deploy_transport = cast(CloudRunDeployTransport, self.job_transport)
+        elif isinstance(self.job_transport, GcloudRunJobTransport):
+            self.deploy_transport = GcloudRunDeployTransport(
+                gcloud_prefix=self.job_transport._prefix,
+                uses_wsl=self.job_transport._uses_wsl,
+            )
+        else:
+            self.deploy_transport = None
         self.local_store = local_store
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         self.last_provenance: Provenance | None = None
@@ -695,6 +731,24 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         exec_name = ""
         t0 = time.monotonic()
         try:
+            if self.auto_reconcile and self.target.cpu is not None:
+                if self.deploy_transport is None:
+                    raise RuntimeError(
+                        f"Cloud Run target {self.target.name!r} declares cpu={self.target.cpu} "
+                        "with auto_reconcile=True, but deploy_transport is None; pass "
+                        "deploy_transport or set auto_reconcile=False"
+                    )
+                reconcile_cloudrun_job(
+                    self.target,
+                    self.platform,
+                    self.env_lock,
+                    env_name=env_name,
+                    transport=self.deploy_transport,
+                    apply_lifecycle=self.apply_lifecycle,
+                    use_cache=True,
+                    stderr=self.stderr,
+                )
+
             spec_inputs, spec_params = encode_call_kwargs(
                 target_obj.fn, call_kwargs, self.cas_client, local_store=self.local_store
             )

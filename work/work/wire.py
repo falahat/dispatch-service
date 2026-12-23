@@ -1148,6 +1148,7 @@ def execute_run_spec(
     scratch_src: Path | None = None,
     models_lock_path: Path | None = None,
     models_root: Path | None = None,
+    pre_exec_hook: Callable[[], Any] | None = None,
     stderr: TextIO | None = None,
 ) -> RunResult:
     """Container-side `work exec-spec`: hydrate inputs, apply dirty overlay, run & publish."""
@@ -1175,6 +1176,8 @@ def execute_run_spec(
     ) as store:
         ex: LocalInProcExecutor | None = None
         try:
+            if pre_exec_hook is not None:
+                pre_exec_hook()
             eff_src = base_src
             if spec.dirty_bundle_ref is not None or spec.dirty_deleted_paths:
                 b_bytes = (

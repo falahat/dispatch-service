@@ -24,6 +24,11 @@ from .cloudrun import (
     CloudRunPushExecutor,
     sync_telemetry_from_target,
 )
+from .cloudrun_deploy import (
+    prepare_container_environment,
+    resolve_exec_spec_config,
+    verify_cuda_available,
+)
 from .config import (
     CloudRunTargetSpec,
     EnvLock,
@@ -1101,21 +1106,25 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
 
 
 def _cmd_exec_spec(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
-    raw_spec = args.spec_path or os.environ.get("WORK_RUN_SPEC", "")
-    if not str(raw_spec).strip():
-        raise ValueError("exec-spec requires a spec_path argument or WORK_RUN_SPEC env var")
-    cfg = load_client_config()
-    cas_raw = args.cas_dir or os.environ.get("CAS_CACHE_DIR") or str(cfg.local_cas_dir)
-    backing_raw = args.backing_cas_dir or os.environ.get("WORK_BACKING_CAS_DIR") or ""
-    app_src_raw = args.app_src or os.environ.get("APP_SRC") or ""
+    cfg = resolve_exec_spec_config(
+        spec_path=args.spec_path,
+        cas_dir=args.cas_dir,
+        backing_cas_dir=args.backing_cas_dir,
+        app_src=args.app_src,
+        scratch_src=args.scratch_src,
+        models_lock=args.models_lock,
+        models_root=args.models_root,
+    )
+    prepare_container_environment(check_cuda=False)
     res = execute_run_spec(
-        Path(str(raw_spec)),
-        cas_dir=Path(cas_raw),
-        backing_dir=Path(backing_raw) if backing_raw.strip() else None,
-        app_src=Path(app_src_raw) if app_src_raw.strip() else None,
-        scratch_src=Path(args.scratch_src) if args.scratch_src else None,
-        models_lock_path=Path(args.models_lock) if args.models_lock else None,
-        models_root=_resolve_models_root(args),
+        cfg.spec_path,
+        cas_dir=cfg.cas_dir,
+        backing_dir=cfg.backing_dir,
+        app_src=cfg.app_src,
+        scratch_src=cfg.scratch_src,
+        models_lock_path=(cfg.models_lock if cfg.models_lock_explicit else None),
+        models_root=cfg.models_root,
+        pre_exec_hook=(verify_cuda_available if cfg.require_cuda else None),
         stderr=stderr,
     )
     stdout.write(

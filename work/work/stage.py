@@ -135,7 +135,7 @@ class Stage(Generic[P, R]):
         resources: Resources | Callable[..., Resources] | None = None,
         env: str | None = None, data_files: Sequence[str | Path] = (),
         dynamic_modules: Sequence[str] = (), op: str | None = None,
-        op_version: int = 1, lane: str | None = None,
+        op_version: int = 1, lane: str | None = None, register: bool = True,
     ) -> None:
         self.fn = fn
         self.op = op if op is not None else normalize_op(fn.__module__, fn.__qualname__)
@@ -148,7 +148,8 @@ class Stage(Generic[P, R]):
         functools.update_wrapper(self, fn)
         self._sig = inspect.signature(fn)
         self._hints = _safe_hints(fn)
-        _record_symbol(_registered_stages, fn)
+        if register:
+            _record_symbol(_registered_stages, fn)
 
     @property
     def signature(self) -> inspect.Signature:
@@ -225,19 +226,20 @@ def stage(
     resources: Resources | Callable[..., Resources] | None = None,
     env: str | None = None, data_files: Sequence[str | Path] = (),
     dynamic_modules: Sequence[str] = (), op: str | None = None,
-    op_version: int = 1, lane: str | None = None,
+    op_version: int = 1, lane: str | None = None, register: bool = True,
 ) -> Callable[[Callable[P, R]], Stage[P, R]]: ...
 def stage(
     fn: Callable[P, R] | None = None, *, gpu: str | Resources | None = None,
     resources: Resources | Callable[..., Resources] | None = None,
     env: str | None = None, data_files: Sequence[str | Path] = (),
     dynamic_modules: Sequence[str] = (), op: str | None = None,
-    op_version: int = 1, lane: str | None = None,
+    op_version: int = 1, lane: str | None = None, register: bool = True,
 ) -> Stage[P, R] | Callable[[Callable[P, R]], Stage[P, R]]:
     def _wrap(target: Callable[P, R]) -> Stage[P, R]:
         return Stage(
             target, gpu=gpu, resources=resources, env=env, data_files=data_files,
             dynamic_modules=dynamic_modules, op=op, op_version=op_version, lane=lane,
+            register=register,
         )
 
     return _wrap(fn) if fn is not None else _wrap

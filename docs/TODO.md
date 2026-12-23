@@ -25,7 +25,7 @@ The plane already covers these parts:
 Each contract change below bumps the contract version and cites its rows in
 [DISPATCH_PLANE.md](DISPATCH_PLANE.md).
 
-### Resume from a checkpoint
+### Resume from a checkpoint (tracked for later)
 - Now: a failed or expired lease requeues the job as `attempt+1`, which starts again
   from its inputs (`contracts/states.json`). Progress belongs to the current attempt
   (`contracts/COMMAND.md`).
@@ -34,11 +34,12 @@ Each contract change below bumps the contract version and cites its rows in
   in `invoke-progress.json`. Give the next attempt the previous attempt's last progress
   object, so it fetches that checkpoint and continues.
 
-### Cloud GPU workers on demand
-- Now: workers are machines installed ahead of time. The kit creates no machine and
-  calls no cloud API (`deploy/README.md`). Priced jobs wait for approval and reserve
-  against a cap that defaults to `$0.00`.
-- Need: approved, priced GPU work runs on a Cloud Run job task with an L4, or a VM.
+### Spot VM / pull-plane cloud GPU workers on demand (tracked for later)
+- Now: direct push-only Cloud Run Jobs (outbound-only via `work/`, with no plane
+  credentials and `$0.00` default budget cap) cover on-demand Cloud Run GPU tasks
+  without exposing home machines to the internet. Pull-plane workers remain installed
+  ahead of time (`deploy/README.md`).
+- Need (only if spot VMs or pull-plane cloud workers are later required):
   - The owner, 2026-11-19: "Under no cicrcumstance can bigboi be open to the internet.
     Why would your design need bigboi to be addressible/accessible FROM the worker
     jobs?" So a cloud task never connects to the plane or the tailnet. A runner at home
@@ -46,3 +47,17 @@ Each contract change below bumps the contract version and cites its rows in
     through Google's API, downloads the outputs and deletes the bucket copy. The task
     holds no plane credential and touches only its bucket.
   - Cloud stays off without explicit per-task permission.
+
+## Work SDK & Cloud Run backlog (tracked for later)
+
+### Optional `[targets.cloudrun-cpu]` target in `us-central1` (tracked for later)
+- Declare a CPU-only Cloud Run target (`vram_mb = 0`) sharing the same regional bucket
+  (e.g. `pose-bw-c1`) with `cloudrun-blackwell` so `gpu="none"` stages (such as
+  `room_sfm_ba` CPU `pycolmap`) run off-GPU with free same-region GCS handoff once
+  split out of GPU stages.
+
+### Empirical peak-VRAM & duration calibration on production workloads (tracked for later)
+- Validate and calibrate empirical peak-VRAM / duration predictions and static stage
+  `min_vram_mb` floors against real production telemetry in `telemetry/runs/` (e.g.
+  high-view-count inputs such as 642-view `da3_window=64` peaking at `23.68 GiB`) as
+  cold-run history accumulates.

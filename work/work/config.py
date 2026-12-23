@@ -19,6 +19,7 @@ from .hashing import canonical_json, sha256_bytes
 from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
+RoutingPolicy = Literal["cheapest", "fastest"]
 
 _TARGET_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GCP_IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
@@ -201,6 +202,14 @@ class PlatformConfig:
     dirty: DirtyConfig = field(default_factory=DirtyConfig)
     jit_cache_prefix: str = "jit-cache"
     targets: dict[str, CloudRunTargetSpec] = field(default_factory=dict)
+    default_policy: RoutingPolicy = "cheapest"
+
+    def __post_init__(self) -> None:
+        if self.default_policy not in ("cheapest", "fastest"):
+            raise ValueError(
+                f"Invalid default_policy {self.default_policy!r}; "
+                "expected 'cheapest' or 'fastest'"
+            )
 
     def env_for(self, name: str | None = None) -> EnvSpec:
         key = name or self.default_env
@@ -342,6 +351,12 @@ def load_platform_config(path: Path) -> PlatformConfig:
             max_timeout_s=int(t.get("max_timeout_s", 10800)),
             gcs_cas_mount=str(t.get("gcs_cas_mount", "/gcs/cas")),
         )
+    raw_policy = proj.get("default_policy", "cheapest")
+    if not isinstance(raw_policy, str) or raw_policy not in ("cheapest", "fastest"):
+        raise ValueError(
+            f"Invalid [project].default_policy {raw_policy!r}; expected 'cheapest' or 'fastest'"
+        )
+    default_policy: RoutingPolicy = "fastest" if raw_policy == "fastest" else "cheapest"
     return PlatformConfig(
         str(proj.get("name", Path(path).parent.name)),
         str(proj.get("default_env", next(iter(envs), "default"))),
@@ -351,6 +366,7 @@ def load_platform_config(path: Path) -> PlatformConfig:
         dirty,
         str(raw.get("cache", {}).get("jit_cache_prefix", "jit-cache")),
         targets,
+        default_policy=default_policy,
     )
 
 

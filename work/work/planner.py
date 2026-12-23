@@ -28,12 +28,19 @@ from typing import (
     get_origin,
 )
 
-from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
+from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, RoutingPolicy
+from .cost import (
+    DEFAULT_LINK_PROFILES,
+    InputTransferSource,
+    LinkProfile,
+    estimate_transfer_cost,
+)
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
     _DigestOnlyStore,
     check_git_state,
+    describe_memory_disqualifications,
     ensure_clean_or_warn,
     probe_local_gpu_info,
     quantize_usd,
@@ -49,12 +56,19 @@ from .hashing import (
 )
 from .models import ModelLockEntry, resolve_model_ref
 from .overlay import resolve_git_toplevel
-from .predictor import MIN_HIST_RUNS, StagePrediction, predict_stage, predict_stage_outputs
+from .predictor import (
+    MIN_HIST_RUNS,
+    StagePrediction,
+    predict_stage,
+    predict_stage_memory,
+    predict_stage_outputs,
+)
 from .stage import (
     ManifestBlobReader,
     Stage,
     _coerce_value,
     _safe_hints,
+    _single_handle_stats,
     _slot_key,
     _SymbolicDir,
     _SymbolicFile,
@@ -99,6 +113,7 @@ __all__ = [
     "PinnedWorkflowEstimate",
     "PlannedStageEntry",
     "ResolvedEnv",
+    "annotate_candidates_with_input_transfers",
     "compute_max_cost_usd",
     "compute_task_timeout_s",
     "estimate_pinned_workflow_cost",
@@ -108,12 +123,17 @@ __all__ = [
     "has_unpredicted_symbolic_handle",
     "is_handle_type",
     "is_ref_in_local_store",
+    "is_target_hw_qualified",
     "iter_handles",
     "probe_alt_cloud_cache",
     "probe_cloud_targets_cache",
     "probe_local_then_gcs_cache",
     "probe_ranked_cloud_cache",
+    "qualified_cloud_targets",
     "record_stage_cache_hit",
+    "resolve_handle_transfer_bytes",
+    "stage_has_min_history",
+    "target_has_remote_transfer",
     "unmaterialized_output",
 ]
 
@@ -191,6 +211,68 @@ class BudgetLedger:
             self._remaining_usd = max(
                 _ZERO, self._remaining_usd + (reserved_usd - spent_usd)
             )
+
+    def reserve_transfer(
+        self, amount_usd: Decimal, *, cap_usd: Decimal | None = None
+    ) -> Decimal:
+        """Atomically verify & reserve a known transfer charge `amount_usd`."""
+        if amount_usd <= _ZERO:
+            return _ZERO
+        with self._lock:
+            eff = min(cap_usd, self._remaining_usd) if cap_usd is not None else self._remaining_usd
+            if amount_usd > eff:
+                raise BudgetExceededError(
+                    f"Transfer cost ${amount_usd:.2f} exceeds remaining budget ${eff:.2f}"
+                )
+            self._remaining_usd -= amount_usd
+            return amount_usd
+
+    def reserve_cloud_transfer(
+        self,
+        *,
+        cap_usd: Decimal | None,
+        xfer_charge: Decimal,
+        est_total: Decimal | None,
+        pred_compute_est: Decimal | None,
+        cost_estimate_usd: Decimal | None,
+        validate_timeout: Callable[[Decimal], int],
+    ) -> tuple[Decimal, Decimal]:
+        """Atomically validate total+compute budget & timeout, then reserve `xfer_charge`."""
+        with self._lock:
+            rem_locked = self._remaining_usd
+            eff_locked = min(cap_usd, rem_locked) if cap_usd is not None else rem_locked
+            if xfer_charge > eff_locked:
+                raise BudgetExceededError(
+                    f"Transfer cost ${xfer_charge:.2f} exceeds remaining budget ${eff_locked:.2f}"
+                )
+            compute_budget = eff_locked - xfer_charge
+            if est_total is not None and est_total > eff_locked:
+                raise BudgetExceededError(
+                    f"Estimated total cost ${est_total:.2f} exceeds remaining budget "
+                    f"${eff_locked:.2f}"
+                )
+            if pred_compute_est is not None and pred_compute_est > compute_budget:
+                raise BudgetExceededError(
+                    f"Estimated compute cost ${pred_compute_est:.2f} plus transfer "
+                    f"${xfer_charge:.2f} exceeds remaining budget ${eff_locked:.2f}"
+                )
+            if cost_estimate_usd is not None and cost_estimate_usd > compute_budget:
+                raise BudgetExceededError(
+                    f"cost_estimate_usd ${cost_estimate_usd:.2f} plus transfer "
+                    f"${xfer_charge:.2f} exceeds budget ${eff_locked:.2f}"
+                )
+            validate_timeout(compute_budget)
+            if xfer_charge > _ZERO:
+                self._remaining_usd -= xfer_charge
+                return xfer_charge, compute_budget
+            return _ZERO, compute_budget
+
+    def refund_transfer(self, amount_usd: Decimal) -> None:
+        """Atomically refund an unincurred transfer reservation back into the shared ledger."""
+        if amount_usd <= _ZERO:
+            return
+        with self._lock:
+            self._remaining_usd += amount_usd
 
 
 def record_stage_cache_hit(
@@ -273,7 +355,7 @@ class CompositeBlobReader:
         fallback_readers: Callable[[], Sequence[ManifestBlobReader]] | None = None,
     ) -> None:
         self._local = local_store
-        self._ref_readers = ref_readers or {}
+        self._ref_readers = {} if ref_readers is None else ref_readers
         self._fallback_fn = fallback_readers
         self._found_readers: dict[str, ManifestBlobReader] = {}
 
@@ -327,6 +409,127 @@ def extract_stage_features_stateless(
     return params, in_meta, in_stats
 
 
+def resolve_handle_transfer_bytes(
+    handle: File[Any] | Dir[Any], reader: ManifestBlobReader | None
+) -> int | None:
+    """Resolve recursive payload bytes for transfer estimation (`None` if unknown).
+
+    Uses `ArtifactRef.effective_payload_bytes` for blobs and `ArtifactRef.payload_bytes` when
+    recorded on size-aware manifests; NEVER falls back to `ArtifactRef.size_bytes` for legacy
+    `kind == "manifest"` refs (which is only the tiny manifest JSON length).
+    """
+    if handle.ref is not None:
+        if handle.ref.kind == "blob" and isinstance(handle, File):
+            return max(0, int(handle.ref.effective_payload_bytes))
+        if handle.ref.kind == "manifest" and handle.ref.payload_bytes is not None:
+            return max(0, int(handle.ref.payload_bytes))
+    stats = _single_handle_stats(handle, reader)
+    if stats is not None and "total_bytes" in stats:
+        return max(0, int(stats["total_bytes"]))
+    return None
+
+
+def annotate_candidates_with_input_transfers(
+    candidates: Sequence[TargetSpec],
+    bound: Mapping[str, Any],
+    *,
+    local_store: LocalStore | None,
+    blob_reader: ManifestBlobReader | None,
+    ref_target_specs: Mapping[str, CloudRunTargetSpec],
+    symbolic_locations: (
+        Mapping[int, tuple[File[Any] | Dir[Any], CloudRunTargetSpec]] | None
+    ) = None,
+    link_profiles: Mapping[str, LinkProfile] = DEFAULT_LINK_PROFILES,
+) -> tuple[TargetSpec, ...]:
+    """Attach per-candidate `(transfer_wall_s, transfer_cost_usd)` from concrete/symbolic inputs."""
+    seen_digests: set[str] = set()
+    seen_ids: set[int] = set()
+    located_handles: list[tuple[int | None, bool, CloudRunTargetSpec | None]] = []
+    for h in iter_handles(bound):
+        if h.ref is not None:
+            if h.ref.digest in seen_digests:
+                continue
+            seen_digests.add(h.ref.digest)
+        else:
+            hid = id(h)
+            if hid in seen_ids:
+                continue
+            seen_ids.add(hid)
+        size_bytes = resolve_handle_transfer_bytes(h, blob_reader)
+        if size_bytes is not None and size_bytes <= 0:
+            continue
+        cloud_spec: CloudRunTargetSpec | None = None
+        if h.ref is not None:
+            cloud_spec = ref_target_specs.get(h.ref.digest)
+        elif symbolic_locations is not None:
+            sym_entry = symbolic_locations.get(id(h))
+            if sym_entry is not None and sym_entry[0] is h:
+                cloud_spec = sym_entry[1]
+        present_local = (
+            h._local_path is not None
+            or (
+                h.ref is not None
+                and local_store is not None
+                and is_ref_in_local_store(local_store, h.ref)
+            )
+            or (isinstance(h, _SymbolicFile | _SymbolicDir) and cloud_spec is None)
+        )
+        located_handles.append((size_bytes, present_local, cloud_spec))
+    if not located_handles:
+        return tuple(candidates)
+    out: list[TargetSpec] = []
+    for cand in candidates:
+        sources: list[InputTransferSource] = []
+        unknown_origin = False
+        for size_bytes, present_local, cloud_spec in located_handles:
+            if cand.tier == "local" and present_local:
+                continue
+            if not present_local and cloud_spec is None:
+                # Remote handle with untracked origin: transfer cost & latency are UNKNOWN.
+                unknown_origin = True
+                continue
+            if cloud_spec is not None:
+                same_bucket = bool(
+                    cand.tier == "cloud"
+                    and cloud_spec.bucket
+                    and cand.bucket
+                    and cloud_spec.bucket == cand.bucket
+                )
+                same_prefix = (
+                    cloud_spec.cas_prefix.strip("/") == cand.cas_prefix.strip("/")
+                )
+                if same_bucket and same_prefix:
+                    continue
+                if cand.tier != "local" and present_local:
+                    sources.append(InputTransferSource(size_bytes=size_bytes, tier="local"))
+                else:
+                    sources.append(
+                        InputTransferSource(
+                            size_bytes=size_bytes,
+                            tier="cloud",
+                            bucket=cloud_spec.bucket,
+                            cas_prefix=cloud_spec.cas_prefix,
+                        )
+                    )
+            elif cand.tier != "local" and present_local:
+                sources.append(InputTransferSource(size_bytes=size_bytes, tier="local"))
+        if unknown_origin:
+            xfer_s: float | None = None
+            xfer_usd: Decimal | None = None
+        else:
+            xfer_s, xfer_usd = estimate_transfer_cost(
+                sources,
+                dst_tier=cand.tier,
+                dst_bucket=cand.bucket,
+                dst_cas_prefix=cand.cas_prefix,
+                link_profiles=link_profiles,
+            )
+        out.append(
+            dataclasses.replace(cand, transfer_wall_s=xfer_s, transfer_cost_usd=xfer_usd)
+        )
+    return tuple(out)
+
+
 def estimate_stage_candidates(
     store: Store | None,
     stage: Stage[Any, Any],
@@ -336,18 +539,42 @@ def estimate_stage_candidates(
     input_meta: Mapping[str, Any] | None = None,
     input_stats: Mapping[str, Mapping[str, int]] | None = None,
     local_gpu_model: str = "",
+    input_sources: Sequence[InputTransferSource] | None = None,
+    link_profiles: Mapping[str, LinkProfile] = DEFAULT_LINK_PROFILES,
 ) -> tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]]:
-    """Shared cost estimator (`predict_stage` when >= 3 cold runs exist, else `None` / UNKNOWN)."""
+    """Shared cost, memory, and transfer estimator (`predict_stage` + hardware-invariant memory)."""
+    base_cands: list[TargetSpec] = []
+    for cand in candidates:
+        if input_sources is not None:
+            xfer_s, xfer_usd = estimate_transfer_cost(
+                input_sources,
+                dst_tier=cand.tier,
+                dst_bucket=cand.bucket,
+                dst_cas_prefix=cand.cas_prefix,
+                link_profiles=link_profiles,
+            )
+            base_cands.append(
+                dataclasses.replace(cand, transfer_wall_s=xfer_s, transfer_cost_usd=xfer_usd)
+            )
+        else:
+            base_cands.append(cand)
     if store is None:
-        return tuple(candidates), {}
+        return tuple(base_cands), {}
     eff_gpu = (
         local_gpu_model
         if local_gpu_model
-        else (probe_local_gpu_info()[0] if any(c.tier == "local" for c in candidates) else "")
+        else (probe_local_gpu_info()[0] if any(c.tier == "local" for c in base_cands) else "")
+    )
+    stage_vram_mb, stage_rss_mb = predict_stage_memory(
+        store,
+        op=stage.op,
+        semantic_params=semantic_params,
+        input_meta=input_meta,
+        input_stats=input_stats,
     )
     updated: list[TargetSpec] = []
     preds: dict[str, StagePrediction] = {}
-    for cand in candidates:
+    for cand in base_cands:
         pred = predict_stage(
             store,
             op=stage.op,
@@ -358,9 +585,34 @@ def estimate_stage_candidates(
             input_meta=input_meta,
             input_stats=input_stats,
         )
+        eff_vram = (
+            pred.peak_vram_mb
+            if (pred is not None and pred.peak_vram_mb is not None)
+            else (stage_vram_mb if stage_vram_mb is not None else cand.predicted_peak_vram_mb)
+        )
+        eff_rss = (
+            pred.peak_rss_mb
+            if (pred is not None and pred.peak_rss_mb is not None)
+            else (stage_rss_mb if stage_rss_mb is not None else cand.predicted_peak_rss_mb)
+        )
         if pred is not None:
             preds[cand.node] = pred
-            updated.append(dataclasses.replace(cand, estimated_wall_s=pred.wall_s))
+            updated.append(
+                dataclasses.replace(
+                    cand,
+                    estimated_wall_s=pred.wall_s,
+                    predicted_peak_vram_mb=eff_vram,
+                    predicted_peak_rss_mb=eff_rss,
+                )
+            )
+        elif eff_vram != cand.predicted_peak_vram_mb or eff_rss != cand.predicted_peak_rss_mb:
+            updated.append(
+                dataclasses.replace(
+                    cand,
+                    predicted_peak_vram_mb=eff_vram,
+                    predicted_peak_rss_mb=eff_rss,
+                )
+            )
         else:
             updated.append(cand)
     return tuple(updated), preds
@@ -860,7 +1112,7 @@ def probe_local_then_gcs_cache(
     return LocalOrGcsProbe(None, None, None, ak, eff_dirty, comps)
 
 
-def _stage_has_min_history(store: Store | None, op: str) -> bool:
+def stage_has_min_history(store: Store | None, op: str) -> bool:
     if store is None:
         return False
     return len(store.query_stage_runs(exact_op=op, status="ok", limit=MIN_HIST_RUNS)) >= (
@@ -868,27 +1120,76 @@ def _stage_has_min_history(store: Store | None, op: str) -> bool:
     )
 
 
-def _qualified_cloud_targets(
+def is_target_hw_qualified(
+    res: Resources, cand: TargetSpec, all_cands: Sequence[TargetSpec]
+) -> bool:
+    shared_vram = max(
+        (c.predicted_peak_vram_mb for c in all_cands if c.predicted_peak_vram_mb is not None),
+        default=None,
+    )
+    shared_rss = max(
+        (c.predicted_peak_rss_mb for c in all_cands if c.predicted_peak_rss_mb is not None),
+        default=None,
+    )
+    req_vram = (
+        cand.predicted_peak_vram_mb if cand.predicted_peak_vram_mb is not None else shared_vram
+    )
+    req_rss = (
+        cand.predicted_peak_rss_mb if cand.predicted_peak_rss_mb is not None else shared_rss
+    )
+    try:
+        select_target(
+            res,
+            [cand],
+            budget_usd=None,
+            predicted_peak_vram_mb=req_vram,
+            predicted_peak_rss_mb=req_rss,
+        )
+        return True
+    except NoQualifiedTargetError:
+        return False
+
+
+def qualified_cloud_targets(
     res: Resources, candidates: Sequence[TargetSpec]
 ) -> tuple[TargetSpec, ...]:
     return tuple(
         c
         for c in candidates
-        if c.tier == "cloud"
-        and (res.gpu != "required" or (c.vram_mb > 0 and c.vram_mb >= res.min_vram_mb))
-        and (c.ram_mb <= 0 or c.ram_mb >= res.min_ram_mb)
-        and c.egress == res.egress
+        if c.tier == "cloud" and is_target_hw_qualified(res, c, candidates)
+    )
+
+
+def target_has_remote_transfer(cand: TargetSpec) -> bool:
+    """Return True when `cand` requires moving non-zero or unknown remote input data."""
+    return (
+        cand.transfer_cost_usd is None
+        or cand.transfer_cost_usd > _ZERO
+        or cand.transfer_wall_s is None
+        or cand.transfer_wall_s > 0.0
     )
 
 
 def _rank_cloud_cache_targets(
-    res: Resources, hw_chosen: TargetSpec, est_cands: Sequence[TargetSpec]
+    res: Resources,
+    hw_chosen: TargetSpec,
+    est_cands: Sequence[TargetSpec],
+    *,
+    policy: RoutingPolicy = "cheapest",
 ) -> tuple[TargetSpec, ...]:
-    """Order telemetry-ranked (total-$) target first, then `hw_chosen` ($/hr) if distinct."""
-    pref = select_target(res, est_cands, budget_usd=None)
+    """Order policy-ranked cloud target first, then `hw_chosen` & other qualified cloud targets."""
+    cloud_qual = list(qualified_cloud_targets(res, est_cands))
+    pref: TargetSpec | None = None
+    if cloud_qual:
+        try:
+            pref = select_target(res, cloud_qual, budget_usd=None, policy=policy)
+        except NoQualifiedTargetError:
+            pref = None
     ordered: list[TargetSpec] = []
-    for cand in (pref, hw_chosen):
-        if cand.tier == "cloud" and all(c.node != cand.node for c in ordered):
+    for cand in (pref, hw_chosen, *cloud_qual):
+        if cand is not None and cand.tier == "cloud" and all(
+            c.node != cand.node for c in ordered
+        ):
             ordered.append(cand)
     return tuple(ordered)
 
@@ -897,19 +1198,23 @@ def _cheapest_predicted_for_blocked(
     res: Resources,
     est_cands: Sequence[TargetSpec],
     preds: Mapping[str, StagePrediction],
+    *,
+    policy: RoutingPolicy = "cheapest",
 ) -> StagePrediction | None:
-    """Return the cheapest predicted qualified target's `StagePrediction` when budget blocks all."""
+    """Return preferred predicted qualified target's `StagePrediction` when budget blocks all."""
     try:
-        pref = select_target(res, est_cands, budget_usd=None)
+        pref = select_target(res, est_cands, budget_usd=None, policy=policy)
     except NoQualifiedTargetError:
         pref = None
     if pref is not None and pref.node in preds:
         return preds[pref.node]
     qual_preds = [
-        preds[c.node] for c in _qualified_cloud_targets(res, est_cands) if c.node in preds
+        preds[c.node] for c in qualified_cloud_targets(res, est_cands) if c.node in preds
     ]
     if not qual_preds:
         return None
+    if policy == "fastest":
+        return min(qual_preds, key=lambda p: (p.wall_s, p.cost_usd))
     return min(qual_preds, key=lambda p: (p.cost_usd, p.wall_s))
 
 
@@ -1012,20 +1317,10 @@ def probe_ranked_cloud_cache(
     res: Resources,
     hw_chosen: TargetSpec,
     candidates: Sequence[TargetSpec],
-    allow_multi_target_est: bool,
-    estimate_fn: Callable[[], tuple[TargetSpec, ...]],
+    policy: RoutingPolicy = "cheapest",
 ) -> CloudCacheProbe[R, C]:
-    """Shared telemetry-ranked cloud cache probe used across lookup, dispatch, and dry-run plan."""
-    est_cands: tuple[TargetSpec, ...] | None = None
-    if (
-        allow_multi_target_est
-        and len(_qualified_cloud_targets(res, candidates)) >= 2
-        and _stage_has_min_history(local_store, stage.op)
-    ):
-        est_cands = estimate_fn()
-    probe_targets = _rank_cloud_cache_targets(
-        res, hw_chosen, est_cands if est_cands is not None else candidates
-    )
+    """Shared policy-ranked cloud cache probe used across lookup, dispatch, and dry-run plan."""
+    probe_targets = _rank_cloud_cache_targets(res, hw_chosen, candidates, policy=policy)
     return probe_cloud_targets_cache(
         local_store,
         platform,
@@ -1033,7 +1328,7 @@ def probe_ranked_cloud_cache(
         stage,
         bound,
         probe_targets,
-        est_cands=est_cands,
+        est_cands=tuple(candidates),
     )
 
 
@@ -1079,6 +1374,9 @@ class PlannedStageEntry:
     predicted_output_meta: dict[str, Any] = field(default_factory=dict)
     predicted_output_stats: dict[str, dict[str, int]] = field(default_factory=dict)
     max_cost_usd: Decimal | None = None
+    disqualified_reasons: tuple[str, ...] = ()
+    transfer_wall_s: float | None = 0.0
+    transfer_cost_usd: Decimal | None = _ZERO
 
 
 @dataclass(frozen=True)
@@ -1160,6 +1458,7 @@ class DryRunPlanExecutor:
         dirty: bool | None = None,
         explain_miss: bool = False,
         pinned_env: str | None = None,
+        policy: RoutingPolicy | None = None,
         cloudrun_executor_factory: (
             Callable[[CloudRunTargetSpec], CloudCacheClient] | None
         ) = None,
@@ -1169,12 +1468,18 @@ class DryRunPlanExecutor:
             raise ValueError("Cannot pass both clean=True and dirty=True")
         if budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO:
             raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
+        eff_policy: RoutingPolicy = policy if policy is not None else platform.default_policy
+        if eff_policy not in ("cheapest", "fastest"):
+            raise ValueError(
+                f"Invalid routing policy {eff_policy!r}; expected 'cheapest' or 'fastest'"
+            )
         self.local_store = local_store
         self.platform = platform
         self.exec_target = exec_target
         self.local_target = local_target
         self.budget_usd = budget_usd
         self.remaining_budget_usd = budget_usd
+        self.policy: RoutingPolicy = eff_policy
         self.env_lock = env_lock
         self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
         self.models_root = Path(models_root) if models_root is not None else None
@@ -1214,9 +1519,14 @@ class DryRunPlanExecutor:
             runner_node=local_target.node,
             stderr=self.stderr,
         )
+        self._plan_lock = threading.Lock()
         self._cloudrun_factory = cloudrun_executor_factory
         self._cloudrun_executors: dict[str, CloudCacheClient] = {}
         self._ref_readers: dict[str, ManifestBlobReader] = {}
+        self._ref_target_specs: dict[str, CloudRunTargetSpec] = {}
+        self._symbolic_locations: dict[
+            int, tuple[File[Any] | Dir[Any], CloudRunTargetSpec]
+        ] = {}
         self._blob_reader = CompositeBlobReader(
             self.local_store,
             ref_readers=self._ref_readers,
@@ -1230,10 +1540,24 @@ class DryRunPlanExecutor:
         self._checked_stages: int = 0
         self.traced_complete: bool = True
 
-    def _register_plan_readers(self, value: Any, reader: ManifestBlobReader) -> None:
+    def _register_plan_readers(
+        self,
+        value: Any,
+        reader: ManifestBlobReader,
+        target_spec: CloudRunTargetSpec | None = None,
+    ) -> None:
         for handle in iter_handles(value):
             if handle.ref is not None:
                 self._ref_readers[handle.ref.digest] = reader
+                if target_spec is not None:
+                    self._ref_target_specs[handle.ref.digest] = target_spec
+
+    def _register_symbolic_location(
+        self, value: Any, target_spec: CloudRunTargetSpec
+    ) -> None:
+        for handle in iter_handles(value):
+            if handle.ref is None:
+                self._symbolic_locations[id(handle)] = (handle, target_spec)
 
     def _get_cloudrun_executor(self, cr_target: CloudRunTargetSpec) -> CloudCacheClient:
         if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
@@ -1264,6 +1588,24 @@ class DryRunPlanExecutor:
         return tuple(diffs) if diffs else ("cached output blobs missing/evicted",)
 
     def _plan_call(
+        self,
+        stage: Stage[Any, R],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        budget_usd: Decimal | None = None,
+        cost_estimate_usd: Decimal | None = None,
+    ) -> R:
+        with self._plan_lock:
+            return self._plan_call_locked(
+                stage,
+                args,
+                kwargs,
+                budget_usd=budget_usd,
+                cost_estimate_usd=cost_estimate_usd,
+            )
+
+    def _plan_call_locked(
         self,
         stage: Stage[Any, R],
         args: tuple[Any, ...],
@@ -1305,14 +1647,22 @@ class DryRunPlanExecutor:
         def _predict_candidates() -> tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]]:
             nonlocal cached_est
             if cached_est is None:
-                if has_unpred_sym or not _stage_has_min_history(self.local_store, stage.op):
-                    cached_est = (self.candidates, {})
+                xfer_cands = annotate_candidates_with_input_transfers(
+                    self.candidates,
+                    bound,
+                    local_store=self.local_store,
+                    blob_reader=self._blob_reader,
+                    ref_target_specs=self._ref_target_specs,
+                    symbolic_locations=self._symbolic_locations,
+                )
+                if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
+                    cached_est = (xfer_cands, {})
                 else:
                     params, in_meta, in_stats = _get_feats()
                     cached_est = estimate_stage_candidates(
                         self.local_store,
                         stage,
-                        self.candidates,
+                        xfer_cands,
                         semantic_params=params,
                         input_meta=in_meta,
                         input_stats=in_stats,
@@ -1320,7 +1670,7 @@ class DryRunPlanExecutor:
             return cached_est
 
         def _predict_outputs() -> tuple[dict[str, Any], dict[str, dict[str, int]], R]:
-            if has_unpred_sym or not _stage_has_min_history(self.local_store, stage.op):
+            if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
                 return {}, {}, cast(R, unmaterialized_output(stage.return_type))
             params, in_meta, in_stats = _get_feats()
             p_meta, p_stats = predict_stage_outputs(
@@ -1389,9 +1739,12 @@ class DryRunPlanExecutor:
             )
             return sym_out
 
+        est_cands, preds = _predict_candidates()
+        dq_reasons = describe_memory_disqualifications(res, est_cands)
+
         hw_chosen: TargetSpec | None = None
         try:
-            hw_chosen = select_target(res, self.candidates, budget_usd=None)
+            hw_chosen = select_target(res, est_cands, budget_usd=None, policy=self.policy)
         except NoQualifiedTargetError as exc:
             if self._strict_hw:
                 if self.clean:
@@ -1420,6 +1773,7 @@ class DryRunPlanExecutor:
                         blocked_error=exc,
                         predicted_output_meta=p_meta,
                         predicted_output_stats=p_stats,
+                        disqualified_reasons=dq_reasons,
                     )
                 )
                 return sym_out
@@ -1427,9 +1781,70 @@ class DryRunPlanExecutor:
         else:
             advisory_tgt = ""
 
-        if hw_chosen is None or hw_chosen.tier == "local":
-            t_node = hw_chosen.node if hw_chosen is not None else advisory_tgt
-            t_tier = hw_chosen.tier if hw_chosen is not None else None
+        eff_budget = (
+            min(budget_usd, self.remaining_budget_usd)
+            if budget_usd is not None
+            else self.remaining_budget_usd
+        )
+        has_concrete_unknown_xfer = any(
+            not isinstance(h, _SymbolicFile | _SymbolicDir)
+            and (
+                (
+                    h._local_path is None
+                    and h.ref is not None
+                    and not is_ref_in_local_store(self.local_store, h.ref)
+                    and h.ref.digest not in self._ref_target_specs
+                )
+                or resolve_handle_transfer_bytes(h, self._blob_reader) is None
+            )
+            for h in iter_handles(bound)
+        )
+        allow_cold_sym_xfer = (
+            has_unpred_sym and eff_budget > _ZERO and not has_concrete_unknown_xfer
+        )
+        local_cand = next((c for c in est_cands if c.tier == "local"), None)
+        local_ok = local_cand is not None and is_target_hw_qualified(res, local_cand, est_cands)
+        has_cloud = bool(qualified_cloud_targets(res, est_cands))
+
+        def _record_local_miss(chosen_local: TargetSpec, miss_reasons: tuple[str, ...]) -> R:
+            miss_pred = _predict_miss()
+            loc_est = chosen_local.estimated_cost_usd()
+            if loc_est is not None and loc_est > _ZERO:
+                self.remaining_budget_usd = max(_ZERO, self.remaining_budget_usd - loc_est)
+            self.entries.append(
+                PlannedStageEntry(
+                    stage.op,
+                    env_spec.name,
+                    res,
+                    chosen_local.node,
+                    chosen_local.tier,
+                    None,
+                    False,
+                    loc_est,
+                    _ZERO,
+                    None,
+                    miss_reasons=miss_reasons,
+                    prediction=preds.get(chosen_local.node),
+                    predicted_output_meta=miss_pred.output_meta,
+                    predicted_output_stats=miss_pred.output_stats,
+                    disqualified_reasons=dq_reasons,
+                    transfer_wall_s=chosen_local.transfer_wall_s,
+                    transfer_cost_usd=chosen_local.transfer_cost_usd,
+                )
+            )
+            return miss_pred.symbolic_output
+
+        if hw_chosen is None or local_ok:
+            t_node = (
+                local_cand.node
+                if local_cand is not None
+                else (hw_chosen.node if hw_chosen is not None else advisory_tgt)
+            )
+            t_tier = (
+                local_cand.tier
+                if local_cand is not None
+                else (hw_chosen.tier if hw_chosen is not None else None)
+            )
             if not has_sym:
                 prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
                 rec = self.local_executor._check_hit(prep)
@@ -1442,8 +1857,16 @@ class DryRunPlanExecutor:
                     )
                     self.entries.append(
                         PlannedStageEntry(
-                            stage.op, env_spec.name, res, t_node, t_tier,
-                            rec, True, _ZERO, _ZERO, None,
+                            stage.op,
+                            env_spec.name,
+                            res,
+                            t_node if hw_chosen is not None else advisory_tgt,
+                            t_tier if hw_chosen is not None else None,
+                            rec,
+                            True,
+                            _ZERO,
+                            _ZERO,
+                            None,
                         )
                     )
                     return val
@@ -1451,17 +1874,68 @@ class DryRunPlanExecutor:
             else:
                 self.local_executor._validate_stage_clean(stage)
                 reasons = ()
-            miss_pred = _predict_miss()
-            self.entries.append(
-                PlannedStageEntry(
-                    stage.op, env_spec.name, res, t_node, t_tier,
-                    None, False, _ZERO, _ZERO, None, miss_reasons=reasons,
-                    prediction=miss_pred.preds.get(t_node) if t_tier == "local" else None,
-                    predicted_output_meta=miss_pred.output_meta,
-                    predicted_output_stats=miss_pred.output_stats,
+            if hw_chosen is None:
+                miss_pred = _predict_miss()
+                self.entries.append(
+                    PlannedStageEntry(
+                        stage.op,
+                        env_spec.name,
+                        res,
+                        advisory_tgt,
+                        None,
+                        None,
+                        False,
+                        _ZERO,
+                        _ZERO,
+                        None,
+                        miss_reasons=reasons,
+                        predicted_output_meta=miss_pred.output_meta,
+                        predicted_output_stats=miss_pred.output_stats,
+                        disqualified_reasons=dq_reasons,
+                    )
                 )
-            )
-            return miss_pred.symbolic_output
+                return miss_pred.symbolic_output
+            try:
+                budget_chosen: TargetSpec | None = select_target(
+                    res,
+                    est_cands,
+                    budget_usd=eff_budget,
+                    policy=self.policy,
+                    allow_unknown_transfer=allow_cold_sym_xfer,
+                )
+            except BudgetExceededError as exc:
+                if has_sym or not has_cloud:
+                    miss_pred = _predict_miss()
+                    self.entries.append(
+                        PlannedStageEntry(
+                            stage.op,
+                            env_spec.name,
+                            res,
+                            "UNAVAILABLE",
+                            None,
+                            None,
+                            False,
+                            _ZERO,
+                            _ZERO,
+                            None,
+                            miss_reasons=reasons,
+                            blocked_error=exc,
+                            prediction=preds.get(hw_chosen.node),
+                            predicted_output_meta=miss_pred.output_meta,
+                            predicted_output_stats=miss_pred.output_stats,
+                            disqualified_reasons=dq_reasons,
+                        )
+                    )
+                    return miss_pred.symbolic_output
+                budget_chosen = None
+            if (
+                budget_chosen is not None
+                and budget_chosen.tier == "local"
+                and (has_sym or not (has_cloud and target_has_remote_transfer(budget_chosen)))
+            ):
+                return _record_local_miss(budget_chosen, reasons)
+            if budget_chosen is not None and budget_chosen.tier == "cloud":
+                hw_chosen = budget_chosen
 
         # Cloud Run target qualified by capability: validate --clean & check cache FIRST ($0.00!).
         reasons = ()
@@ -1477,9 +1951,8 @@ class DryRunPlanExecutor:
                 bound,
                 res=res,
                 hw_chosen=hw_chosen,
-                candidates=self.candidates,
-                allow_multi_target_est=(self.pinned_env is None),
-                estimate_fn=lambda: _predict_candidates()[0],
+                candidates=est_cands,
+                policy=self.policy,
             )
             probed_ak = probe.action_key
             probed_dirty = probe.is_dirty
@@ -1487,7 +1960,11 @@ class DryRunPlanExecutor:
             if probe.hit is not None:
                 hit = probe.hit
                 if hit.source == "gcs":
-                    self._register_plan_readers(hit.value, hit.executor.cas_client)
+                    self._register_plan_readers(
+                        hit.value,
+                        hit.executor.cas_client,
+                        self.platform.target_for(hit.target.node),
+                    )
                 self.entries.append(
                     PlannedStageEntry(
                         stage.op,
@@ -1511,23 +1988,26 @@ class DryRunPlanExecutor:
         if self.pinned_env is not None:
             cr_t = self.platform.target_for(hw_chosen.node)
             miss_pred = _predict_miss()
-            pred = miss_pred.preds.get(hw_chosen.node)
-            pin_est: Decimal | None = (
-                quantize_usd(pred.cost_usd) if pred is not None else None
-            )
-            pin_timeout: int | None
-            if self.budget_usd > _ZERO:
-                try:
-                    pin_timeout = compute_task_timeout_s(cr_t, self.budget_usd)
-                except BudgetExceededError:
-                    pin_timeout = None
-            else:
-                pin_timeout = None
-            pin_max = (
-                compute_max_cost_usd(cr_t, self.budget_usd, pin_timeout)
-                if pin_timeout is not None
-                else None
-            )
+            pred = preds.get(hw_chosen.node)
+            pin_est: Decimal | None = hw_chosen.estimated_cost_usd()
+            pin_timeout: int | None = None
+            pin_max: Decimal | None = None
+            if hw_chosen.transfer_cost_usd is not None and self.budget_usd > _ZERO:
+                pin_xfer = quantize_usd(hw_chosen.transfer_cost_usd)
+                pin_compute_budget = self.budget_usd - pin_xfer
+                if pin_compute_budget > _ZERO:
+                    try:
+                        pin_timeout = compute_task_timeout_s(cr_t, pin_compute_budget)
+                    except BudgetExceededError:
+                        pin_timeout = None
+                if pin_timeout is not None:
+                    pin_max = min(
+                        quantize_usd(self.budget_usd),
+                        quantize_usd(
+                            compute_max_cost_usd(cr_t, pin_compute_budget, pin_timeout) + pin_xfer
+                        ),
+                    )
+            self._register_symbolic_location(miss_pred.symbolic_output, cr_t)
             self.entries.append(
                 PlannedStageEntry(
                     stage.op,
@@ -1545,24 +2025,28 @@ class DryRunPlanExecutor:
                     predicted_output_meta=miss_pred.output_meta,
                     predicted_output_stats=miss_pred.output_stats,
                     max_cost_usd=pin_max,
+                    disqualified_reasons=dq_reasons,
+                    transfer_wall_s=hw_chosen.transfer_wall_s,
+                    transfer_cost_usd=hw_chosen.transfer_cost_usd,
                 )
             )
             return miss_pred.symbolic_output
 
         # Cache missed: predict cost/dims and enforce remaining budget fail-closed.
-        eff_budget = (
-            min(budget_usd, self.remaining_budget_usd)
-            if budget_usd is not None
-            else self.remaining_budget_usd
-        )
         miss_pred = _predict_miss()
-        est_cands = miss_pred.est_cands
-        preds = miss_pred.preds
         p_meta = miss_pred.output_meta
         p_stats = miss_pred.output_stats
         sym_out = miss_pred.symbolic_output
         try:
-            chosen = select_target(res, est_cands, budget_usd=eff_budget)
+            chosen = select_target(
+                res,
+                est_cands,
+                budget_usd=eff_budget,
+                policy=self.policy,
+                allow_unknown_transfer=allow_cold_sym_xfer,
+            )
+            if chosen.tier == "local":
+                return _record_local_miss(chosen, reasons)
             if not has_sym and probed_ak is not None and chosen.node not in probed_nodes:
                 alt_cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
                 if (
@@ -1575,7 +2059,9 @@ class DryRunPlanExecutor:
                     )
                 ) is not None:
                     alt_rec, alt_val = alt_hit
-                    self._register_plan_readers(alt_val, alt_cr_ex.cas_client)
+                    self._register_plan_readers(
+                        alt_val, alt_cr_ex.cas_client, self.platform.target_for(chosen.node)
+                    )
                     self.entries.append(
                         PlannedStageEntry(
                             stage.op,
@@ -1591,12 +2077,23 @@ class DryRunPlanExecutor:
                         )
                     )
                     return alt_val
-            if cost_estimate_usd is not None and cost_estimate_usd > eff_budget:
+            if chosen.transfer_cost_usd is None:
+                if not allow_cold_sym_xfer:
+                    raise BudgetExceededError(
+                        f"Transfer cost for target {chosen.node!r} is UNKNOWN and cannot be "
+                        f"verified within budget ${eff_budget:.2f}"
+                    )
+                xfer_charge = _ZERO
+            else:
+                xfer_charge = quantize_usd(chosen.transfer_cost_usd)
+            compute_budget = eff_budget - xfer_charge
+            if cost_estimate_usd is not None and cost_estimate_usd > compute_budget:
                 raise BudgetExceededError(
-                    f"cost_estimate_usd ${cost_estimate_usd:.2f} exceeds budget ${eff_budget:.2f}"
+                    f"cost_estimate_usd ${cost_estimate_usd:.2f} plus transfer "
+                    f"${xfer_charge:.2f} exceeds budget ${eff_budget:.2f}"
                 )
             cr_t = self.platform.target_for(chosen.node)
-            timeout_s = compute_task_timeout_s(cr_t, eff_budget)
+            timeout_s = compute_task_timeout_s(cr_t, compute_budget)
         except (BudgetExceededError, NoQualifiedTargetError) as exc:
             self.entries.append(
                 PlannedStageEntry(
@@ -1612,23 +2109,36 @@ class DryRunPlanExecutor:
                     None,
                     miss_reasons=reasons,
                     blocked_error=exc,
-                    prediction=_cheapest_predicted_for_blocked(res, est_cands, preds),
+                    prediction=_cheapest_predicted_for_blocked(
+                        res, est_cands, preds, policy=self.policy
+                    ),
                     predicted_output_meta=p_meta,
                     predicted_output_stats=p_stats,
+                    disqualified_reasons=dq_reasons,
                 )
             )
             return sym_out
 
         pred_est = chosen.estimated_cost_usd()
         if cost_estimate_usd is not None:
+            tot_with_override = quantize_usd(cost_estimate_usd + xfer_charge)
             eff_est: Decimal | None = (
-                max(pred_est, cost_estimate_usd) if pred_est is not None else cost_estimate_usd
+                max(pred_est, tot_with_override)
+                if pred_est is not None
+                else tot_with_override
             )
         else:
             eff_est = pred_est
-        max_cost = compute_max_cost_usd(cr_t, eff_budget, timeout_s)
-        if eff_est is not None:
-            self.remaining_budget_usd = max(_ZERO, self.remaining_budget_usd - eff_est)
+        max_cost = min(
+            quantize_usd(eff_budget),
+            quantize_usd(compute_max_cost_usd(cr_t, compute_budget, timeout_s) + xfer_charge),
+        )
+        plan_deduct = (
+            eff_est if eff_est is not None else (xfer_charge if xfer_charge > _ZERO else None)
+        )
+        if plan_deduct is not None:
+            self.remaining_budget_usd = max(_ZERO, self.remaining_budget_usd - plan_deduct)
+        self._register_symbolic_location(sym_out, cr_t)
         self.entries.append(
             PlannedStageEntry(
                 stage.op,
@@ -1646,6 +2156,9 @@ class DryRunPlanExecutor:
                 predicted_output_meta=p_meta,
                 predicted_output_stats=p_stats,
                 max_cost_usd=max_cost,
+                disqualified_reasons=dq_reasons,
+                transfer_wall_s=chosen.transfer_wall_s,
+                transfer_cost_usd=chosen.transfer_cost_usd,
             )
         )
         return sym_out
@@ -1656,10 +2169,17 @@ class DryRunPlanExecutor:
     def lookup(
         self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> R | None:
+        with self._plan_lock:
+            return self._lookup_locked(stage, args, kwargs)
+
+    def _lookup_locked(
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> R | None:
         self._checked_stages += 1
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         has_sym = has_symbolic_value(bound)
+        has_unpred_sym = has_sym and has_unpredicted_symbolic_handle(bound)
         req_locked = (self.exec_target != "local") and bool(self.platform.targets)
         if self.pinned_env is not None and env_spec.name != self.pinned_env:
             if self.clean:
@@ -1693,43 +2213,61 @@ class DryRunPlanExecutor:
                     stderr=self.stderr,
                 )
             return None
+
+        xfer_cands = annotate_candidates_with_input_transfers(
+            self.candidates,
+            bound,
+            local_store=self.local_store,
+            blob_reader=self._blob_reader,
+            ref_target_specs=self._ref_target_specs,
+            symbolic_locations=self._symbolic_locations,
+        )
+        if not has_unpred_sym and stage_has_min_history(self.local_store, stage.op):
+            params, in_meta, in_stats = extract_stage_features_stateless(
+                stage, bound, reader=self._blob_reader
+            )
+            est_cands = estimate_stage_candidates(
+                self.local_store,
+                stage,
+                xfer_cands,
+                semantic_params=params,
+                input_meta=in_meta,
+                input_stats=in_stats,
+            )[0]
+        else:
+            est_cands = xfer_cands
+
         hw_chosen: TargetSpec | None = None
         try:
-            hw_chosen = select_target(res, self.candidates, budget_usd=None)
+            hw_chosen = select_target(res, est_cands, budget_usd=None, policy=self.policy)
         except NoQualifiedTargetError:
             if self._strict_hw:
                 raise
-        if hw_chosen is None or hw_chosen.tier == "local":
+        local_cand = next((c for c in est_cands if c.tier == "local"), None)
+        local_ok = local_cand is not None and is_target_hw_qualified(res, local_cand, est_cands)
+        has_cloud = bool(qualified_cloud_targets(res, est_cands))
+        if hw_chosen is None or local_ok:
             if has_sym:
                 self.local_executor._validate_stage_clean(stage)
                 return None
             prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
             rec = self.local_executor._check_hit(prep)
-            if rec is None:
+            if rec is not None:
+                return cast(
+                    R,
+                    reconstruct_stage_output(
+                        stage.return_type, rec.outputs, rec.meta, store=self.local_store
+                    ),
+                )
+            if hw_chosen is None or (
+                hw_chosen.tier == "local"
+                and not (has_cloud and target_has_remote_transfer(hw_chosen))
+            ):
                 return None
-            return cast(
-                R,
-                reconstruct_stage_output(
-                    stage.return_type, rec.outputs, rec.meta, store=self.local_store
-                ),
-            )
         if has_sym:
             cr_ex = self._get_cloudrun_executor(self.platform.target_for(hw_chosen.node))
             cr_ex.resolve_env_and_dirty(stage.env)
             return None
-
-        def _est_lu() -> tuple[TargetSpec, ...]:
-            params, in_meta, in_stats = extract_stage_features_stateless(
-                stage, bound, reader=self._blob_reader
-            )
-            return estimate_stage_candidates(
-                self.local_store,
-                stage,
-                self.candidates,
-                semantic_params=params,
-                input_meta=in_meta,
-                input_stats=in_stats,
-            )[0]
 
         probe = probe_ranked_cloud_cache(
             self.local_store,
@@ -1739,14 +2277,17 @@ class DryRunPlanExecutor:
             bound,
             res=res,
             hw_chosen=hw_chosen,
-            candidates=self.candidates,
-            allow_multi_target_est=(self.pinned_env is None),
-            estimate_fn=_est_lu,
+            candidates=est_cands,
+            policy=self.policy,
         )
         if probe.hit is None:
             return None
         if probe.hit.source == "gcs":
-            self._register_plan_readers(probe.hit.value, probe.hit.executor.cas_client)
+            self._register_plan_readers(
+                probe.hit.value,
+                probe.hit.executor.cas_client,
+                self.platform.target_for(probe.hit.target.node),
+            )
         return probe.hit.value
 
     def submit(

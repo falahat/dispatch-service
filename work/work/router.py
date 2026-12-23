@@ -1,10 +1,11 @@
-"""Composite per-stage auto-routing executor (`local ($0) > cheapest qualified Cloud Run`)."""
+"""Composite per-stage auto-routing executor supporting `cheapest` and `fastest` policies."""
 
 from __future__ import annotations
 
 import dataclasses
 import os
 import sys
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -12,11 +13,12 @@ from pathlib import Path
 from typing import Any, Literal, TextIO, TypeVar, cast
 
 from .cloudrun import CloudRunPushExecutor
-from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
+from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, RoutingPolicy
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
     probe_local_gpu_info,
+    quantize_usd,
     select_target,
 )
 from .gcs import GcsCasClient, validate_identity
@@ -26,14 +28,19 @@ from .overlay import resolve_git_toplevel
 from .planner import (
     BudgetLedger,
     CompositeBlobReader,
+    annotate_candidates_with_input_transfers,
     compute_task_timeout_s,
     estimate_stage_candidates,
     extract_stage_features_stateless,
     is_ref_in_local_store,
+    is_target_hw_qualified,
     iter_handles,
     probe_alt_cloud_cache,
     probe_ranked_cloud_cache,
+    qualified_cloud_targets,
     record_stage_cache_hit,
+    stage_has_min_history,
+    target_has_remote_transfer,
 )
 from .stage import Stage, reconstruct_stage_output
 from .store import LocalStore
@@ -64,7 +71,7 @@ class StageRouteRecord:
 
 
 class AutoRoutingExecutor:
-    """Composite per-stage router (`local ($0) > cheapest qualified Cloud Run target`)."""
+    """Composite per-stage router supporting `cheapest` and `fastest` policies."""
 
     def __init__(
         self,
@@ -83,6 +90,7 @@ class AutoRoutingExecutor:
         explain_miss: bool = False,
         pdb_on_error: bool = False,
         budget_usd: Decimal | None = None,
+        policy: RoutingPolicy | None = None,
         cloudrun_executor_factory: (
             Callable[[CloudRunTargetSpec], CloudRunPushExecutor] | None
         ) = None,
@@ -93,9 +101,15 @@ class AutoRoutingExecutor:
             raise ValueError("Cannot pass both clean=True and dirty=True")
         if local_target.tier != "local":
             raise ValueError(f"local_target must have tier='local', got {local_target.tier!r}")
+        eff_policy: RoutingPolicy = policy if policy is not None else platform.default_policy
+        if eff_policy not in ("cheapest", "fastest"):
+            raise ValueError(
+                f"Invalid routing policy {eff_policy!r}; expected 'cheapest' or 'fastest'"
+            )
         eff_budget = budget_usd if budget_usd is not None else platform.default_max_cost_usd
         self._budget_ledger = BudgetLedger(eff_budget)
         self.budget_usd = eff_budget
+        self.policy: RoutingPolicy = eff_policy
         self.local_store = local_store
         self.platform = platform
         self.local_target = local_target
@@ -131,9 +145,11 @@ class AutoRoutingExecutor:
             runner_node=local_target.node,
             stderr=self.stderr,
         )
+        self._state_lock = threading.Lock()
         self._cloudrun_factory = cloudrun_executor_factory
         self._cloudrun_executors: dict[str, CloudRunPushExecutor] = {}
         self._ref_sources: dict[str, GcsCasClient] = {}
+        self._ref_target_specs: dict[str, CloudRunTargetSpec] = {}
         self._ref_target_names: dict[str, str] = {}
         self.routed_stages: list[StageRouteRecord] = []
         self.checked_stage_count: int = 0
@@ -148,8 +164,9 @@ class AutoRoutingExecutor:
         return self._cloudrun_executors
 
     def _get_cloudrun_executor(self, cr_target: CloudRunTargetSpec) -> CloudRunPushExecutor:
-        if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
-            return existing
+        with self._state_lock:
+            if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
+                return existing
         if self._cloudrun_factory is not None:
             cr_ex = self._cloudrun_factory(cr_target)
         else:
@@ -169,45 +186,74 @@ class AutoRoutingExecutor:
                 stderr=self.stderr,
             )
         cr_ex.share_budget_ledger(self._budget_ledger)
-        self._cloudrun_executors[cr_target.name] = cr_ex
-        return cr_ex
+        with self._state_lock:
+            existing = self._cloudrun_executors.get(cr_target.name)
+            if existing is not None:
+                return existing
+            self._cloudrun_executors[cr_target.name] = cr_ex
+            return cr_ex
 
     def _register_output_refs(
-        self, value: Any, cas_client: GcsCasClient, target_name: str = ""
+        self,
+        value: Any,
+        cas_client: GcsCasClient,
+        target_spec: CloudRunTargetSpec | None = None,
     ) -> None:
-        for handle in iter_handles(value):
-            if handle.ref is not None:
-                self._ref_sources[handle.ref.digest] = cas_client
-                if target_name:
-                    self._ref_target_names[handle.ref.digest] = target_name
+        with self._state_lock:
+            for handle in iter_handles(value):
+                if handle.ref is not None:
+                    self._ref_sources[handle.ref.digest] = cas_client
+                    if target_spec is not None:
+                        self._ref_target_specs[handle.ref.digest] = target_spec
+                        self._ref_target_names[handle.ref.digest] = target_spec.name
 
     def ref_source_target(self, digest: str) -> str | None:
-        return self._ref_target_names.get(digest)
+        with self._state_lock:
+            return self._ref_target_names.get(digest)
 
     def _find_remote_source(self, digest: str) -> GcsCasClient:
-        if (src := self._ref_sources.get(digest)) is not None:
-            return src
+        with self._state_lock:
+            if (src := self._ref_sources.get(digest)) is not None:
+                return src
         for t_spec in self.platform.targets.values():
             cas = self._get_cloudrun_executor(t_spec).cas_client
             if cas.has_blob(digest):
-                self._ref_sources[digest] = cas
+                with self._state_lock:
+                    self._ref_sources[digest] = cas
+                    self._ref_target_specs[digest] = t_spec
+                    self._ref_target_names[digest] = t_spec.name
                 return cas
         raise CasMissError(digest)
 
-    def ensure_handles_in_local_store(self, value: Any) -> None:
+    def ensure_handles_in_local_store(
+        self,
+        value: Any,
+        *,
+        on_transfer_start: Callable[[], None] | None = None,
+    ) -> bool:
         """Hydrate any GCS-backed `File`/`Dir` handles in `value` into `self.local_store`."""
+        downloaded = False
         for handle in iter_handles(value):
             if handle._local_path is not None or handle.ref is None:
                 continue
             if is_ref_in_local_store(self.local_store, handle.ref):
                 continue
             src_cas = self._find_remote_source(handle.ref.digest)
+            if not downloaded and on_transfer_start is not None:
+                on_transfer_start()
             src_cas.download_to_local_store(handle.ref, self.local_store)
+            downloaded = True
+        return downloaded
 
     def _ensure_handles_available_for_cloudrun(
-        self, value: Any, dest_cas: GcsCasClient
-    ) -> None:
+        self,
+        value: Any,
+        dest_cas: GcsCasClient,
+        *,
+        on_transfer_start: Callable[[], None] | None = None,
+    ) -> bool:
         """Bridge cross-bucket handles (`GCS_A -> LocalStore`) before `dest_cas` upload."""
+        bridged = False
         for handle in iter_handles(value):
             if handle._local_path is not None or handle.ref is None:
                 continue
@@ -216,16 +262,49 @@ class AutoRoutingExecutor:
             if is_ref_in_local_store(self.local_store, handle.ref):
                 continue
             src_cas = self._find_remote_source(handle.ref.digest)
+            if not bridged and on_transfer_start is not None:
+                on_transfer_start()
             src_cas.download_to_local_store(handle.ref, self.local_store)
+            bridged = True
+        return bridged
 
     def _blob_reader(self) -> CompositeBlobReader:
+        with self._state_lock:
+            ref_snapshot = dict(self._ref_sources)
         return CompositeBlobReader(
             self.local_store,
-            ref_readers=self._ref_sources,
+            ref_readers=ref_snapshot,
             fallback_readers=lambda: tuple(
                 self._get_cloudrun_executor(t).cas_client for t in self.platform.targets.values()
             ),
         )
+
+    def _estimate_candidates_for_bound(
+        self, stage: Stage[Any, Any], bound: Mapping[str, Any]
+    ) -> tuple[TargetSpec, ...]:
+        reader = self._blob_reader()
+        with self._state_lock:
+            ref_specs = dict(self._ref_target_specs)
+        xfer_cands = annotate_candidates_with_input_transfers(
+            self.candidates,
+            bound,
+            local_store=self.local_store,
+            blob_reader=reader,
+            ref_target_specs=ref_specs,
+        )
+        if not stage_has_min_history(self.local_store, stage.op):
+            return xfer_cands
+        params, in_meta, in_stats = extract_stage_features_stateless(
+            stage, bound, reader=reader
+        )
+        return estimate_stage_candidates(
+            self.local_store,
+            stage,
+            xfer_cands,
+            semantic_params=params,
+            input_meta=in_meta,
+            input_stats=in_stats,
+        )[0]
 
     def _emit_miss_diff(self, op: str, comps: dict[str, Any]) -> None:
         if self.explain_miss and (hist := self.local_store.ac_get_history(op, limit=1)):
@@ -236,29 +315,25 @@ class AutoRoutingExecutor:
     def lookup(
         self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> R | None:
-        self.checked_stage_count += 1
+        with self._state_lock:
+            self.checked_stage_count += 1
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        hw_chosen = select_target(res, self.candidates, budget_usd=None)
-        if hw_chosen.tier == "local":
+        est_cands = self._estimate_candidates_for_bound(stage, bound)
+        hw_chosen = select_target(res, est_cands, budget_usd=None, policy=self.policy)
+        local_cand = next((c for c in est_cands if c.tier == "local"), None)
+        local_ok = local_cand is not None and is_target_hw_qualified(res, local_cand, est_cands)
+        has_cloud = bool(qualified_cloud_targets(res, est_cands))
+        if local_ok:
             val = self.local_executor.lookup(stage, args, kwargs)
             if val is not None:
                 self.last_provenance = self.local_executor.last_provenance
-            return val
-
-        def _est() -> tuple[TargetSpec, ...]:
-            params, in_meta, in_stats = extract_stage_features_stateless(
-                stage, bound, reader=self._blob_reader()
-            )
-            return estimate_stage_candidates(
-                self.local_store,
-                stage,
-                self.candidates,
-                semantic_params=params,
-                input_meta=in_meta,
-                input_stats=in_stats,
-            )[0]
+                return val
+            if hw_chosen.tier == "local" and not (
+                has_cloud and target_has_remote_transfer(hw_chosen)
+            ):
+                return None
 
         probe = probe_ranked_cloud_cache(
             self.local_store,
@@ -268,9 +343,8 @@ class AutoRoutingExecutor:
             bound,
             res=res,
             hw_chosen=hw_chosen,
-            candidates=self.candidates,
-            allow_multi_target_est=True,
-            estimate_fn=_est,
+            candidates=est_cands,
+            policy=self.policy,
         )
         if probe.hit is None:
             return None
@@ -278,10 +352,51 @@ class AutoRoutingExecutor:
         probe.hit.executor.last_provenance = prov
         if probe.hit.source == "gcs":
             self._register_output_refs(
-                probe.hit.value, probe.hit.executor.cas_client, probe.hit.executor.target.name
+                probe.hit.value,
+                probe.hit.executor.cas_client,
+                self.platform.target_for(probe.hit.target.node),
             )
         self.last_provenance = prov
         return probe.hit.value
+
+    def _dispatch_local(
+        self,
+        stage: Stage[Any, R],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        bound: Mapping[str, Any],
+        chosen: TargetSpec,
+        *,
+        budget_usd: Decimal | None,
+    ) -> tuple[R, Provenance]:
+        if chosen.transfer_cost_usd is None:
+            raise BudgetExceededError(
+                f"Transfer cost for target {chosen.node!r} is UNKNOWN and cannot be verified "
+                "within remaining budget"
+            )
+        loc_xfer = quantize_usd(chosen.transfer_cost_usd)
+        loc_reserved = self._budget_ledger.reserve_transfer(loc_xfer, cap_usd=budget_usd)
+        loc_incurred = False
+
+        def _mark_local_incurred() -> None:
+            nonlocal loc_incurred
+            loc_incurred = True
+
+        try:
+            if self.ensure_handles_in_local_store(
+                bound, on_transfer_start=_mark_local_incurred
+            ):
+                loc_incurred = True
+            val, prov = self.local_executor._run_with_prov(stage, args, kwargs)
+        finally:
+            if loc_reserved > _ZERO and not loc_incurred:
+                self._budget_ledger.refund_transfer(loc_reserved)
+        self.last_provenance = prov
+        with self._state_lock:
+            self.routed_stages.append(
+                StageRouteRecord(stage.op, chosen.node, chosen.tier, prov.cached)
+            )
+        return val, prov
 
     def _dispatch(
         self,
@@ -302,13 +417,17 @@ class AutoRoutingExecutor:
             or cost_estimate_usd < _ZERO
         ):
             raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
-        self.checked_stage_count += 1
+        with self._state_lock:
+            self.checked_stage_count += 1
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        hw_chosen = select_target(res, self.candidates, budget_usd=None)
+        est_cands = self._estimate_candidates_for_bound(stage, bound)
+        hw_chosen = select_target(res, est_cands, budget_usd=None, policy=self.policy)
+        local_cand = next((c for c in est_cands if c.tier == "local"), None)
+        local_ok = local_cand is not None and is_target_hw_qualified(res, local_cand, est_cands)
 
-        if hw_chosen.tier == "local":
+        if local_ok:
             if stage.op not in self.local_executor.bust_ops:
                 prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
                 if (hit_rec := self.local_executor._check_hit(prep)) is not None:
@@ -325,41 +444,44 @@ class AutoRoutingExecutor:
                     self.local_executor.last_provenance = prov
                     self.last_provenance = prov
                     gpu_model, _ = probe_local_gpu_info()
+                    assert local_cand is not None
                     record_stage_cache_hit(
                         self.local_store,
                         stage,
                         hit_rec,
                         val,
-                        runner_node=hw_chosen.node,
+                        runner_node=local_cand.node,
                         is_dirty=self.local_executor.dirty,
                         head_sha=self.local_executor._resolve_git_sha(prep),
                         gpu_model=gpu_model,
                         cpu_count=os.cpu_count() or 0,
                     )
-                    self.routed_stages.append(
-                        StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, True)
-                    )
+                    with self._state_lock:
+                        self.routed_stages.append(
+                            StageRouteRecord(stage.op, local_cand.node, local_cand.tier, True)
+                        )
                     return val, prov
-            self.ensure_handles_in_local_store(bound)
-            val, prov = self.local_executor._run_with_prov(stage, args, kwargs)
-            self.last_provenance = prov
-            self.routed_stages.append(
-                StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, prov.cached)
-            )
-            return val, prov
-
-        def _est_cands() -> tuple[TargetSpec, ...]:
-            params, in_meta, in_stats = extract_stage_features_stateless(
-                stage, bound, reader=self._blob_reader()
-            )
-            return estimate_stage_candidates(
-                self.local_store,
-                stage,
-                self.candidates,
-                semantic_params=params,
-                input_meta=in_meta,
-                input_stats=in_stats,
-            )[0]
+            rem_local = self.remaining_budget_usd
+            eff_local_budget = min(budget_usd, rem_local) if budget_usd is not None else rem_local
+            has_cloud = bool(qualified_cloud_targets(res, est_cands))
+            try:
+                budget_chosen: TargetSpec | None = select_target(
+                    res, est_cands, budget_usd=eff_local_budget, policy=self.policy
+                )
+            except BudgetExceededError:
+                budget_chosen = None
+                if not has_cloud:
+                    raise
+            if (
+                budget_chosen is not None
+                and budget_chosen.tier == "local"
+                and not (has_cloud and target_has_remote_transfer(budget_chosen))
+            ):
+                return self._dispatch_local(
+                    stage, args, kwargs, bound, budget_chosen, budget_usd=budget_usd
+                )
+            if budget_chosen is not None and budget_chosen.tier == "cloud":
+                hw_chosen = budget_chosen
 
         probe = probe_ranked_cloud_cache(
             self.local_store,
@@ -369,9 +491,8 @@ class AutoRoutingExecutor:
             bound,
             res=res,
             hw_chosen=hw_chosen,
-            candidates=self.candidates,
-            allow_multi_target_est=True,
-            estimate_fn=_est_cands,
+            candidates=est_cands,
+            policy=self.policy,
         )
         if probe.hit is not None:
             hit = probe.hit
@@ -379,7 +500,9 @@ class AutoRoutingExecutor:
             hit.executor.last_provenance = prov
             if hit.source == "gcs":
                 self._register_output_refs(
-                    hit.value, hit.executor.cas_client, hit.executor.target.name
+                    hit.value,
+                    hit.executor.cas_client,
+                    self.platform.target_for(hit.target.node),
                 )
             self.last_provenance = prov
             record_stage_cache_hit(
@@ -391,16 +514,20 @@ class AutoRoutingExecutor:
                 is_dirty=probe.is_dirty,
                 head_sha=hit.resolved_env.head_sha,
             )
-            self.routed_stages.append(
-                StageRouteRecord(stage.op, hit.target.node, "cloud", True)
-            )
+            with self._state_lock:
+                self.routed_stages.append(
+                    StageRouteRecord(stage.op, hit.target.node, "cloud", True)
+                )
             return hit.value, prov
 
-        # Cache missed: predict cost (when >= 3 cold runs exist) and enforce remaining budget!
+        # Cache missed: enforce remaining budget under active routing policy!
         rem = self.remaining_budget_usd
         eff_budget = min(budget_usd, rem) if budget_usd is not None else rem
-        est_cands = probe.est_cands if probe.est_cands is not None else _est_cands()
-        chosen = select_target(res, est_cands, budget_usd=eff_budget)
+        chosen = select_target(res, est_cands, budget_usd=eff_budget, policy=self.policy)
+        if chosen.tier == "local":
+            return self._dispatch_local(
+                stage, args, kwargs, bound, chosen, budget_usd=budget_usd
+            )
         cr_ex = (
             probe.primary_executor
             if chosen.node == probe.probe_targets[0].node
@@ -418,7 +545,9 @@ class AutoRoutingExecutor:
                 alt_rec, val = alt_hit
                 prov = dataclasses.replace(alt_rec.provenance, cached=True)
                 cr_ex.last_provenance = prov
-                self._register_output_refs(val, cr_ex.cas_client, cr_ex.target.name)
+                self._register_output_refs(
+                    val, cr_ex.cas_client, self.platform.target_for(chosen.node)
+                )
                 self.last_provenance = prov
                 record_stage_cache_hit(
                     self.local_store,
@@ -429,34 +558,69 @@ class AutoRoutingExecutor:
                     is_dirty=probe.is_dirty,
                     head_sha=probe.resolved_env.head_sha,
                 )
-                self.routed_stages.append(
-                    StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
-                )
+                with self._state_lock:
+                    self.routed_stages.append(
+                        StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
+                    )
                 return val, prov
 
         self._emit_miss_diff(stage.op, probe.components)
-        if cost_estimate_usd is not None and cost_estimate_usd > eff_budget:
+        if chosen.transfer_cost_usd is None:
             raise BudgetExceededError(
-                f"cost_estimate_usd ${cost_estimate_usd:.2f} exceeds budget ${eff_budget:.2f}"
+                f"Transfer cost for target {chosen.node!r} is UNKNOWN and cannot be verified "
+                "within remaining budget"
             )
-        compute_task_timeout_s(cr_ex.target, eff_budget)
-
-        self._ensure_handles_available_for_cloudrun(bound, cr_ex.cas_client)
-        target_ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
-        chosen_env = (
-            probe.resolved_env
-            if chosen.node == probe.probe_targets[0].node
-            else cr_ex.resolve_env_and_dirty(stage.env)
+        xfer_charge = quantize_usd(chosen.transfer_cost_usd)
+        pred_compute_est: Decimal | None = (
+            quantize_usd(
+                chosen.cost_usd_per_hour
+                * Decimal(str(chosen.estimated_wall_s))
+                / Decimal(3600)
+            )
+            if chosen.estimated_wall_s is not None
+            else None
         )
-        outcome = cr_ex.execute_target(
-            target_ref,
-            stage,
-            bound,
-            budget_usd=budget_usd,
+        est_total = chosen.estimated_cost_usd()
+        xfer_reserved, compute_budget = self._budget_ledger.reserve_cloud_transfer(
+            cap_usd=budget_usd,
+            xfer_charge=xfer_charge,
+            est_total=est_total,
+            pred_compute_est=pred_compute_est,
             cost_estimate_usd=cost_estimate_usd,
-            skip_cache_check=True,
-            resolved_env=chosen_env,
+            validate_timeout=lambda cb: compute_task_timeout_s(cr_ex.target, cb),
         )
+        xfer_incurred = False
+
+        def _mark_xfer_incurred() -> None:
+            nonlocal xfer_incurred
+            xfer_incurred = True
+
+        try:
+            if self._ensure_handles_available_for_cloudrun(
+                bound, cr_ex.cas_client, on_transfer_start=_mark_xfer_incurred
+            ):
+                xfer_incurred = True
+            target_ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
+            chosen_env = (
+                probe.resolved_env
+                if chosen.node == probe.probe_targets[0].node
+                else cr_ex.resolve_env_and_dirty(stage.env)
+            )
+            exec_budget: Decimal | None = (
+                compute_budget if xfer_reserved > _ZERO else budget_usd
+            )
+            outcome = cr_ex.execute_target(
+                target_ref,
+                stage,
+                bound,
+                budget_usd=exec_budget,
+                cost_estimate_usd=cost_estimate_usd,
+                skip_cache_check=True,
+                resolved_env=chosen_env,
+            )
+        finally:
+            if xfer_reserved > _ZERO and not xfer_incurred:
+                self._budget_ledger.refund_transfer(xfer_reserved)
         val = cast(
             R,
             reconstruct_stage_output(
@@ -466,20 +630,25 @@ class AutoRoutingExecutor:
                 store=GcsReadMaterializer(cr_ex.cas_client, local_store=self.local_store),
             ),
         )
-        self._register_output_refs(val, cr_ex.cas_client, cr_ex.target.name)
-        prov = cr_ex.last_provenance or Provenance(
-            outcome.run_id,
-            stage.op,
-            "cloudrun",
-            "",
-            cached=outcome.cached,
-            runner_node=cr_ex.target.name,
-            wall_s=outcome.wall_s,
+        self._register_output_refs(val, cr_ex.cas_client, cr_ex.target)
+        prov = (
+            Provenance.from_dict(outcome.result.provenance)
+            if outcome.result.provenance
+            else Provenance(
+                outcome.run_id,
+                stage.op,
+                "cloudrun",
+                "",
+                cached=outcome.cached,
+                runner_node=cr_ex.target.name,
+                wall_s=outcome.wall_s,
+            )
         )
         self.last_provenance = prov
-        self.routed_stages.append(
-            StageRouteRecord(stage.op, chosen.node, chosen.tier, outcome.cached)
-        )
+        with self._state_lock:
+            self.routed_stages.append(
+                StageRouteRecord(stage.op, chosen.node, chosen.tier, outcome.cached)
+            )
         return val, prov
 
     def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:

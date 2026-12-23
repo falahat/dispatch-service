@@ -38,6 +38,7 @@ from .config import (
     EnvLock,
     EnvSpec,
     PlatformConfig,
+    RoutingPolicy,
     hash_lockfiles,
     hash_uv_lock_slice,
     load_client_config,
@@ -392,6 +393,19 @@ def _resolve_exec_target_arg(args: argparse.Namespace) -> str:
     return exec_target
 
 
+def _resolve_policy_arg(
+    args: argparse.Namespace, platform: PlatformConfig
+) -> RoutingPolicy:
+    raw = args.policy
+    if raw is None:
+        return platform.default_policy
+    if raw == "fastest":
+        return "fastest"
+    if raw == "cheapest":
+        return "cheapest"
+    raise ValueError(f"Invalid --policy {raw!r}; expected 'cheapest' or 'fastest'")
+
+
 def _load_env_lock_for_cli(
     args: argparse.Namespace, *, repo_root: Path | None = None
 ) -> EnvLock | None:
@@ -469,6 +483,7 @@ def _make_auto_routing_executor(
         explain_miss=bool(args.explain_miss),
         pdb_on_error=bool(args.pdb),
         budget_usd=Decimal(args.budget),
+        policy=_resolve_policy_arg(args, platform),
         cloudrun_executor_factory=lambda cr_t: _make_cloudrun_executor(
             cr_t, platform, args, local_store=local_store, stderr=stderr
         ),
@@ -503,6 +518,7 @@ def _make_plan_executor(
         dirty=True if args.dirty else (False if args.clean else None),
         explain_miss=bool(args.explain_miss),
         pinned_env=pinned_env,
+        policy=_resolve_policy_arg(args, platform),
         cloudrun_executor_factory=lambda cr_t: _make_cloudrun_executor(
             cr_t, platform, args, local_store=local_store, stderr=stderr
         ),
@@ -960,15 +976,41 @@ def _emit_planned_entry(
             )
         )
     else:
-        loc_est = entry.estimated_cost_usd if entry.estimated_cost_usd is not None else _ZERO
-        tgt = f"{entry.target_node} (${loc_est:.2f})"
+        if entry.cached:
+            tgt = f"{entry.target_node} ($0.00)"
+        elif entry.estimated_cost_usd is not None:
+            tgt = f"{entry.target_node} (${entry.estimated_cost_usd:.2f})"
+        else:
+            tgt = f"{entry.target_node} (UNKNOWN)"
+    xfer_note = ""
+    if not entry.cached:
+        has_time = entry.transfer_wall_s is not None and entry.transfer_wall_s >= 0.1
+        has_usd = (
+            entry.transfer_cost_usd is not None
+            and entry.transfer_cost_usd >= Decimal("0.01")
+        )
+        has_unknown = entry.transfer_wall_s is None or entry.transfer_cost_usd is None
+        if has_time or has_usd or has_unknown:
+            xs = (
+                f"+{entry.transfer_wall_s:.1f}s"
+                if entry.transfer_wall_s is not None
+                else "UNKNOWN"
+            )
+            xu = (
+                f"${entry.transfer_cost_usd:.2f}"
+                if entry.transfer_cost_usd is not None
+                else "UNKNOWN"
+            )
+            xfer_note = f" [xfer: {xs}/{xu}]"
     stdout.write(
         f"{indent}{entry.op:<32} {cache_note:<34} "
         f"vram>={entry.resources.min_vram_mb}MB ram>={entry.resources.min_ram_mb}MB "
-        f"-> {tgt}{pred_note}\n"
+        f"-> {tgt}{pred_note}{xfer_note}\n"
     )
     for reason in entry.miss_reasons:
         stdout.write(f"{indent}  miss: {reason}\n")
+    for dq in entry.disqualified_reasons:
+        stdout.write(f"{indent}  disqualified: {dq}\n")
 
 
 def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
@@ -979,10 +1021,15 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         raise ValueError(f"--budget must be >= 0.00, got {args.budget!r}")
     exec_target = _resolve_exec_target_arg(args)
     platform = _load_platform_for_cli(getattr(args, "platform", None))
+    policy = _resolve_policy_arg(args, platform)
     target = _load_target_obj(args.spec)
+    policy_desc = (
+        "fastest within budget"
+        if policy == "fastest"
+        else "cheapest (local > cheapest declared cloudrun target)"
+    )
     stdout.write(
-        f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; "
-        "policy: local > cheapest declared cloudrun target):\n"
+        f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; policy: {policy_desc}):\n"
     )
     store = _open_local_store(args.cas_dir, args.backing_cas_dir)
     plan_kw = _build_plan_call_kwargs(args, store, target)
@@ -1504,6 +1551,7 @@ def build_parser() -> argparse.ArgumentParser:
         io_p.add_argument(n, action="append", default=[])
     mode_p.add_argument("--target", dest="exec_target", default="auto")
     mode_p.add_argument("--local", action="store_true", default=False)
+    mode_p.add_argument("--policy", choices=("cheapest", "fastest"), default=None)
     _flags(mode_p, "--dirty", "--clean", "--explain-miss")
     _opts(
         mode_p,

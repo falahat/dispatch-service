@@ -573,6 +573,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 input_meta=in_meta,
                 input_stats=in_stats,
             )
+            select_target(res, est_cands, budget_usd=None)
             return res, est_cands, est_cands[0].estimated_cost_usd()
         if self.target.egress != env_spec.egress:
             raise NoQualifiedTargetError(
@@ -964,8 +965,12 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 store=GcsReadMaterializer(self.cas_client, local_store=self.local_store),
             ),
         )
-        prov = self.last_provenance or Provenance(
-            outcome.run_id, stage.op, "cloudrun", "",
-            cached=outcome.cached, runner_node=self.target.name, wall_s=outcome.wall_s,
+        prov = (
+            Provenance.from_dict(outcome.result.provenance)
+            if outcome.result.provenance
+            else Provenance(
+                outcome.run_id, stage.op, "cloudrun", "",
+                cached=outcome.cached, runner_node=self.target.name, wall_s=outcome.wall_s,
+            )
         )
         return CacheHit(value=val, provenance=prov)

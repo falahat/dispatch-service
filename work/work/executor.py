@@ -24,6 +24,7 @@ from .config import (
     CloudRunTargetSpec,
     EnvLock,
     PlatformConfig,
+    RoutingPolicy,
     git_revision_matches,
     load_client_config,
     validate_git_revision,
@@ -311,6 +312,12 @@ class TargetSpec:
     cost_usd_per_hour: Decimal = _ZERO
     idle: bool = True
     estimated_wall_s: float | None = None
+    bucket: str = ""
+    cas_prefix: str = ""
+    transfer_wall_s: float | None = 0.0
+    transfer_cost_usd: Decimal | None = _ZERO
+    predicted_peak_vram_mb: int | None = None
+    predicted_peak_rss_mb: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.node, str) or not self.node.strip():
@@ -324,6 +331,16 @@ class TargetSpec:
         for fname, ival in (("vram_mb", self.vram_mb), ("ram_mb", self.ram_mb)):
             if isinstance(ival, bool) or not isinstance(ival, int) or ival < 0:
                 raise ValueError(f"TargetSpec.{fname} must be a non-negative int, got {ival!r}")
+        for fname, opt_i in (
+            ("predicted_peak_vram_mb", self.predicted_peak_vram_mb),
+            ("predicted_peak_rss_mb", self.predicted_peak_rss_mb),
+        ):
+            if opt_i is not None and (
+                isinstance(opt_i, bool) or not isinstance(opt_i, int) or opt_i < 0
+            ):
+                raise ValueError(
+                    f"TargetSpec.{fname} must be a non-negative int or None, got {opt_i!r}"
+                )
         if (
             not isinstance(self.cost_usd_per_hour, Decimal)
             or self.cost_usd_per_hour.is_nan()
@@ -332,6 +349,16 @@ class TargetSpec:
         ):
             raise ValueError(
                 f"TargetSpec.cost_usd_per_hour must be finite >= 0, got {self.cost_usd_per_hour!r}"
+            )
+        if self.transfer_cost_usd is not None and (
+            not isinstance(self.transfer_cost_usd, Decimal)
+            or self.transfer_cost_usd.is_nan()
+            or self.transfer_cost_usd.is_infinite()
+            or self.transfer_cost_usd < _ZERO
+        ):
+            raise ValueError(
+                "TargetSpec.transfer_cost_usd must be finite >= 0 or None, "
+                f"got {self.transfer_cost_usd!r}"
             )
         if self.estimated_wall_s is not None and (
             isinstance(self.estimated_wall_s, bool)
@@ -343,15 +370,40 @@ class TargetSpec:
                 "TargetSpec.estimated_wall_s must be finite >= 0.0 or None, "
                 f"got {self.estimated_wall_s!r}"
             )
+        if self.transfer_wall_s is not None and (
+            isinstance(self.transfer_wall_s, bool)
+            or not isinstance(self.transfer_wall_s, int | float)
+            or not math.isfinite(float(self.transfer_wall_s))
+            or float(self.transfer_wall_s) < 0.0
+        ):
+            raise ValueError(
+                "TargetSpec.transfer_wall_s must be finite >= 0.0 or None, "
+                f"got {self.transfer_wall_s!r}"
+            )
+
+    def total_wall_s(self) -> float | None:
+        """Return predicted total wall seconds (`estimated_wall_s + transfer_wall_s`), or `None`."""
+        if self.estimated_wall_s is None or self.transfer_wall_s is None:
+            return None
+        return float(self.estimated_wall_s) + float(self.transfer_wall_s)
+
+    def exact_total_cost_usd(self) -> Decimal | None:
+        """Return unrounded predicted USD cost (compute + transfer), or `None` if UNKNOWN."""
+        if self.transfer_cost_usd is None:
+            return None
+        if self.cost_usd_per_hour <= _ZERO:
+            return self.transfer_cost_usd
+        if self.estimated_wall_s is None:
+            return None
+        compute = self.cost_usd_per_hour * Decimal(str(self.estimated_wall_s)) / Decimal(3600)
+        return compute + self.transfer_cost_usd
 
     def estimated_cost_usd(self) -> Decimal | None:
         """Return empirical predicted USD cost, `$0.00` for free targets, or `None` (UNKNOWN)."""
-        if self.cost_usd_per_hour <= _ZERO:
-            return _ZERO
-        if self.estimated_wall_s is None:
+        exact = self.exact_total_cost_usd()
+        if exact is None:
             return None
-        cost = self.cost_usd_per_hour * Decimal(str(self.estimated_wall_s)) / Decimal(3600)
-        return quantize_usd(cost)
+        return quantize_usd(exact)
 
     @classmethod
     def from_cloudrun_target(cls, spec: CloudRunTargetSpec) -> TargetSpec:
@@ -365,81 +417,289 @@ class TargetSpec:
             cost_usd_per_hour=spec.cost_usd_per_hour,
             idle=True,
             estimated_wall_s=None,
+            bucket=spec.bucket,
+            cas_prefix=spec.cas_prefix,
         )
 
 
-def select_target(
-    resources: Resources, targets: Sequence[TargetSpec], *,
-    budget_usd: Decimal | None = _ZERO, prefer_nodes: Sequence[str] = (),
-) -> TargetSpec:
-    """Filter by hard predicates & budget, then rank `local > LAN > cheapest cloud`.
+def _effective_memory_requirements(
+    targets: Sequence[TargetSpec],
+    *,
+    predicted_peak_vram_mb: int | None = None,
+    predicted_peak_rss_mb: int | None = None,
+) -> tuple[int | None, int | None]:
+    for fname, val in (
+        ("predicted_peak_vram_mb", predicted_peak_vram_mb),
+        ("predicted_peak_rss_mb", predicted_peak_rss_mb),
+    ):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+            raise ValueError(f"{fname} must be a non-negative int or None, got {val!r}")
+    sibling_vram = max(
+        (t.predicted_peak_vram_mb for t in targets if t.predicted_peak_vram_mb is not None),
+        default=None,
+    )
+    sibling_rss = max(
+        (t.predicted_peak_rss_mb for t in targets if t.predicted_peak_rss_mb is not None),
+        default=None,
+    )
+    return (
+        predicted_peak_vram_mb if predicted_peak_vram_mb is not None else sibling_vram,
+        predicted_peak_rss_mb if predicted_peak_rss_mb is not None else sibling_rss,
+    )
 
-    When empirical predictions exist for ALL qualified paid targets, ranks paid targets by lowest
-    predicted total USD (`cost_usd_per_hour * estimated_wall_s / 3600`); otherwise ranks paid
-    targets cleanly by lowest declared `cost_usd_per_hour`.
-    """
-    qualified: list[TargetSpec] = []
-    est_blocked = False
-    min_timeout_blocked = False
+
+def describe_memory_disqualifications(
+    resources: Resources,
+    targets: Sequence[TargetSpec],
+    *,
+    predicted_peak_vram_mb: int | None = None,
+    predicted_peak_rss_mb: int | None = None,
+) -> tuple[str, ...]:
+    """Return empirical peak-VRAM/RSS disqualification reasons for statically-qualified targets."""
+    shared_vram, shared_rss = _effective_memory_requirements(
+        targets,
+        predicted_peak_vram_mb=predicted_peak_vram_mb,
+        predicted_peak_rss_mb=predicted_peak_rss_mb,
+    )
+    vram_bad: list[tuple[str, int, int]] = []
+    rss_bad: list[tuple[str, int, int]] = []
     for t in targets:
         if resources.gpu == "required" and (t.vram_mb <= 0 or t.vram_mb < resources.min_vram_mb):
             continue
         if (t.ram_mb > 0 and t.ram_mb < resources.min_ram_mb) or t.egress != resources.egress:
             continue
-        if budget_usd is not None and t.cost_usd_per_hour > _ZERO:
+        req_vram = (
+            predicted_peak_vram_mb
+            if predicted_peak_vram_mb is not None
+            else (t.predicted_peak_vram_mb if t.predicted_peak_vram_mb is not None else shared_vram)
+        )
+        req_rss = (
+            predicted_peak_rss_mb
+            if predicted_peak_rss_mb is not None
+            else (t.predicted_peak_rss_mb if t.predicted_peak_rss_mb is not None else shared_rss)
+        )
+        if resources.gpu == "required" and req_vram is not None and req_vram > t.vram_mb:
+            vram_bad.append((t.node, t.vram_mb, req_vram))
+            continue
+        if req_rss is not None and t.ram_mb > 0 and req_rss > t.ram_mb:
+            rss_bad.append((t.node, t.ram_mb, req_rss))
+    reasons: list[str] = []
+    if vram_bad:
+        req_v = max(v for _, _, v in vram_bad)
+        nodes_s = ", ".join(f"{n} ({v}MB)" for n, v, _ in vram_bad)
+        reasons.append(f"predicted peak VRAM {req_v}MB exceeds candidate VRAM: {nodes_s}")
+    if rss_bad:
+        req_r = max(r for _, _, r in rss_bad)
+        nodes_s = ", ".join(f"{n} ({r}MB)" for n, r, _ in rss_bad)
+        reasons.append(f"predicted peak RSS {req_r}MB exceeds candidate RAM: {nodes_s}")
+    return tuple(reasons)
+
+
+def select_target(
+    resources: Resources,
+    targets: Sequence[TargetSpec],
+    *,
+    budget_usd: Decimal | None = _ZERO,
+    prefer_nodes: Sequence[str] = (),
+    policy: RoutingPolicy = "cheapest",
+    predicted_peak_vram_mb: int | None = None,
+    predicted_peak_rss_mb: int | None = None,
+    allow_unknown_transfer: bool = False,
+) -> TargetSpec:
+    """Filter by hard predicates, empirical memory bounds, & budget, then rank by `policy`.
+
+    - `cheapest`: prefers `$0/hr` local/LAN targets, then lowest predicted total USD
+      (`compute + transfer`) when predictions exist for all eligible paid targets, else lowest
+      declared `cost_usd_per_hour` (then lowest transfer egress).
+    - `fastest`: keeps only hardware-qualified targets fitting within `budget_usd` (so `--budget
+      0.00` excludes all paid targets and stays 100% local), then ranks by lowest predicted total
+      wall time (`estimated_wall_s + transfer_wall_s`) when all eligible candidates have empirical
+      predictions. On cold stages without full predictions, never fabricates a duration; prefers
+      highest `vram_mb` for GPU-required stages or highest `ram_mb` / lowest transfer / lowest
+      `$/hr` deterministically.
+    """
+    if policy not in ("cheapest", "fastest"):
+        raise ValueError(f"Invalid routing policy {policy!r}; expected 'cheapest' or 'fastest'")
+    shared_vram, shared_rss = _effective_memory_requirements(
+        targets,
+        predicted_peak_vram_mb=predicted_peak_vram_mb,
+        predicted_peak_rss_mb=predicted_peak_rss_mb,
+    )
+    mem_reasons = describe_memory_disqualifications(
+        resources,
+        targets,
+        predicted_peak_vram_mb=predicted_peak_vram_mb,
+        predicted_peak_rss_mb=predicted_peak_rss_mb,
+    )
+    qualified: list[TargetSpec] = []
+    est_blocked = False
+    min_timeout_blocked = False
+    unknown_xfer_blocked = False
+    for t in targets:
+        if resources.gpu == "required" and (t.vram_mb <= 0 or t.vram_mb < resources.min_vram_mb):
+            continue
+        if (t.ram_mb > 0 and t.ram_mb < resources.min_ram_mb) or t.egress != resources.egress:
+            continue
+        req_vram = (
+            predicted_peak_vram_mb
+            if predicted_peak_vram_mb is not None
+            else (t.predicted_peak_vram_mb if t.predicted_peak_vram_mb is not None else shared_vram)
+        )
+        req_rss = (
+            predicted_peak_rss_mb
+            if predicted_peak_rss_mb is not None
+            else (t.predicted_peak_rss_mb if t.predicted_peak_rss_mb is not None else shared_rss)
+        )
+        if resources.gpu == "required" and req_vram is not None and req_vram > t.vram_mb:
+            continue
+        if req_rss is not None and t.ram_mb > 0 and req_rss > t.ram_mb:
+            continue
+        if budget_usd is not None:
+            if t.transfer_cost_usd is None:
+                if not allow_unknown_transfer or budget_usd <= _ZERO:
+                    unknown_xfer_blocked = True
+                    continue
+                xfer_q = _ZERO
+            else:
+                xfer_q = quantize_usd(t.transfer_cost_usd)
             est = t.estimated_cost_usd()
             if est is not None and est > budget_usd:
                 est_blocked = True
                 continue
-            min_60s_ok = (
-                budget_usd > _ZERO
-                and budget_usd * Decimal(3600) >= Decimal(60) * t.cost_usd_per_hour
-            )
-            if not min_60s_ok:
-                min_timeout_blocked = True
+            if est is None and xfer_q > budget_usd:
+                est_blocked = True
                 continue
+            if t.cost_usd_per_hour > _ZERO:
+                compute_budget = budget_usd - xfer_q
+                if t.estimated_wall_s is not None:
+                    compute_est = quantize_usd(
+                        t.cost_usd_per_hour * Decimal(str(t.estimated_wall_s)) / Decimal(3600)
+                    )
+                    if compute_est > compute_budget:
+                        est_blocked = True
+                        continue
+                min_60s_ok = (
+                    compute_budget > _ZERO
+                    and compute_budget * Decimal(3600) >= Decimal(60) * t.cost_usd_per_hour
+                )
+                if not min_60s_ok:
+                    min_timeout_blocked = True
+                    continue
         qualified.append(t)
     if not qualified:
-        if budget_usd is not None and (est_blocked or min_timeout_blocked):
-            if min_timeout_blocked and not est_blocked and budget_usd > _ZERO:
+        mem_suffix = f"; {'; '.join(mem_reasons)}" if mem_reasons else ""
+        if budget_usd is not None and (
+            est_blocked or min_timeout_blocked or unknown_xfer_blocked
+        ):
+            if unknown_xfer_blocked and not est_blocked and not min_timeout_blocked:
+                raise BudgetExceededError(
+                    f"Qualified targets have UNKNOWN transfer cost and cannot be verified "
+                    f"within budget ${budget_usd:.2f}{mem_suffix}"
+                )
+            if (
+                min_timeout_blocked
+                and not est_blocked
+                and not unknown_xfer_blocked
+                and budget_usd > _ZERO
+            ):
                 raise BudgetExceededError(
                     f"Qualified targets exceed budget ${budget_usd:.2f} "
                     "(below minimum 60s Cloud Run timeout); pass --budget to authorize"
+                    f"{mem_suffix}"
                 )
             raise BudgetExceededError(
                 f"Qualified targets exceed budget ${budget_usd:.2f}; pass --budget to authorize"
+                f"{mem_suffix}"
             )
         raise NoQualifiedTargetError(
             f"No target satisfies {resources} (candidates: {[t.node for t in targets]})"
+            f"{mem_suffix}"
         )
+
     rank, pref = {"local": 0, "lan": 1, "cloud": 2}, list(prefer_nodes)
+    if policy == "fastest":
+        all_predicted = all(t.total_wall_s() is not None for t in qualified)
+
+        def _fastest_key(t: TargetSpec) -> tuple[Any, ...]:
+            pref_idx = pref.index(t.node) if t.node in pref else len(pref)
+            xfer_s_key = t.transfer_wall_s if t.transfer_wall_s is not None else float("inf")
+            if all_predicted:
+                tot_s = t.total_wall_s()
+                tot_usd = t.exact_total_cost_usd()
+                return (
+                    tot_s if tot_s is not None else float("inf"),
+                    0 if t.idle else 1,
+                    pref_idx,
+                    (0, tot_usd) if tot_usd is not None else (1, t.cost_usd_per_hour),
+                    t.cost_usd_per_hour,
+                    rank[t.tier],
+                    t.node,
+                )
+            if resources.gpu == "required":
+                return (
+                    0 if t.idle else 1,
+                    pref_idx,
+                    -t.vram_mb,
+                    -t.ram_mb,
+                    xfer_s_key,
+                    t.cost_usd_per_hour,
+                    rank[t.tier],
+                    t.node,
+                )
+            return (
+                0 if t.idle else 1,
+                pref_idx,
+                -t.ram_mb,
+                xfer_s_key,
+                t.cost_usd_per_hour,
+                rank[t.tier],
+                t.node,
+            )
+
+        return min(qualified, key=_fastest_key)
+
+    all_known_cost = all(t.exact_total_cost_usd() is not None for t in qualified)
     paid_all_predicted = all(
-        t.estimated_wall_s is not None for t in qualified if t.cost_usd_per_hour > _ZERO
+        t.exact_total_cost_usd() is not None
+        for t in qualified
+        if t.cost_usd_per_hour > _ZERO
     )
 
-    def _rank_key(t: TargetSpec) -> tuple[Any, ...]:
-        use_pred = (
-            paid_all_predicted
-            and t.cost_usd_per_hour > _ZERO
-            and t.estimated_wall_s is not None
-        )
-        price_key = (
-            (t.cost_usd_per_hour * Decimal(str(t.estimated_wall_s)) / Decimal(3600))
-            if use_pred
-            else t.cost_usd_per_hour
+    def _cheapest_key(t: TargetSpec) -> tuple[Any, ...]:
+        exact_usd = t.exact_total_cost_usd()
+        pref_idx = pref.index(t.node) if t.node in pref else len(pref)
+        xfer_s_key = t.transfer_wall_s if t.transfer_wall_s is not None else float("inf")
+        if all_known_cost and exact_usd is not None:
+            return (
+                exact_usd,
+                0 if t.cost_usd_per_hour <= _ZERO else 1,
+                0 if t.idle else 1,
+                pref_idx,
+                rank[t.tier],
+                t.cost_usd_per_hour,
+                xfer_s_key,
+                t.vram_mb,
+                t.node,
+            )
+        use_pred = paid_all_predicted and t.cost_usd_per_hour > _ZERO and exact_usd is not None
+        price_key = exact_usd if (use_pred and exact_usd is not None) else t.cost_usd_per_hour
+        xfer_usd_key = (
+            (0, t.transfer_cost_usd) if t.transfer_cost_usd is not None else (1, _ZERO)
         )
         return (
             0 if t.cost_usd_per_hour <= _ZERO else 1,
             0 if t.idle else 1,
-            pref.index(t.node) if t.node in pref else len(pref),
+            pref_idx,
             rank[t.tier],
             price_key,
+            xfer_usd_key,
             t.cost_usd_per_hour,
+            xfer_s_key,
             t.vram_mb,
             t.node,
         )
 
-    return min(qualified, key=_rank_key)
+    return min(qualified, key=_cheapest_key)
 
 
 def check_git_state(repo_root: Path) -> tuple[bool, str]:

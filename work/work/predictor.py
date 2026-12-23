@@ -568,6 +568,29 @@ def _predict_nonneg_int_metric(
     return int(round(raw))
 
 
+def predict_stage_memory(
+    store: Store,
+    *,
+    op: str,
+    semantic_params: Mapping[str, Any] | None = None,
+    input_meta: Mapping[str, Any] | None = None,
+    input_stats: Mapping[str, Mapping[str, int]] | None = None,
+) -> tuple[int | None, int | None]:
+    """Predict hardware-invariant `(peak_vram_mb, peak_rss_mb)` across all cold runs of `op`."""
+    runs = _query_cold_runs(store, op)
+    if len(runs) < MIN_HIST_RUNS:
+        return None, None
+    train_rows = [
+        _extract_structured_features(run.semantic_params, run.input_meta, run.input_stats)
+        for run in runs
+    ]
+    query_row = _extract_structured_features(semantic_params, input_meta, input_stats)
+    return (
+        _predict_nonneg_int_metric(train_rows, runs, "peak_vram_mb", query_row),
+        _predict_nonneg_int_metric(train_rows, runs, "peak_rss_mb", query_row),
+    )
+
+
 def predict_stage(
     store: Store,
     *,

@@ -1206,7 +1206,9 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert "clihet__stages__s_c" in out and (
             "-> cloudrun-blackwell (est UNKNOWN; max <=$2.00; $3.19/hr; timeout<=" in out
         )
-        assert "clihet__stages__s_d" in out and "-> local ($0.00)" in out
+        assert "clihet__stages__s_d" in out and (
+            "-> local (UNKNOWN)" in out and "[xfer: UNKNOWN/UNKNOWN]" in out
+        )
 
         #    - `work plan --clean` fails closed when secondary stage env `upscale` is unlocked!
         partial_lock = tmp_path / "partial.lock.json"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
@@ -53,6 +53,89 @@ DEFAULT_LINK_PROFILES: dict[str, LinkProfile] = {
     "cloud_same_region": LinkProfile(300.0, _ZERO, Decimal("0.02")),
     "wan": LinkProfile(4.0, Decimal("0.12"), Decimal("0.02")),
 }
+
+
+@dataclass(frozen=True)
+class InputTransferSource:
+    """Byte size and storage location of an input blob/dir for transfer-aware routing.
+
+    `size_bytes=None` represents an unknown payload size (e.g. a directory manifest whose
+    recursive entry sizes are unavailable), so cross-bucket/cross-region transfers report
+    honest `None` (`UNKNOWN`) instead of fabricating a size from manifest JSON length.
+    """
+
+    size_bytes: int | None
+    tier: Literal["local", "lan", "cloud"]
+    bucket: str = ""
+    cas_prefix: str = ""
+
+    def __post_init__(self) -> None:
+        if self.size_bytes is not None and (
+            isinstance(self.size_bytes, bool)
+            or not isinstance(self.size_bytes, int)
+            or self.size_bytes < 0
+        ):
+            raise ValueError(
+                "InputTransferSource.size_bytes must be a non-negative int or None, "
+                f"got {self.size_bytes!r}"
+            )
+        if self.tier not in ("local", "lan", "cloud"):
+            raise ValueError(f"Invalid InputTransferSource.tier: {self.tier!r}")
+
+
+def estimate_transfer_cost(
+    sources: Sequence[InputTransferSource],
+    *,
+    dst_tier: Literal["local", "lan", "cloud"],
+    dst_bucket: str = "",
+    dst_cas_prefix: str = "",
+    link_profiles: Mapping[str, LinkProfile] = DEFAULT_LINK_PROFILES,
+) -> tuple[float | None, Decimal | None]:
+    """Compute `(transfer_wall_s, transfer_cost_usd)` to move `sources` to a destination target.
+
+    Zero transfer penalty when source and destination share the same local tier or the same cloud
+    bucket & normalized CAS prefix (e.g. `cloudrun-cpu` sharing `pose-bw-c1` with
+    `cloudrun-blackwell`). Cross-bucket / cross-prefix cloud handoffs are modeled honestly as
+    the local-bridged path (`GCS_src -> local WAN download -> GCS_dst WAN upload`).
+    Returns `None` for any component that depends on an input with `size_bytes=None`.
+    """
+    total_s = 0.0
+    total_usd = _ZERO
+    wall_unknown = False
+    usd_unknown = False
+    for src in sources:
+        if src.size_bytes is not None and src.size_bytes <= 0:
+            continue
+        if src.tier == "local" and dst_tier == "local":
+            continue
+        if src.tier == "cloud" and dst_tier == "cloud":
+            same_bucket = bool(src.bucket and dst_bucket and src.bucket == dst_bucket)
+            same_prefix = src.cas_prefix.strip("/") == dst_cas_prefix.strip("/")
+            if same_bucket and same_prefix:
+                continue
+            # Cross-bucket / cross-prefix cloud handoff bridges through local client:
+            # WAN download (egress billed) + WAN upload ($0.00 ingress).
+            hops: tuple[tuple[LinkProfile, bool], ...] = (
+                (link_profiles["wan"], True),
+                (link_profiles["wan"], False),
+            )
+        elif src.tier in ("local", "lan") and dst_tier == "cloud":
+            # WAN upload into GCS incurs transfer latency with $0.00 cloud ingress fee.
+            hops = ((link_profiles["wan"], False),)
+        elif src.tier == "cloud" and dst_tier in ("local", "lan"):
+            hops = ((link_profiles["wan"], True),)
+        else:
+            hops = ((link_profiles["lan"], True),)
+        for link, charge_egress in hops:
+            if src.size_bytes is None:
+                wall_unknown = True
+                if charge_egress and link.egress_usd_per_gb > _ZERO:
+                    usd_unknown = True
+            else:
+                total_s += link.transfer_s(src.size_bytes)
+                if charge_egress:
+                    total_usd += link.egress_usd(src.size_bytes)
+    return (None if wall_unknown else total_s), (None if usd_unknown else total_usd)
 
 
 @dataclass(frozen=True)

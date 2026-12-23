@@ -1926,3 +1926,221 @@ def test_cli_dynamic_workflow_validated_dataclass_indexing_meta_and_non_default_
         for name in list(sys.modules):
             if name == "dynpkg" or name.startswith("dynpkg."):
                 del sys.modules[name]
+
+
+def test_cli_r3_single_stage_auto_hits_local_store_at_zero_budget_and_explain_miss(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import importlib
+    import shutil
+    import subprocess
+    from collections.abc import Mapping
+    from decimal import Decimal
+
+    from work import (
+        CloudRunPushExecutor,
+        CloudRunTargetSpec,
+        ExecutionStatus,
+        File,
+        GcsCasClient,
+        LocalInProcExecutor,
+        LocalStore,
+        TargetSpec,
+        execute_run_spec,
+        use_executor,
+    )
+    from work.hashing import sha256_bytes
+
+    class _Gcs:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def _p(self, bucket: str, obj: str) -> Path:
+            return self.root / bucket / Path(*obj.strip("/").split("/"))
+
+        def exists(self, bucket: str, object_path: str) -> bool:
+            return self._p(bucket, object_path).is_file()
+
+        def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+            p = self._p(bucket, object_path)
+            return p.read_bytes() if p.is_file() else None
+
+        def write_bytes(
+            self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+        ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            return True
+
+        def upload_file(
+            self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+        ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, p)
+            return True
+
+        def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+            p = self._p(bucket, object_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest)
+
+    class _Jobs:
+        def __init__(self, gcs: _Gcs, scratch: Path, app_src: Path) -> None:
+            self.gcs = gcs
+            self.scratch = scratch
+            self.app_src = app_src
+            self.starts: list[str] = []
+
+        def start_execution(
+            self,
+            target: CloudRunTargetSpec,
+            *,
+            env_vars: Mapping[str, str],
+            task_timeout_s: int,
+        ) -> str:
+            self.starts.append(target.name)
+            mount = target.gcs_cas_mount.rstrip("/") + "/"
+            rel = env_vars["WORK_RUN_SPEC"][len(mount):]
+            backing = self.gcs.root / target.bucket / Path(*target.cas_prefix.split("/"))
+            execute_run_spec(
+                backing / Path(*rel.split("/")),
+                cas_dir=self.scratch / f"c_{len(self.starts)}",
+                backing_dir=backing,
+                app_src=self.app_src,
+            )
+            return f"{target.job}-{len(self.starts)}"
+
+        def poll_execution(
+            self, target: CloudRunTargetSpec, execution_name: str
+        ) -> ExecutionStatus:
+            return ExecutionStatus("succeeded")
+
+        def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+            return None
+
+    repo = tmp_path / "r3_single_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "r3single"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "gpu_op.py").write_text(
+        "import work\n"
+        "from work import File, Resources, stage\n"
+        "@stage(resources=Resources(min_ram_mb=2048, gpu='required', min_vram_mb=16384))\n"
+        "def scale_gpu(raw: File[None], *, scale: int = 1) -> File[None]:\n"
+        "    out = work.output_dir() / 'scaled.bin'\n"
+        "    out.write_bytes(raw.path.read_bytes() + f':x{scale}'.encode())\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "r3s"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["r3single"]\n'
+        '[targets.cloudrun-l4]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-east4"\n'
+        'job = "pose-stage"\nbucket = "demo-bucket"\n'
+        'vram_mb = 22528\nram_mb = 32768\ncost_usd_per_hour = "1.42"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    gcs = _Gcs(tmp_path / "gcs_r3s")
+    jobs = _Jobs(gcs, tmp_path / "scratch_r3s", repo)
+    probe_calls = 0
+
+    def _probe_once() -> TargetSpec:
+        nonlocal probe_calls
+        probe_calls += 1
+        return TargetSpec("local", "local", "local", vram_mb=4096, ram_mb=32768)
+
+    monkeypatch.setattr(cli, "_probe_local_target", _probe_once)
+    monkeypatch.setattr(
+        cli,
+        "_make_cloudrun_executor",
+        lambda cr_target, platform, args, *, local_store, stderr: CloudRunPushExecutor(
+            cr_target,
+            platform,
+            env_lock=cli._load_env_lock_for_cli(args, repo_root=repo),
+            repo_root=repo,
+            dirty=True if args.dirty else (False if args.clean else None),
+            clean=bool(args.clean),
+            budget_usd=Decimal(args.budget),
+            cas_client=GcsCasClient(cr_target.bucket, cr_target.cas_prefix, transport=gcs),
+            job_transport=jobs,
+            local_store=local_store,
+            poll_interval_s=0.0,
+            stderr=stderr,
+        ),
+    )
+
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"IMG")
+    cas_dir = tmp_path / "local_cas_r3s"
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("r3single.gpu_op")
+        # Pre-seed ONLY `local_store` (GCS is 100% empty!) under the same env_compat_key.
+        compat_key = sha256_bytes(b"cu130:1")
+        with LocalStore(cas_dir) as st:
+            ex_seed = LocalInProcExecutor(
+                st,
+                env_compat_key=compat_key,
+                project_roots=[repo],
+                dirty=False,
+                gpu_lock_path=tmp_path / "seed.lock",
+            )
+            with use_executor(ex_seed):
+                mod.scale_gpu.run(File.from_path(src), scale=1)
+
+        # 1. Single-stage `--target auto --budget 0.00` hits `local_store` (0 Cloud Run launches,
+        #    1 hardware probe!) and exports to `--out`!
+        out_hit = tmp_path / "out_hit"
+        probe_calls = 0
+        rc, _, err = _run_cli(
+            [
+                "run", "r3single.gpu_op:scale_gpu", "--platform", str(plat),
+                "--budget", "0.00", "--cas-dir", str(cas_dir),
+                "--input", f"raw={src}", "--param", "scale=1", "--out", str(out_hit),
+            ]
+        )
+        assert rc == 0, err
+        assert jobs.starts == []
+        assert probe_calls == 1
+        assert (out_hit / "scaled.bin").read_bytes() == b"IMG:x1"
+
+        # 2. Changing `scale=2` with `--explain-miss --budget 2.00` emits `[miss ...]` diff on
+        #    stderr, launches Cloud Run ONCE, and hydrates & exports output to `--out`!
+        out_miss = tmp_path / "out_miss"
+        probe_calls = 0
+        rc, _, err = _run_cli(
+            [
+                "run", "r3single.gpu_op:scale_gpu", "--platform", str(plat),
+                "--budget", "2.00", "--explain-miss", "--cas-dir", str(cas_dir),
+                "--input", f"raw={src}", "--param", "scale=2", "--out", str(out_miss),
+            ]
+        )
+        assert rc == 0, err
+        assert "[miss r3single__gpu_op__scale_gpu]" in err
+        assert "scale" in err
+        assert jobs.starts == ["cloudrun-l4"]
+        assert probe_calls == 1
+        assert (out_miss / "scaled.bin").read_bytes() == b"IMG:x2"
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "r3single" or name.startswith("r3single."):
+                del sys.modules[name]

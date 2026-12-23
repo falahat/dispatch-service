@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import dataclasses
 import importlib
 import inspect
 import json
@@ -44,7 +43,6 @@ from .cost import DEFAULT_LINK_PROFILES, LinkProfile, StageEstimate, decide_fetc
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
-    select_target,
     validate_clean_env,
 )
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
@@ -441,6 +439,7 @@ def _make_plan_executor(
         repo_root=repo_root,
         identity_hex=cfg.identity_hex or "local",
         clean=bool(args.clean),
+        dirty=True if args.dirty else (False if args.clean else None),
         explain_miss=bool(args.explain_miss),
         pinned_env=pinned_env,
         cloudrun_executor_factory=lambda cr_t: _make_cloudrun_executor(
@@ -505,36 +504,6 @@ def render_lineage(target: str, store: Store, *, max_depth: int = 16) -> str:
     return "\n".join(lines)
 
 
-def _select_cloudrun_or_local(
-    exec_target: str,
-    target_obj: Any,
-    kw: Mapping[str, Any],
-    platform: PlatformConfig,
-    budget: Decimal | None = None,
-) -> CloudRunTargetSpec | None:
-    """Return `None` for local execution or a `CloudRunTargetSpec` for Cloud Run push."""
-    if exec_target == "local":
-        return None
-    if exec_target != "auto":
-        return platform.target_for(exec_target)
-    if not platform.targets or not isinstance(target_obj, Stage):
-        return None
-    local_spec = _probe_local_target()
-    candidates = [
-        local_spec,
-        *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
-    ]
-    env_spec = platform.env_for(target_obj.env)
-    res = dataclasses.replace(
-        target_obj.resolve_resources(target_obj.bind_arguments(**kw)),
-        egress=env_spec.egress,
-    )
-    chosen = select_target(res, candidates, budget_usd=budget)
-    if chosen.tier == "local":
-        return None
-    return platform.target_for(chosen.node)
-
-
 def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
@@ -552,41 +521,17 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         kw = _parse_call_kwargs(
             args, store, target, stage_local_paths=(exec_target == "local")
         )
-        cr_target = _select_cloudrun_or_local(exec_target, target, kw, platform, budget=None)
-        if cr_target is not None:
+        if exec_target not in ("auto", "local"):
+            cr_target = platform.target_for(exec_target)
             cr_ex = _make_cloudrun_executor(
                 cr_target, platform, args, local_store=store, stderr=stderr
             )
-            skip_cache = False
-            resolved_env: tuple[str, bool, str, tuple[str, ...], str] | None = None
-            cached_rec: ActionRecord | None = None
-            if exec_target == "auto" and isinstance(target, Stage):
-                resolved_env = cr_ex._resolve_env_and_dirty(target.env)
-                ak, eff_dirty, _ = cr_ex._compute_stage_action_key(
-                    target, (), kw, env_compat=resolved_env[0], is_dirty=resolved_env[1]
-                )
-                cached_rec = cr_ex._lookup_gcs_ac(ak, is_dirty=eff_dirty)
-                if cached_rec is None:
-                    skip_cache = True
-                    budget_target = _select_cloudrun_or_local(
-                        exec_target, target, kw, platform, budget=budget
-                    )
-                    if budget_target is not None and budget_target.name != cr_target.name:
-                        cr_target = budget_target
-                        cr_ex = _make_cloudrun_executor(
-                            cr_target, platform, args, local_store=store, stderr=stderr
-                        )
-                        cached_rec = cr_ex._lookup_gcs_ac(ak, is_dirty=eff_dirty)
-                        skip_cache = cached_rec is None
             outcome = cr_ex.execute_target(
                 _canonical_target_ref(args.spec, target),
                 target,
                 kw,
                 out_dir=Path(args.out) if args.out else None,
                 budget_usd=budget,
-                _skip_cache_check=skip_cache,
-                _resolved_env=resolved_env,
-                _cached_rec=cached_rec,
             )
             if outcome.exported_paths:
                 for p in outcome.exported_paths:
@@ -598,12 +543,12 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             return 0
 
         repo_root = _resolve_cli_repo_root(args)
-        if exec_target == "auto" and not isinstance(target, Stage) and platform.targets:
+        if exec_target == "auto" and platform.targets:
             router = _make_auto_routing_executor(
                 platform, args, local_store=store, stderr=stderr
             )
             with use_executor(router):
-                result = target(**kw)
+                result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
             if args.clean and router.checked_stage_count == 0:
                 validate_clean_env(
                     platform,

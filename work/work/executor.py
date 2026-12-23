@@ -414,6 +414,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         env_lock: EnvLock | None = None,
         repo_root: Path | None = None,
         pinned_env: str | None = None,
+        pinned_default_env: str | None = None,
         gpu_lock_path: Path | None = None,
         explain_miss: bool = False, pdb_on_error: bool = False, pdb_enter: bool = False,
         batch_scale: float | Decimal | None = None, bust_ops: set[str] | None = None,
@@ -435,6 +436,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.env_lock = env_lock
         self.repo_root = Path(repo_root) if repo_root is not None else None
         self.pinned_env = pinned_env
+        self.pinned_default_env = pinned_default_env
         self.dirty = False if clean else (True if dirty is None else dirty)
         self.explain_miss = explain_miss
         self.pdb_on_error, self.pdb_enter = pdb_on_error, pdb_enter
@@ -457,9 +459,9 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         if self.pinned_env is None:
             return
         stage_env_name = (
-            self.platform.env_for(stage.env).name
-            if self.platform is not None
-            else (stage.env if stage.env is not None else self.pinned_env)
+            stage.env
+            if stage.env is not None
+            else (self.pinned_default_env or self.pinned_env)
         )
         if stage_env_name != self.pinned_env:
             raise NoQualifiedTargetError(

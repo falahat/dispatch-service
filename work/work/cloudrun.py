@@ -33,7 +33,7 @@ from typing import (
     get_origin,
 )
 
-from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, load_platform_config
+from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
@@ -843,6 +843,7 @@ class RunSpec:
     result_relpath: str = ""
     target_name: str = "cloudrun"
     env_name: str = ""
+    default_env_name: str = ""
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
@@ -871,6 +872,7 @@ class RunSpec:
             "result_relpath": self.result_relpath,
             "target_name": self.target_name,
             "env_name": self.env_name,
+            "default_env_name": self.default_env_name,
         }
 
     @classmethod
@@ -917,9 +919,10 @@ class RunSpec:
         res_rel_raw = data.get("result_relpath", "")
         t_name_raw = data.get("target_name", "cloudrun")
         env_name_raw = data.get("env_name", "")
+        def_env_raw = data.get("default_env_name", "")
         if not all(
             isinstance(x, str)
-            for x in (env_key_raw, ident_raw, res_rel_raw, t_name_raw, env_name_raw)
+            for x in (env_key_raw, ident_raw, res_rel_raw, t_name_raw, env_name_raw, def_env_raw)
         ):
             raise IntegrityError("RunSpec string metadata fields must be str")
         return cls(
@@ -935,6 +938,7 @@ class RunSpec:
             result_relpath=res_rel_raw,
             target_name=t_name_raw,
             env_name=env_name_raw,
+            default_env_name=def_env_raw,
         )
 
 
@@ -1163,8 +1167,6 @@ def execute_run_spec(
                 default_ml = eff_src / "models.lock.json"
                 models_lock = load_models_lock(default_ml) if default_ml.is_file() else {}
 
-            plat_p = eff_src / "platform.toml"
-            container_plat = load_platform_config(plat_p) if plat_p.is_file() else None
             ex = LocalInProcExecutor(
                 store,
                 env_compat_key=spec.env_compat_key,
@@ -1172,8 +1174,8 @@ def execute_run_spec(
                 models_lock=models_lock,
                 models_root=models_root,
                 dirty=spec.dirty,
-                platform=container_plat,
                 pinned_env=spec.env_name or None,
+                pinned_default_env=spec.default_env_name or None,
                 runner_node=spec.target_name,
                 stderr=stderr or sys.stderr,
             )
@@ -1588,7 +1590,6 @@ class CloudRunPushExecutor:
         on_execution_started: Callable[[str], None] | None = None,
         _skip_cache_check: bool = False,
         _resolved_env: tuple[str, bool, str, tuple[str, ...], str] | None = None,
-        _cached_rec: ActionRecord | None = None,
     ) -> CloudRunRunOutcome:
         """Push a `@stage` or `@workflow` directly to Cloud Run Jobs with fail-closed timeout."""
         validate_target_ref(target_ref)
@@ -1605,14 +1606,11 @@ class CloudRunPushExecutor:
         )
 
         if isinstance(target_obj, Stage) and not _skip_cache_check:
-            if _cached_rec is not None:
-                rec: ActionRecord | None = _cached_rec
-            else:
-                ak, _, _ = self._compute_stage_action_key(
-                    target_obj, (), dict(call_kwargs),
-                    env_compat=env_compat, is_dirty=is_dirty,
-                )
-                rec = self._lookup_gcs_ac(ak, is_dirty=is_dirty)
+            ak, _, _ = self._compute_stage_action_key(
+                target_obj, (), dict(call_kwargs),
+                env_compat=env_compat, is_dirty=is_dirty,
+            )
+            rec = self._lookup_gcs_ac(ak, is_dirty=is_dirty)
             if rec is not None:
                 prov = dataclasses.replace(rec.provenance, cached=True)
                 self.last_provenance = prov
@@ -1699,6 +1697,7 @@ class CloudRunPushExecutor:
                 dirty_deleted_paths=dirty_deleted, env_compat_key=env_compat,
                 identity_hex=self.identity_hex, result_relpath=result_relpath,
                 target_name=self.target.name, env_name=resolved_env_spec.name,
+                default_env_name=self.platform.default_env,
             )
             self.cas_client.write_json(spec_obj, spec.to_dict())
 
@@ -1853,7 +1852,7 @@ def _probe_local_then_gcs_cache(
             local_store,
             ArtifactRef(
                 str(e["address"]),
-                int(e.get("size", 0)),
+                int(e["size"]),
                 "manifest" if str(e.get("kind")) == "manifest" else "blob",
             ),
         )
@@ -2029,23 +2028,6 @@ class AutoRoutingExecutor:
             src_cas = self._find_remote_source(handle.ref.digest)
             src_cas.download_to_local_store(handle.ref, self.local_store)
 
-    def _select_stage_target(
-        self,
-        stage: Stage[Any, Any],
-        bound: Mapping[str, Any],
-        *,
-        budget_usd: Decimal | None = None,
-    ) -> TargetSpec:
-        if budget_usd is not None and (
-            budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO
-        ):
-            raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
-        env_spec = self.platform.env_for(stage.env)
-        res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        rem = self.remaining_budget_usd
-        eff_budget = min(budget_usd, rem) if budget_usd is not None else rem
-        return select_target(res, self.candidates, budget_usd=eff_budget)
-
     def _check_cloud_or_local_cache(
         self,
         cr_ex: CloudRunPushExecutor,
@@ -2111,6 +2093,12 @@ class AutoRoutingExecutor:
             budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO
         ):
             raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
+        if cost_estimate_usd is not None and (
+            cost_estimate_usd.is_nan()
+            or cost_estimate_usd.is_infinite()
+            or cost_estimate_usd < _ZERO
+        ):
+            raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
         self.checked_stage_count += 1
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
@@ -2150,7 +2138,9 @@ class AutoRoutingExecutor:
             return val, prov
 
         # Cache missed: enforce remaining budget fail-closed before uploading or launching!
-        chosen = self._select_stage_target(stage, bound, budget_usd=budget_usd)
+        rem = self.remaining_budget_usd
+        eff_budget = min(budget_usd, rem) if budget_usd is not None else rem
+        chosen = select_target(res, self.candidates, budget_usd=eff_budget)
         if chosen.node != hw_chosen.node:
             cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
             if (alt_rec := cr_ex._lookup_gcs_ac(ak, is_dirty=eff_dirty)) is not None:
@@ -2171,6 +2161,11 @@ class AutoRoutingExecutor:
                     StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
                 )
                 return val, prov
+
+        if cost_estimate_usd is not None and cost_estimate_usd > eff_budget:
+            raise BudgetExceededError(
+                f"cost_estimate_usd ${cost_estimate_usd:.2f} exceeds budget ${eff_budget:.2f}"
+            )
 
         self._ensure_handles_available_for_cloudrun(bound, cr_ex.cas_client)
         target_ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
@@ -2248,6 +2243,7 @@ class DryRunPlanExecutor:
         repo_root: Path | None = None,
         identity_hex: str = "local",
         clean: bool = False,
+        dirty: bool | None = None,
         explain_miss: bool = False,
         pinned_env: str | None = None,
         cloudrun_executor_factory: (
@@ -2255,6 +2251,10 @@ class DryRunPlanExecutor:
         ) = None,
         stderr: TextIO | None = None,
     ) -> None:
+        if clean and dirty is True:
+            raise ValueError("Cannot pass both clean=True and dirty=True")
+        if budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO:
+            raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
         self.local_store = local_store
         self.platform = platform
         self.exec_target = exec_target
@@ -2269,6 +2269,7 @@ class DryRunPlanExecutor:
         )
         self.identity_hex = validate_identity(identity_hex)
         self.clean = clean
+        self._explicit_dirty = dirty
         self.explain_miss = explain_miss
         self.pinned_env = pinned_env
         self.stderr = stderr or sys.stderr
@@ -2286,11 +2287,12 @@ class DryRunPlanExecutor:
                 TargetSpec.from_cloudrun_target(platform.target_for(exec_target)),
             )
             self._strict_hw = True
+        local_dirty = False if clean else (True if dirty is None else dirty)
         self.local_executor = LocalInProcExecutor(
             local_store,
             models_lock=self.models_lock,
             models_root=self.models_root,
-            dirty=not clean,
+            dirty=local_dirty,
             clean=clean,
             platform=platform,
             env_lock=env_lock,
@@ -2317,7 +2319,7 @@ class DryRunPlanExecutor:
                 repo_root=self.repo_root,
                 identity_hex=self.identity_hex,
                 clean=self.clean,
-                dirty=False if self.clean else None,
+                dirty=self._explicit_dirty,
                 budget_usd=self.budget_usd,
                 local_store=self.local_store,
                 stderr=self.stderr,
@@ -2356,7 +2358,7 @@ class DryRunPlanExecutor:
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         has_sym = _has_symbolic_value(bound)
-        req_locked = self.exec_target not in ("local", "auto")
+        req_locked = (self.exec_target != "local") and bool(self.platform.targets)
 
         if self.pinned_env is not None and env_spec.name != self.pinned_env:
             if self.clean:
@@ -2378,7 +2380,7 @@ class DryRunPlanExecutor:
         res: Resources | None = None
         try:
             res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        except (NotMaterializedError, AttributeError):
+        except NotMaterializedError:
             if not has_sym:
                 raise
 
@@ -2579,7 +2581,7 @@ class DryRunPlanExecutor:
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         has_sym = _has_symbolic_value(bound)
-        req_locked = self.exec_target not in ("local", "auto")
+        req_locked = (self.exec_target != "local") and bool(self.platform.targets)
         if self.pinned_env is not None and env_spec.name != self.pinned_env:
             if self.clean:
                 validate_clean_env(
@@ -2598,8 +2600,9 @@ class DryRunPlanExecutor:
             )
         try:
             res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-            hw_chosen = select_target(res, self.candidates, budget_usd=None)
-        except (NotMaterializedError, AttributeError, NoQualifiedTargetError):
+        except NotMaterializedError:
+            if not has_sym:
+                raise
             if self.clean:
                 validate_clean_env(
                     self.platform,
@@ -2611,7 +2614,13 @@ class DryRunPlanExecutor:
                     stderr=self.stderr,
                 )
             return None
-        if hw_chosen.tier == "local":
+        hw_chosen: TargetSpec | None = None
+        try:
+            hw_chosen = select_target(res, self.candidates, budget_usd=None)
+        except NoQualifiedTargetError:
+            if self._strict_hw:
+                raise
+        if hw_chosen is None or hw_chosen.tier == "local":
             if has_sym:
                 self.local_executor._validate_stage_clean(stage)
                 return None
@@ -2684,17 +2693,16 @@ class DryRunPlanExecutor:
                         identity_hex=self.identity_hex,
                         stderr=self.stderr,
                     )
-                else:
-                    for env_name in self.platform.envs:
-                        validate_clean_env(
-                            self.platform,
-                            env_name,
-                            env_lock=self.env_lock,
-                            repo_root=self.repo_root,
-                            require_locked_revision=req_locked,
-                            identity_hex=self.identity_hex,
-                            stderr=self.stderr,
-                        )
+                elif self._checked_stages == start_checked:
+                    validate_clean_env(
+                        self.platform,
+                        None,
+                        env_lock=self.env_lock,
+                        repo_root=self.repo_root,
+                        require_locked_revision=req_locked,
+                        identity_hex=self.identity_hex,
+                        stderr=self.stderr,
+                    )
             return
         if self.clean and self._checked_stages == start_checked:
             validate_clean_env(

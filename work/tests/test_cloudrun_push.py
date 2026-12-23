@@ -3932,3 +3932,320 @@ def test_local_inproc_cross_process_gpu_lock_serialization_exception_and_cpu_con
             t.join(timeout=10.0)
         assert not gpu_err
         assert cpu_finished_while_gpu_held is True
+
+
+def test_r3_custom_platform_toml_in_execute_run_spec_pinned_env(tmp_path: Path) -> None:
+    repo = tmp_path / "r3_custom_plat_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "r3plat"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "wf.py").write_text(
+        "import work\n"
+        "from work import File, stage, workflow\n"
+        "@stage\n"
+        "def s_default(raw: File[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'd.bin'\n"
+        "    out.write_bytes(b'DEF:' + raw.path.read_bytes())\n"
+        "    return File.from_path(out)\n"
+        "@stage(env='custom_env')\n"
+        "def s_custom_explicit(x: File[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'c.bin'\n"
+        "    out.write_bytes(x.path.read_bytes() + b':CUST')\n"
+        "    return File.from_path(out)\n"
+        "@stage(env='other_env')\n"
+        "def s_other(x: File[None]) -> File[None]:\n"
+        "    return x\n"
+        "@workflow\n"
+        "def wf_same_custom_env(raw: File[None]) -> File[None]:\n"
+        "    return s_custom_explicit.run(s_default.run(raw))\n"
+        "@workflow\n"
+        "def wf_cross_env(raw: File[None]) -> File[None]:\n"
+        "    return s_other.run(s_default.run(raw))\n",
+        encoding="utf-8",
+    )
+    # Deliberately put a CONFLICTING root `platform.toml` inside `repo` (`default_env = "wrong"`
+    # + even legacy `[burst]` or different env names) to prove `execute_run_spec` NEVER reads it!
+    (repo / "platform.toml").write_text(
+        '[project]\nname = "wrong_root"\ndefault_env = "wrong_root_env"\n'
+        '[envs.wrong_root_env]\nimage = "bad"\nbase_abi = "cu120"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+
+    # Client uses an external `--platform custom.toml` with `default_env = "custom_env"`!
+    custom_plat_path = tmp_path / "custom.toml"
+    custom_plat_path.write_text(
+        '[project]\nname = "cust"\ndefault_env = "custom_env"\n'
+        '[envs.custom_env]\nimage = "cust/img"\nbase_abi = "cu130"\ncode_roots = ["r3plat"]\n'
+        '[envs.other_env]\nimage = "cust/other"\nbase_abi = "cu130"\ncode_roots = ["r3plat"]\n'
+        '[targets.cloudrun-l4]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-east4"\n'
+        'job = "pose-stage"\nbucket = "demo-bucket"\n'
+        'vram_mb = 22528\nram_mb = 32768\ncost_usd_per_hour = "1.42"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    custom_plat = load_platform_config(custom_plat_path)
+    l4_target = custom_plat.target_for("cloudrun-l4")
+    gcs = FsGcsTransport(tmp_path / "gcs_r3p")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_r3p", app_src=repo
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"DATA")
+
+    sys.path.insert(0, str(repo))
+    try:
+        wf_mod = importlib.import_module("r3plat.wf")
+        cr_ex = CloudRunPushExecutor(
+            l4_target, custom_plat, repo_root=repo, dirty=False,
+            budget_usd=Decimal("5.00"),
+            cas_client=GcsCasClient(l4_target.bucket, l4_target.cas_prefix, transport=gcs),
+            job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        # 1. `s_default` (env=None -> custom_env) + `s_custom_explicit` (env='custom_env') SUCCEEDS
+        #    even though `repo/platform.toml` has `default_env = "wrong_root_env"`!
+        out_dir = tmp_path / "out_cust"
+        outcome = cr_ex.execute_target(
+            "r3plat.wf:wf_same_custom_env", wf_mod.wf_same_custom_env,
+            {"raw": File.from_path(src)}, out_dir=out_dir,
+        )
+        assert outcome.result.status == "succeeded"
+        assert (out_dir / "c.bin").read_bytes() == b"DEF:DATA:CUST"
+
+        # 2. `wf_cross_env` calling `s_other` (env='other_env' != 'custom_env') FAILS CLOSED!
+        with pytest.raises(RuntimeError, match="NoQualifiedTargetError.*use --target auto"):
+            cr_ex.execute_target(
+                "r3plat.wf:wf_cross_env", wf_mod.wf_cross_env,
+                {"raw": File.from_path(src)},
+            )
+
+        # 3. Single-stage `s_other` (env='other_env', default_env='custom_env') succeeds, while
+        #    a direct `LocalInProcExecutor(pinned_env='other_env', pinned_default_env='custom_env')`
+        #    rejects `s_default` (env=None -> 'custom_env' != 'other_env')!
+        res_other = cr_ex.execute_target(
+            "r3plat.wf:s_other", wf_mod.s_other, {"x": File.from_path(src)}
+        )
+        assert res_other.result.status == "succeeded"
+        with LocalStore(tmp_path / "cas_pdef") as st:
+            ex_pin = LocalInProcExecutor(
+                st, dirty=False, pinned_env="other_env", pinned_default_env="custom_env"
+            )
+            with pytest.raises(NoQualifiedTargetError, match="use --target auto"):
+                with use_executor(ex_pin):
+                    wf_mod.s_default.run(File.from_path(src))
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "r3plat" or name.startswith("r3plat."):
+                del sys.modules[name]
+
+
+def test_r3_dry_run_plan_strict_errors_validation_and_partial_clean_isolation(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "r3_plan_repo"
+    rev1 = _init_demo_repo(repo)
+    (repo / "crdemo" / "r3_ops.py").write_text(
+        "from work import File, Resources, stage, workflow\n"
+        "def _buggy_res(x: File[None]) -> Resources:\n"
+        "    return Resources(min_ram_mb=getattr(x, 'nonexistent_bug_attr'))\n"
+        "@stage(resources=_buggy_res)\n"
+        "def buggy_res_stage(x: File[None]) -> File[None]:\n"
+        "    return x\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='required', min_vram_mb=131072))\n"
+        "def huge_128g_stage(x: File[None]) -> File[None]:\n"
+        "    return x\n"
+        "def _dyn_meta_res(x: File[None]) -> Resources:\n"
+        "    return Resources(min_ram_mb=int(x.meta.fps) * 100)\n"
+        "@stage(resources=_dyn_meta_res)\n"
+        "def dyn_meta_stage(x: File[None]) -> File[None]:\n"
+        "    return x\n"
+        "@stage(resources=Resources(min_ram_mb=512, gpu='none'))\n"
+        "def produce_list(x: File[None]) -> list[File[None]]:\n"
+        "    return [x]\n"
+        "@workflow\n"
+        "def wf_pose_dynamic(raw: File[None]) -> File[None]:\n"
+        "    items = produce_list.run(raw)\n"
+        "    return items[0]\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "v2"], check=True, capture_output=True
+    )
+    rev2 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="demo-bucket", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    platform = PlatformConfig(
+        project_name="r3p", default_env="pose",
+        envs={
+            "pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",)),
+            "upscale": EnvSpec("upscale", "img-up", "cu130", code_roots=("crdemo",)),
+        },
+        targets={"cloudrun-l4": l4_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"R3")
+
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("crdemo.r3_ops")
+        with LocalStore(tmp_path / "cas_r3p") as store:
+            # 1. Invalid `budget_usd` and contradictory `clean=True, dirty=True` rejected in init!
+            for bad_budget in (Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity")):
+                with pytest.raises(ValueError, match="budget_usd"):
+                    DryRunPlanExecutor(
+                        store, platform, exec_target="auto", local_target=local_hw,
+                        budget_usd=bad_budget, repo_root=repo,
+                    )
+            with pytest.raises(ValueError, match="clean=True and dirty=True"):
+                DryRunPlanExecutor(
+                    store, platform, exec_target="auto", local_target=local_hw,
+                    budget_usd=Decimal("1.00"), repo_root=repo, clean=True, dirty=True,
+                )
+
+            planner = DryRunPlanExecutor(
+                store, platform, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("2.00"), repo_root=repo,
+            )
+            sym_file = _unmaterialized_output(File[None])
+
+            # 2. Real `AttributeError` in `resolve_resources` fails loud in BOTH `run` & `lookup`
+            #    (for BOTH concrete and symbolic handles)!
+            with use_executor(planner):
+                for arg in (File.from_path(src), sym_file):
+                    with pytest.raises(AttributeError, match="nonexistent_bug_attr"):
+                        mod.buggy_res_stage.run(arg)
+                    with pytest.raises(AttributeError, match="nonexistent_bug_attr"):
+                        mod.buggy_res_stage.lookup(arg)
+
+                # 3. `NoQualifiedTargetError` fails loud in `lookup` under strict `auto` mode!
+                with pytest.raises(NoQualifiedTargetError):
+                    mod.huge_128g_stage.lookup(File.from_path(src))
+
+            # 4. Unresolved dynamic-resource stage under `--target auto --clean` with Cloud Run
+            #    targets configured enforces `require_locked_revision=True`!
+            planner_unlocked = DryRunPlanExecutor(
+                store, platform, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("2.00"), env_lock=None, repo_root=repo, clean=True,
+            )
+            with pytest.raises(DirtyTreeError, match="non-empty image_revision"):
+                with use_executor(planner_unlocked):
+                    mod.dyn_meta_stage.run(sym_file)
+
+            # 5. Valid single-env (`pose`) dynamic workflow hitting `NotMaterializedError` early
+            #    under `--clean` SUCCEEDS even when UNRELATED `upscale` env in `platform.toml`
+            #    is stale at `rev1`!
+            partial_lock = EnvLock(
+                envs={
+                    "pose": EnvLockEntry(
+                        "pose", "sha256:" + "1" * 64, "sha256:" + "2" * 64,
+                        "cu130", "sha256:" + "3" * 64, image_revision=rev2,
+                    ),
+                    "upscale": EnvLockEntry(
+                        "upscale", "sha256:" + "4" * 64, "sha256:" + "5" * 64,
+                        "cu130", "sha256:" + "6" * 64, image_revision=rev1,
+                    ),
+                }
+            )
+            planner_partial = DryRunPlanExecutor(
+                store, platform, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("2.00"), env_lock=partial_lock, repo_root=repo, clean=True,
+            )
+            planner_partial.trace(mod.wf_pose_dynamic, {"raw": File.from_path(src)})
+            assert planner_partial.traced_complete is False
+            assert len(planner_partial.entries) == 1
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
+                del sys.modules[name]
+
+
+def test_r3_auto_routing_cost_estimate_validation_and_pre_hydration_budget_gate(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "r3_cost_repo"
+    _init_heterogeneous_4stage_repo(repo)
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="bucket-l4", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    bw_target = CloudRunTargetSpec(
+        name="cloudrun-blackwell", kind="cloudrun", project="demo-proj", region="us-central1",
+        job="pose-stage-blackwell", bucket="bucket-bw", vram_mb=91136, ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+    )
+    platform = PlatformConfig(
+        project_name="r3c", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",))},
+        targets={"cloudrun-l4": l4_target, "cloudrun-blackwell": bw_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_r3c")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_r3c", app_src=repo
+    )
+    raw = tmp_path / "clip.mov"
+    raw.write_bytes(b"COST_GATE")
+
+    sys.path.insert(0, str(repo))
+    try:
+        s_a = importlib.import_module("hetdemo.s_a")
+        s_b = importlib.import_module("hetdemo.s_b")
+        s_c = importlib.import_module("hetdemo.s_c")
+
+        with LocalStore(tmp_path / "cas_r3c") as store:
+            router = AutoRoutingExecutor(
+                store, platform, local_target=local_hw, repo_root=repo, dirty=False,
+                budget_usd=Decimal("2.00"),
+                cloudrun_executor_factory=lambda t: CloudRunPushExecutor(
+                    t, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+                    cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                    job_transport=sim_jobs, local_store=store, poll_interval_s=0.0,
+                ),
+                poll_interval_s=0.0,
+            )
+            with use_executor(router):
+                # 1. Invalid `cost_estimate_usd` rejected UP FRONT even on local $0.00 stage!
+                for bad_est in (Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity")):
+                    with pytest.raises(ValueError, match="cost_estimate_usd"):
+                        s_a.stage_a_decode.submit(
+                            File.from_path(raw), job_key="bad", cost_estimate_usd=bad_est
+                        )
+
+                # Produce Stage B output in `bucket-l4` (NOT in `local_store` or `bucket-bw`!).
+                a_out = s_a.stage_a_decode.run(File.from_path(raw))
+                b_out = s_b.stage_b_l4.run(a_out)
+                assert len(sim_jobs.starts) == 1
+                downloads_before = len(gcs.downloads)
+
+                # 2. Stage C (`bucket-bw`) with `cost_estimate_usd=$5.00 > remaining` MUST fail
+                #    closed with `BudgetExceededError` BEFORE cross-bucket GCS hydration!
+                with pytest.raises(BudgetExceededError, match="cost_estimate_usd"):
+                    s_c.stage_c_blackwell.submit(
+                        b_out, steps=50, job_key="over-est",
+                        cost_estimate_usd=Decimal("5.00"),
+                    )
+                assert len(gcs.downloads) == downloads_before  # ZERO wasted GCS downloads!
+                assert len(sim_jobs.starts) == 1  # ZERO Blackwell launch!
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]

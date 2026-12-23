@@ -36,9 +36,11 @@ from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
+    _DigestOnlyStore,
     check_git_state,
     ensure_clean_or_warn,
     select_target,
+    validate_clean_env,
 )
 from .gcs import (
     GcloudCliTransport,
@@ -56,11 +58,10 @@ from .hashing import (
     compute_action_key,
     explain_key_diff,
     sha256_bytes,
-    sha256_file,
     stage_code_digest,
 )
 from .io import check_manifest_relpath
-from .models import ModelLockEntry, hash_manifest_dir, load_models_lock, resolve_model_ref
+from .models import ModelLockEntry, load_models_lock, resolve_model_ref
 from .overlay import extract_dirty_overlay, pack_git_dirty_bundle, resolve_git_toplevel
 from .stage import (
     Stage,
@@ -68,6 +69,7 @@ from .stage import (
     _decode_dc,
     _decode_seq,
     _safe_hints,
+    _unwrap_opt,
     collect_output_handles,
     extract_stage_inputs,
     reconstruct_stage_output,
@@ -90,12 +92,13 @@ from .types import (
     CacheHit,
     CasMissError,
     Dir,
-    DirtyTreeError,
     File,
     IntegrityError,
     ModelRef,
     NoQualifiedTargetError,
+    NotMaterializedError,
     Provenance,
+    Resources,
     SubmittedJob,
     validate_filename,
 )
@@ -105,6 +108,7 @@ __all__ = [
     "CloudRunJobTransport",
     "CloudRunPushExecutor",
     "CloudRunRunOutcome",
+    "DryRunPlanExecutor",
     "ExecutionStatus",
     "GcloudCliTransport",
     "GcloudRunJobTransport",
@@ -112,6 +116,7 @@ __all__ = [
     "GcsTransport",
     "GoogleCloudStorageTransport",
     "OutputArtifact",
+    "PlannedStageEntry",
     "RunResult",
     "RunSpec",
     "StageRouteRecord",
@@ -1229,19 +1234,6 @@ def execute_run_spec(
                 safe_rmtree(overlay_created)
 
 
-class _DigestOnlyStore:
-    """Stateless hashing adapter reusing `extract_stage_inputs` without disk copies."""
-
-    def put_file(self, src: Path, *, media_type: str = "application/octet-stream") -> ArtifactRef:
-        p = Path(src)
-        return ArtifactRef(sha256_file(p), p.stat().st_size, "blob", media_type)
-
-    def put_dir(self, src: Path) -> ArtifactRef:
-        return ArtifactRef(
-            hash_manifest_dir(Path(src)), 0, "manifest", "application/vnd.dispatch.manifest+json"
-        )
-
-
 class _GcsReadMaterializer:
     def __init__(self, cas_client: GcsCasClient) -> None:
         self._cas = cas_client
@@ -1289,6 +1281,74 @@ def _iter_handles(val: Any) -> Iterator[File[Any] | Dir[Any]]:
             yield from _iter_handles(getattr(val, f.name))
 
 
+def _has_symbolic_handle(val: Any) -> bool:
+    return any(h.ref is None and h._local_path is None for h in _iter_handles(val))
+
+
+def _synthesize_symbolic_value(tp: Any, *, label: str = "plan_item") -> Any:
+    """Synthesize an unmaterialized symbolic output/input value for stateless `work plan`."""
+    inner = _unwrap_opt(tp)
+    origin = get_origin(inner) or inner
+    if inner in (Any, object) or origin is File:
+        return File(ref=None, filename="plan_file", meta=None)
+    if origin is Dir:
+        return Dir(ref=None, filename="plan_dir", meta=None)
+    if origin in (Union, types.UnionType):
+        arms = [a for a in get_args(inner) if a is not type(None)]
+        return _synthesize_symbolic_value(arms[0], label=label) if arms else None
+    if origin is Literal:
+        lit_args = get_args(inner)
+        return lit_args[0] if lit_args else None
+    if origin is tuple:
+        t_args = get_args(inner)
+        if not t_args or (len(t_args) == 2 and t_args[1] is Ellipsis):
+            return ()
+        return tuple(
+            _synthesize_symbolic_value(a, label=f"{label}_{i}") for i, a in enumerate(t_args)
+        )
+    if origin in (list, Sequence):
+        return []
+    if origin in (dict, Mapping):
+        return {}
+    if isinstance(inner, type):
+        if inner is type(None):
+            return None
+        if inner is bool:
+            return False
+        if inner is int:
+            return 0
+        if inner is float:
+            return 0.0
+        if inner is str:
+            return label
+        if inner is Decimal:
+            return _ZERO
+        if issubclass(inner, PurePath):
+            return Path(label)
+        if issubclass(inner, Enum):
+            members = list(inner)
+            if members:
+                return members[0]
+        if inner is ModelRef:
+            return ModelRef(name=label)
+        if dataclasses.is_dataclass(inner):
+            dc_hints = _safe_hints(inner)
+            dc_kw: dict[str, Any] = {}
+            for f in dataclasses.fields(inner):
+                if not f.init:
+                    continue
+                if f.default is not dataclasses.MISSING:
+                    dc_kw[f.name] = f.default
+                elif f.default_factory is not dataclasses.MISSING:
+                    dc_kw[f.name] = f.default_factory()
+                else:
+                    dc_kw[f.name] = _synthesize_symbolic_value(
+                        dc_hints.get(f.name, Any), label=f.name
+                    )
+            return inner(**dc_kw)
+    return None
+
+
 def _is_ref_in_local_store(local_store: LocalStore, ref: ArtifactRef) -> bool:
     if not local_store.has_blob(ref.digest):
         return False
@@ -1304,6 +1364,22 @@ class StageRouteRecord:
     target: str
     tier: Literal["local", "lan", "cloud"]
     cached: bool
+
+
+@dataclass(frozen=True)
+class PlannedStageEntry:
+    op: str
+    env_name: str
+    resources: Resources | None
+    target_node: str
+    target_tier: Literal["local", "lan", "cloud"] | None
+    cache_record: ActionRecord | None
+    cached: bool
+    estimated_cost_usd: Decimal
+    cost_usd_per_hour: Decimal
+    task_timeout_s: int | None
+    miss_reasons: tuple[str, ...] = ()
+    blocked_error: BudgetExceededError | NoQualifiedTargetError | None = None
 
 
 class CloudRunPushExecutor:
@@ -1362,25 +1438,117 @@ class CloudRunPushExecutor:
         env_spec = self.platform.env_for(env_name)
         lock = self.env_lock.get(env_spec.name)
         image_rev = lock.image_revision if lock is not None else ""
-        if self.clean and not image_rev:
-            raise DirtyTreeError(
-                f"Clean Cloud Run run (--clean) requires env {env_spec.name!r} with a "
-                "non-empty image_revision in env.lock.json."
-            )
         env_compat = (
             lock.env_compat_key
             if lock is not None
             else sha256_bytes(f"{env_spec.base_abi}:{env_spec.cache_epoch}".encode())
         )
-        if not self.clean and self._explicit_dirty is not None:
+        if self.clean:
+            head_sha = validate_clean_env(
+                self.platform,
+                env_name,
+                env_lock=self.env_lock,
+                repo_root=self.repo_root,
+                require_locked_revision=True,
+                identity_hex=self.identity_hex,
+                stderr=self.stderr,
+            )
+            is_dirty = False
+        elif self._explicit_dirty is not None:
             _, head_sha = check_git_state(self.repo_root)
             is_dirty = self._explicit_dirty
         else:
             is_dirty, head_sha = ensure_clean_or_warn(
-                repo_root=self.repo_root, clean_required=self.clean, image_revision=image_rev,
+                repo_root=self.repo_root, clean_required=False, image_revision=image_rev,
                 interactive=self.interactive, identity_hex=self.identity_hex, stderr=self.stderr,
             )
         return env_compat, is_dirty, head_sha, env_spec.code_roots, image_rev
+
+    def _preflight_pinned_workflow(
+        self, target_obj: Any, call_kwargs: Mapping[str, Any]
+    ) -> None:
+        """Trace a pinned Cloud Run `@workflow` to enforce stage env, egress, clean, and HW."""
+        default_env = self.platform.env_for(None)
+        t_spec = TargetSpec.from_cloudrun_target(self.target)
+        checked_envs: set[str] = set()
+        parent = self
+
+        class _PinnedTracer:
+            def _check(
+                self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+            ) -> R:
+                bound = stage.bind_arguments(*args, **kwargs)
+                stage_env = parent.platform.env_for(stage.env)
+                if stage_env.name not in checked_envs:
+                    parent._resolve_env_and_dirty(stage.env)
+                    checked_envs.add(stage_env.name)
+                if parent.target.egress != stage_env.egress:
+                    raise NoQualifiedTargetError(
+                        f"Target {parent.target.name!r} egress={parent.target.egress!r} "
+                        f"does not match env {stage_env.name!r} egress={stage_env.egress!r}"
+                    )
+                if stage_env.name != default_env.name:
+                    raise NoQualifiedTargetError(
+                        f"Cannot pin multi-env workflow to single-container target "
+                        f"{parent.target.name!r}: stage {stage.op!r} requires env "
+                        f"{stage_env.name!r} != default_env {default_env.name!r}; "
+                        "use --target auto"
+                    )
+                has_sym = _has_symbolic_handle(bound)
+                res: Resources | None = None
+                try:
+                    res = dataclasses.replace(
+                        stage.resolve_resources(bound), egress=stage_env.egress
+                    )
+                except (NotMaterializedError, AttributeError):
+                    if not has_sym:
+                        raise
+                if res is not None:
+                    select_target(res, [t_spec], budget_usd=None)
+                return cast(R, _synthesize_symbolic_value(stage.return_type, label=stage.op))
+
+            def run(
+                self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+            ) -> R:
+                return self._check(stage, args, kwargs)
+
+            def lookup(
+                self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+            ) -> R | None:
+                self._check(stage, args, kwargs)
+                return None
+
+            def submit(
+                self,
+                stage: Stage[Any, R],
+                args: tuple[Any, ...],
+                kwargs: dict[str, Any],
+                *,
+                job_key: str,
+                budget_usd: Decimal | None = None,
+                cost_estimate_usd: Decimal | None = None,
+            ) -> CacheHit[R] | SubmittedJob[R]:
+                val = self._check(stage, args, kwargs)
+                prov = Provenance("preflight", stage.op, "cloudrun", "", cached=False)
+                return CacheHit(value=val, provenance=prov)
+
+        try:
+            with use_executor(_PinnedTracer()):
+                target_obj(**dict(call_kwargs))
+        except NotMaterializedError as exc:
+            for e_name, e_spec in self.platform.envs.items():
+                self._resolve_env_and_dirty(e_name)
+                if self.target.egress != e_spec.egress:
+                    raise NoQualifiedTargetError(
+                        f"Target {self.target.name!r} egress={self.target.egress!r} "
+                        f"does not match env {e_spec.name!r} egress={e_spec.egress!r}"
+                    ) from exc
+                if e_spec.name != default_env.name:
+                    raise NoQualifiedTargetError(
+                        f"Cannot verify dynamic .path-branching workflow on single-container "
+                        f"target {self.target.name!r} with multiple envs "
+                        f"({sorted(self.platform.envs)}); use --target auto"
+                    ) from exc
 
     def _compute_stage_action_key(
         self, stage: Stage[Any, Any], args: tuple[Any, ...], kwargs: Mapping[str, Any]
@@ -1510,6 +1678,8 @@ class CloudRunPushExecutor:
             raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
         env_name = target_obj.env if isinstance(target_obj, Stage) else None
         env_compat, is_dirty, _, code_roots, image_rev = self._resolve_env_and_dirty(env_name)
+        if not isinstance(target_obj, Stage):
+            self._preflight_pinned_workflow(target_obj, call_kwargs)
 
         if isinstance(target_obj, Stage) and not _skip_cache_check:
             rec, _ = self.check_stage_cache(target_obj, (), dict(call_kwargs))
@@ -1787,6 +1957,10 @@ class AutoRoutingExecutor:
             models_lock=self.models_lock,
             models_root=self.models_root,
             dirty=local_dirty,
+            clean=clean,
+            platform=platform,
+            env_lock=env_lock,
+            repo_root=self.repo_root,
             explain_miss=explain_miss,
             pdb_on_error=pdb_on_error,
             stderr=self.stderr,
@@ -1829,28 +2003,6 @@ class AutoRoutingExecutor:
         cr_ex._budget_ledger = self._budget_ledger
         self._cloudrun_executors[cr_target.name] = cr_ex
         return cr_ex
-
-    def _validate_local_stage_clean(self, env_name: str | None) -> None:
-        if not self.clean:
-            return
-        env_spec = self.platform.env_for(env_name)
-        rev = ""
-        if self._raw_env_lock is not None:
-            entry = self._raw_env_lock.get(env_spec.name)
-            if entry is None:
-                raise DirtyTreeError(
-                    f"Clean run refused (--clean): env {env_spec.name!r} not found in "
-                    f"env.lock.json (known: {sorted(self._raw_env_lock.envs)})."
-                )
-            rev = entry.image_revision
-        ensure_clean_or_warn(
-            repo_root=self.repo_root,
-            clean_required=True,
-            image_revision=rev,
-            interactive=False,
-            identity_hex=self.identity_hex,
-            stderr=self.stderr,
-        )
 
     def _register_output_refs(self, value: Any, cas_client: GcsCasClient) -> None:
         for handle in _iter_handles(value):
@@ -1967,7 +2119,6 @@ class AutoRoutingExecutor:
         res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
         chosen = select_target(res, self.candidates, budget_usd=None)
         if chosen.tier == "local":
-            self._validate_local_stage_clean(stage.env)
             val = self.local_executor.lookup(stage, args, kwargs)
             if val is not None:
                 self.last_provenance = self.local_executor.last_provenance
@@ -1987,11 +2138,16 @@ class AutoRoutingExecutor:
         budget_usd: Decimal | None = None,
         cost_estimate_usd: Decimal | None = None,
     ) -> tuple[R, Provenance]:
+        if budget_usd is not None and (
+            budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO
+        ):
+            raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
         bound = stage.bind_arguments(*args, **kwargs)
-        chosen = self._select_stage_target(stage, bound, budget_usd=budget_usd)
+        env_spec = self.platform.env_for(stage.env)
+        res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
+        hw_chosen = select_target(res, self.candidates, budget_usd=None)
 
-        if chosen.tier == "local":
-            self._validate_local_stage_clean(stage.env)
+        if hw_chosen.tier == "local":
             if stage.op not in self.local_executor.bust_ops:
                 prep = self.local_executor._prepare(stage, args, kwargs)
                 if (hit := self.local_executor._lookup_with_prov(stage, prep)) is not None:
@@ -1999,25 +2155,37 @@ class AutoRoutingExecutor:
                     self.local_executor.last_provenance = prov
                     self.last_provenance = prov
                     self.routed_stages.append(
-                        StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
+                        StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, True)
                     )
                     return val, prov
             self.ensure_handles_in_local_store(bound)
             val, prov = self.local_executor._run_with_prov(stage, args, kwargs)
             self.last_provenance = prov
             self.routed_stages.append(
-                StageRouteRecord(stage.op, chosen.node, chosen.tier, prov.cached)
+                StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, prov.cached)
             )
             return val, prov
 
-        cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
+        cr_ex = self._get_cloudrun_executor(self.platform.target_for(hw_chosen.node))
         if (hit := self._check_cloud_or_local_cache(cr_ex, stage, bound)) is not None:
             val, prov = hit
             self.last_provenance = prov
             self.routed_stages.append(
-                StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
+                StageRouteRecord(stage.op, hw_chosen.node, hw_chosen.tier, True)
             )
             return val, prov
+
+        # Cache missed: enforce remaining budget fail-closed before uploading or launching!
+        chosen = self._select_stage_target(stage, bound, budget_usd=budget_usd)
+        if chosen.node != hw_chosen.node:
+            cr_ex = self._get_cloudrun_executor(self.platform.target_for(chosen.node))
+            if (alt_hit := self._check_cloud_or_local_cache(cr_ex, stage, bound)) is not None:
+                val, prov = alt_hit
+                self.last_provenance = prov
+                self.routed_stages.append(
+                    StageRouteRecord(stage.op, chosen.node, chosen.tier, True)
+                )
+                return val, prov
 
         self._ensure_handles_available_for_cloudrun(bound, cr_ex.cas_client)
         target_ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
@@ -2075,3 +2243,401 @@ class AutoRoutingExecutor:
             cost_estimate_usd=cost_estimate_usd,
         )
         return CacheHit(value=val, provenance=prov)
+
+
+class DryRunPlanExecutor:
+    """Stateless dry-run `Executor` tracing `@stage` and `@workflow` calls with bound arguments."""
+
+    def __init__(
+        self,
+        local_store: LocalStore,
+        platform: PlatformConfig,
+        *,
+        exec_target: str,
+        local_target: TargetSpec,
+        budget_usd: Decimal,
+        env_lock: EnvLock | None = None,
+        models_lock: Mapping[str, ModelLockEntry] | None = None,
+        models_root: Path | None = None,
+        repo_root: Path | None = None,
+        identity_hex: str = "local",
+        clean: bool = False,
+        explain_miss: bool = False,
+        cloudrun_executor_factory: (
+            Callable[[CloudRunTargetSpec], CloudRunPushExecutor] | None
+        ) = None,
+        stderr: TextIO | None = None,
+    ) -> None:
+        self.local_store = local_store
+        self.platform = platform
+        self.exec_target = exec_target
+        self.local_target = local_target
+        self.budget_usd = budget_usd
+        self.remaining_budget_usd = budget_usd
+        self.env_lock = env_lock
+        self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
+        self.models_root = Path(models_root) if models_root is not None else None
+        self.repo_root = resolve_git_toplevel(
+            Path(repo_root) if repo_root is not None else Path.cwd()
+        )
+        self.identity_hex = validate_identity(identity_hex)
+        self.clean = clean
+        self.explain_miss = explain_miss
+        self.stderr = stderr or sys.stderr
+        if exec_target == "local":
+            self.candidates: tuple[TargetSpec, ...] = (local_target,)
+            self._strict_hw = False
+        elif exec_target == "auto":
+            self.candidates = (
+                local_target,
+                *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
+            )
+            self._strict_hw = bool(platform.targets)
+        else:
+            self.candidates = (
+                TargetSpec.from_cloudrun_target(platform.target_for(exec_target)),
+            )
+            self._strict_hw = True
+        self.local_executor = LocalInProcExecutor(
+            local_store,
+            models_lock=self.models_lock,
+            models_root=self.models_root,
+            dirty=not clean,
+            clean=clean,
+            platform=platform,
+            env_lock=env_lock,
+            repo_root=self.repo_root,
+            stderr=self.stderr,
+        )
+        self._cloudrun_factory = cloudrun_executor_factory
+        self._cloudrun_executors: dict[str, CloudRunPushExecutor] = {}
+        self.entries: list[PlannedStageEntry] = []
+        self.traced_complete: bool = True
+
+    def _get_cloudrun_executor(self, cr_target: CloudRunTargetSpec) -> CloudRunPushExecutor:
+        if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
+            return existing
+        if self._cloudrun_factory is not None:
+            cr_ex = self._cloudrun_factory(cr_target)
+        else:
+            cr_ex = CloudRunPushExecutor(
+                cr_target,
+                self.platform,
+                env_lock=self.env_lock or EnvLock(),
+                models_lock=self.models_lock,
+                repo_root=self.repo_root,
+                identity_hex=self.identity_hex,
+                clean=self.clean,
+                dirty=False if self.clean else None,
+                budget_usd=self.budget_usd,
+                local_store=self.local_store,
+                stderr=self.stderr,
+            )
+        self._cloudrun_executors[cr_target.name] = cr_ex
+        return cr_ex
+
+    def _miss_reasons(self, op: str, comps: dict[str, Any]) -> tuple[str, ...]:
+        if not self.explain_miss:
+            return ()
+        if not (hist := self.local_store.ac_get_history(op, limit=1)):
+            return (f"no prior ActionKey history for {op}",)
+        diffs = explain_key_diff(hist[0][1], comps)
+        return tuple(diffs) if diffs else ("cached output blobs missing/evicted",)
+
+    def _probe_cloud_cache(
+        self, cr_ex: CloudRunPushExecutor, stage: Stage[Any, R], bound: dict[str, Any]
+    ) -> tuple[ActionRecord | None, R | None, dict[str, Any]]:
+        ak, is_dirty, comps = cr_ex._compute_stage_action_key(stage, (), bound)
+        local_rec = self.local_store.ac_get(ak, dirty=is_dirty)
+        if local_rec is not None and all(
+            _is_ref_in_local_store(
+                self.local_store,
+                ArtifactRef(
+                    str(e["address"]),
+                    int(e.get("size", 0)),
+                    "manifest" if str(e.get("kind")) == "manifest" else "blob",
+                ),
+            )
+            for e in local_rec.outputs.values()
+        ):
+            val = cast(
+                R,
+                reconstruct_stage_output(
+                    stage.return_type, local_rec.outputs, local_rec.meta, store=self.local_store
+                ),
+            )
+            return local_rec, val, comps
+        gcs_rec, _ = cr_ex.check_stage_cache(stage, (), bound)
+        if gcs_rec is not None:
+            val = cast(
+                R,
+                reconstruct_stage_output(
+                    stage.return_type,
+                    gcs_rec.outputs,
+                    gcs_rec.meta,
+                    store=_GcsReadMaterializer(cr_ex.cas_client),
+                ),
+            )
+            return gcs_rec, val, comps
+        return None, None, comps
+
+    def _plan_call(
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> R:
+        bound = stage.bind_arguments(*args, **kwargs)
+        env_spec = self.platform.env_for(stage.env)
+        has_sym = _has_symbolic_handle(bound)
+        symbolic_out = cast(R, _synthesize_symbolic_value(stage.return_type, label=stage.op))
+
+        res: Resources | None = None
+        try:
+            res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
+        except (NotMaterializedError, AttributeError):
+            if not has_sym:
+                raise
+
+        if res is None:
+            if self.clean:
+                validate_clean_env(
+                    self.platform,
+                    stage.env,
+                    env_lock=self.env_lock,
+                    repo_root=self.repo_root,
+                    require_locked_revision=self._strict_hw,
+                    identity_hex=self.identity_hex,
+                    stderr=self.stderr,
+                )
+            self.entries.append(
+                PlannedStageEntry(
+                    stage.op, env_spec.name, None, "auto", None, None, False, _ZERO, _ZERO, None
+                )
+            )
+            return symbolic_out
+
+        hw_chosen: TargetSpec | None = None
+        try:
+            hw_chosen = select_target(res, self.candidates, budget_usd=None)
+        except NoQualifiedTargetError as exc:
+            if self._strict_hw:
+                if self.clean:
+                    validate_clean_env(
+                        self.platform,
+                        stage.env,
+                        env_lock=self.env_lock,
+                        repo_root=self.repo_root,
+                        require_locked_revision=True,
+                        identity_hex=self.identity_hex,
+                        stderr=self.stderr,
+                    )
+                self.entries.append(
+                    PlannedStageEntry(
+                        stage.op,
+                        env_spec.name,
+                        res,
+                        "UNAVAILABLE",
+                        None,
+                        None,
+                        False,
+                        _ZERO,
+                        _ZERO,
+                        None,
+                        blocked_error=exc,
+                    )
+                )
+                return symbolic_out
+            advisory_tgt = f"UNAVAILABLE ({exc})"
+        else:
+            advisory_tgt = ""
+
+        if hw_chosen is None or hw_chosen.tier == "local":
+            self.local_executor._validate_stage_clean(stage)
+            t_node = hw_chosen.node if hw_chosen is not None else advisory_tgt
+            t_tier = hw_chosen.tier if hw_chosen is not None else None
+            if not has_sym:
+                prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
+                rec = self.local_executor._check_hit(prep)
+                if rec is not None:
+                    val = cast(
+                        R,
+                        reconstruct_stage_output(
+                            stage.return_type, rec.outputs, rec.meta, store=self.local_store
+                        ),
+                    )
+                    self.entries.append(
+                        PlannedStageEntry(
+                            stage.op, env_spec.name, res, t_node, t_tier,
+                            rec, True, _ZERO, _ZERO, None,
+                        )
+                    )
+                    return val
+                reasons = self._miss_reasons(stage.op, prep.components)
+            else:
+                reasons = ()
+            self.entries.append(
+                PlannedStageEntry(
+                    stage.op, env_spec.name, res, t_node, t_tier,
+                    None, False, _ZERO, _ZERO, None, miss_reasons=reasons,
+                )
+            )
+            return symbolic_out
+
+        # Cloud Run target qualified by capability: validate --clean & check cache FIRST ($0.00!).
+        cr_ex = self._get_cloudrun_executor(self.platform.target_for(hw_chosen.node))
+        cr_ex._resolve_env_and_dirty(stage.env)
+        reasons = ()
+        if not has_sym:
+            rec, hit_val, comps = self._probe_cloud_cache(cr_ex, stage, bound)
+            if rec is not None and hit_val is not None:
+                self.entries.append(
+                    PlannedStageEntry(
+                        stage.op,
+                        env_spec.name,
+                        res,
+                        hw_chosen.node,
+                        "cloud",
+                        rec,
+                        True,
+                        _ZERO,
+                        hw_chosen.cost_usd_per_hour,
+                        None,
+                    )
+                )
+                return hit_val
+            reasons = self._miss_reasons(stage.op, comps)
+
+        # Cache missed: enforce remaining budget fail-closed.
+        try:
+            chosen = select_target(res, self.candidates, budget_usd=self.remaining_budget_usd)
+            cr_t = self.platform.target_for(chosen.node)
+            timeout_s = compute_task_timeout_s(cr_t, self.remaining_budget_usd)
+        except (BudgetExceededError, NoQualifiedTargetError) as exc:
+            self.entries.append(
+                PlannedStageEntry(
+                    stage.op,
+                    env_spec.name,
+                    res,
+                    "UNAVAILABLE",
+                    None,
+                    None,
+                    False,
+                    _ZERO,
+                    _ZERO,
+                    None,
+                    miss_reasons=reasons,
+                    blocked_error=exc,
+                )
+            )
+            return symbolic_out
+
+        est = chosen.estimated_cost_usd()
+        self.remaining_budget_usd = max(_ZERO, self.remaining_budget_usd - est)
+        self.entries.append(
+            PlannedStageEntry(
+                stage.op,
+                env_spec.name,
+                res,
+                chosen.node,
+                "cloud",
+                None,
+                False,
+                est,
+                cr_t.cost_usd_per_hour,
+                timeout_s,
+                miss_reasons=reasons,
+            )
+        )
+        return symbolic_out
+
+    def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
+        return self._plan_call(stage, args, kwargs)
+
+    def lookup(
+        self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> R | None:
+        bound = stage.bind_arguments(*args, **kwargs)
+        env_spec = self.platform.env_for(stage.env)
+        has_sym = _has_symbolic_handle(bound)
+        try:
+            res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
+            hw_chosen = select_target(res, self.candidates, budget_usd=None)
+        except (NotMaterializedError, AttributeError, NoQualifiedTargetError):
+            if self.clean:
+                validate_clean_env(
+                    self.platform,
+                    stage.env,
+                    env_lock=self.env_lock,
+                    repo_root=self.repo_root,
+                    require_locked_revision=self._strict_hw,
+                    identity_hex=self.identity_hex,
+                    stderr=self.stderr,
+                )
+            return None
+        if hw_chosen.tier == "local":
+            self.local_executor._validate_stage_clean(stage)
+            if has_sym:
+                return None
+            prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
+            rec = self.local_executor._check_hit(prep)
+            if rec is None:
+                return None
+            return cast(
+                R,
+                reconstruct_stage_output(
+                    stage.return_type, rec.outputs, rec.meta, store=self.local_store
+                ),
+            )
+        cr_ex = self._get_cloudrun_executor(self.platform.target_for(hw_chosen.node))
+        cr_ex._resolve_env_and_dirty(stage.env)
+        if has_sym:
+            return None
+        _, hit_val, _ = self._probe_cloud_cache(cr_ex, stage, bound)
+        return hit_val
+
+    def submit(
+        self,
+        stage: Stage[Any, R],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        job_key: str,
+        budget_usd: Decimal | None = None,
+        cost_estimate_usd: Decimal | None = None,
+    ) -> CacheHit[R] | SubmittedJob[R]:
+        val = self._plan_call(stage, args, kwargs)
+        prov = Provenance("plan", stage.op, "plan", "", cached=False)
+        return CacheHit(value=val, provenance=prov)
+
+    def trace(self, target: Any, call_kwargs: Mapping[str, Any]) -> None:
+        if self.clean:
+            validate_clean_env(
+                self.platform,
+                target.env if isinstance(target, Stage) else None,
+                env_lock=self.env_lock,
+                repo_root=self.repo_root,
+                require_locked_revision=(
+                    self._strict_hw and not isinstance(target, Stage) and not self.platform.targets
+                ),
+                identity_hex=self.identity_hex,
+                stderr=self.stderr,
+            )
+        try:
+            with use_executor(self):
+                if isinstance(target, Stage):
+                    target.run(**dict(call_kwargs))
+                else:
+                    target(**dict(call_kwargs))
+        except NotMaterializedError:
+            if isinstance(target, Stage):
+                raise
+            self.traced_complete = False
+            if self.clean:
+                for env_name in self.platform.envs:
+                    validate_clean_env(
+                        self.platform,
+                        env_name,
+                        env_lock=self.env_lock,
+                        repo_root=self.repo_root,
+                        require_locked_revision=self._strict_hw,
+                        identity_hex=self.identity_hex,
+                        stderr=self.stderr,
+                    )

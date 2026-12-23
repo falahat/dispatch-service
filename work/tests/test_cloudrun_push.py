@@ -70,7 +70,7 @@ from work.executor import ensure_clean_or_warn
 from work.gcs import default_gcs_transport, is_gcs_not_found, validate_identity, validate_run_id
 from work.hashing import canonicalize_param, sha256_bytes
 from work.overlay import _assert_no_symlink_inside, _git_dirty_paths, resolve_git_toplevel
-from work.store import normalize_ref_uri
+from work.store import _unlink_force, normalize_ref_uri
 from work.types import _GPU_SPEC_RE, validate_digest, validate_filename
 
 
@@ -3350,3 +3350,137 @@ def test_gcs_download_to_local_store_deduplication_and_corruption_guard(tmp_path
         with pytest.raises(IntegrityError):
             cas.download_to_local_store(bad_ref, lstore)
         assert not lstore.has_blob(bad_ref.digest)
+
+
+def test_reviewer_zero_budget_cached_cloud_stages_with_cold_local_downstream(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "rev_zero_repo"
+    _init_heterogeneous_4stage_repo(repo)
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4",
+        kind="cloudrun",
+        project="demo-proj",
+        region="us-east4",
+        job="pose-stage",
+        bucket="demo-bucket",
+        vram_mb=22528,
+        ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    bw_target = CloudRunTargetSpec(
+        name="cloudrun-blackwell",
+        kind="cloudrun",
+        project="demo-proj",
+        region="us-central1",
+        job="pose-stage-blackwell",
+        bucket="demo-bucket",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+    )
+    platform = PlatformConfig(
+        project_name="het",
+        default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",))},
+        targets={"cloudrun-l4": l4_target, "cloudrun-blackwell": bw_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_zero")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_zero", app_src=repo
+    )
+    raw_clip = tmp_path / "clip.mov"
+    raw_clip.write_bytes(b"ZERO_BUDGET_PROOF")
+
+    def _router(store: LocalStore, budget: str) -> AutoRoutingExecutor:
+        return AutoRoutingExecutor(
+            store,
+            platform,
+            local_target=local_hw,
+            repo_root=repo,
+            dirty=False,
+            budget_usd=Decimal(budget),
+            cloudrun_executor_factory=lambda cr_t: CloudRunPushExecutor(
+                cr_t,
+                platform,
+                repo_root=repo,
+                dirty=False,
+                budget_usd=Decimal(budget),
+                cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs),
+                job_transport=sim_jobs,
+                local_store=store,
+                poll_interval_s=0.0,
+            ),
+            poll_interval_s=0.0,
+        )
+
+    sys.path.insert(0, str(repo))
+    try:
+        pipe_mod = importlib.import_module("hetdemo.pipe")
+        s_a = importlib.import_module("hetdemo.s_a")
+        s_b = importlib.import_module("hetdemo.s_b")
+        s_c = importlib.import_module("hetdemo.s_c")
+        s_d = importlib.import_module("hetdemo.s_d")
+
+        # 1. Warm GCS Action Cache for Stage B (L4) and Stage C (Blackwell) in cas_warm.
+        with LocalStore(tmp_path / "cas_warm") as store_warm:
+            r_warm = _router(store_warm, "2.00")
+            with use_executor(r_warm):
+                pipe_mod.run_het_scan(File.from_path(raw_clip), steps=120)
+        assert len(sim_jobs.starts) == 2
+
+        # 2. Brand-new cold LocalStore (so local Stage A & local Stage D are COLD cache misses!)
+        #    with `--budget 0.00`: Stage A runs cold locally ($0), Stage B & Stage C hit GCS AC
+        #    at $0.00 (NEVER blocked by $0.00 budget!), and Stage D runs cold locally ($0)!
+        with LocalStore(tmp_path / "cas_cold_local") as store_zero:
+            r_zero = _router(store_zero, "0.00")
+            with use_executor(r_zero):
+                out_zero = pipe_mod.run_het_scan(File.from_path(raw_clip), steps=120)
+            assert len(sim_jobs.starts) == 2  # ZERO new Cloud Run launches!
+            assert r_zero.remaining_budget_usd == Decimal("0.00")
+            assert r_zero.routed_stages == [
+                StageRouteRecord(s_a.stage_a_decode.op, "local", "local", False),
+                StageRouteRecord(s_b.stage_b_l4.op, "cloudrun-l4", "cloud", True),
+                StageRouteRecord(s_c.stage_c_blackwell.op, "cloudrun-blackwell", "cloud", True),
+                StageRouteRecord(s_d.stage_d_export.op, "local", "local", False),
+            ]
+            assert r_zero.local_executor.run_count_by_op == {
+                s_a.stage_a_decode.op: 1,
+                s_d.stage_d_export.op: 1,
+            }
+            mat = out_zero.d.materialize(store_zero, tmp_path / "verify_zero")
+            assert b"ZERO_BUDGET_PROOF" in mat.path.read_bytes()
+
+        # 3. Partial budget exhaustion mid-workflow: Stage B runs cold on new input, spending $0.12
+        #    of $0.20 (leaving $0.08 < $0.27), while Stage C (steps=120 on a pre-cached B output)
+        #    is already cached -> Stage C takes its $0.00 hit even when remaining < $0.27!
+        raw_alt = tmp_path / "clip_alt.mov"
+        raw_alt.write_bytes(b"ALT_CLIP")
+        with LocalStore(tmp_path / "cas_preseed_c") as store_pre:
+            r_pre = _router(store_pre, "2.00")
+            with use_executor(r_pre):
+                a_alt = s_a.stage_a_decode.run(File.from_path(raw_alt))
+                b_alt = s_b.stage_b_l4.run(a_alt)
+                s_c.stage_c_blackwell.run(b_alt, steps=999)
+        assert len(sim_jobs.starts) == 4
+        # Delete ONLY Stage B's GCS AC entry so Stage B must re-run ($0.12) while Stage C is HIT!
+        for ac_json in (gcs.root / "demo-bucket" / "staging" / "cas" / "ac").rglob("*.json"):
+            data = json.loads(ac_json.read_text(encoding="utf-8"))
+            if data.get("op") == s_b.stage_b_l4.op:
+                _unlink_force(ac_json)
+
+        with LocalStore(tmp_path / "cas_partial") as store_part:
+            r_part = _router(store_part, "0.20")
+            with use_executor(r_part):
+                out_part = pipe_mod.run_het_scan(File.from_path(raw_alt), steps=999)
+            # Stage B ran on L4 ($0.12 -> $0.08 left); Stage C hit GCS AC at $0.00 despite $0.08!
+            assert len(sim_jobs.starts) == 5
+            assert sim_jobs.starts[-1]["target"].name == "cloudrun-l4"
+            assert r_part.remaining_budget_usd == Decimal("0.08")
+            assert out_part.d.ref is not None
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]

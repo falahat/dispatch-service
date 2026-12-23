@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import dataclasses
-import dis
 import importlib
 import inspect
 import json
@@ -15,7 +14,6 @@ import shlex
 import subprocess
 import sys
 import time
-import types
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -24,6 +22,9 @@ from typing import Any, Literal, TextIO, get_origin
 from .cloudrun import (
     AutoRoutingExecutor,
     CloudRunPushExecutor,
+    DryRunPlanExecutor,
+    PlannedStageEntry,
+    _synthesize_symbolic_value,
     compute_task_timeout_s,
     execute_run_spec,
 )
@@ -43,8 +44,8 @@ from .cost import DEFAULT_LINK_PROFILES, LinkProfile, StageEstimate, decide_fetc
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
-    ensure_clean_or_warn,
     select_target,
+    validate_clean_env,
 )
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
@@ -64,10 +65,8 @@ from .types import (
     ArtifactRef,
     BudgetExceededError,
     Dir,
-    DirtyTreeError,
     File,
     NoQualifiedTargetError,
-    Resources,
     validate_digest,
 )
 
@@ -418,83 +417,54 @@ def _make_auto_routing_executor(
     )
 
 
-def _discover_workflow_stages(target: Any) -> tuple[Stage[Any, Any], ...]:
-    """Discover `@stage` leaves referenced by a `@workflow` conductor in source order."""
+def _make_plan_executor(
+    exec_target: str,
+    platform: PlatformConfig,
+    args: argparse.Namespace,
+    *,
+    local_store: LocalStore,
+    budget: Decimal,
+    stderr: TextIO,
+) -> DryRunPlanExecutor:
+    repo_root = _resolve_cli_repo_root(args)
+    cfg = load_client_config()
+    return DryRunPlanExecutor(
+        local_store,
+        platform,
+        exec_target=exec_target,
+        local_target=_probe_local_target(),
+        budget_usd=budget,
+        env_lock=_load_env_lock_for_cli(args, repo_root=repo_root),
+        models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
+        models_root=_resolve_models_root(args),
+        repo_root=repo_root,
+        identity_hex=cfg.identity_hex or "local",
+        clean=bool(args.clean),
+        explain_miss=bool(args.explain_miss),
+        cloudrun_executor_factory=lambda cr_t: _make_cloudrun_executor(
+            cr_t, platform, args, local_store=local_store, stderr=stderr
+        ),
+        stderr=stderr,
+    )
+
+
+def _build_plan_call_kwargs(
+    args: argparse.Namespace, store: Store, target: Any
+) -> dict[str, Any]:
+    kw = _parse_call_kwargs(args, store, target, stage_local_paths=False)
+    if isinstance(target, Stage):
+        return kw
     fn = target.fn if isinstance(target, Workflow) else target
-    if not inspect.isfunction(fn):
-        return ()
-    found: list[Stage[Any, Any]] = []
-    seen_ops: set[str] = set()
-    seen_fns: set[int] = set()
-    wf_mod = fn.__module__
-
-    def _add(st: Stage[Any, Any]) -> None:
-        if st.op not in seen_ops:
-            seen_ops.add(st.op)
-            found.append(st)
-
-    def _walk(cur: types.FunctionType) -> None:
-        if id(cur) in seen_fns:
-            return
-        seen_fns.add(id(cur))
-        code = cur.__code__
-        ns: dict[str, Any] = dict(cur.__globals__)
-        for name, cell in zip(code.co_freevars, cur.__closure__ or (), strict=False):
-            try:
-                ns[name] = cell.cell_contents
-            except ValueError:
-                pass
-        prev_mod: types.ModuleType | None = None
-        for instr in dis.get_instructions(code):
-            val: Any = None
-            if instr.opname in ("LOAD_GLOBAL", "LOAD_DEREF", "LOAD_NAME") and isinstance(
-                instr.argval, str
-            ):
-                val = ns.get(instr.argval)
-            elif (
-                instr.opname == "LOAD_ATTR"
-                and prev_mod is not None
-                and isinstance(instr.argval, str)
-            ):
-                val = vars(prev_mod).get(instr.argval)
-            prev_mod = val if isinstance(val, types.ModuleType) else None
-            if isinstance(val, Stage):
-                _add(val)
-            elif isinstance(val, Workflow) and inspect.isfunction(val.fn) and val.fn is not cur:
-                _walk(val.fn)
-            elif inspect.isfunction(val) and val.__module__ == wf_mod:
-                _walk(val)
-
-    _walk(fn)
-    return tuple(found)
-
-
-def _try_resolve_plan_resources(
-    stage: Stage[Any, Any], wf_params: Mapping[str, Any], env_spec: EnvSpec
-) -> Resources | None:
-    """Resolve static or default/param-bindable stage `Resources` without executing stages."""
-    spec = stage._resources_spec
-    if isinstance(spec, Resources):
-        return dataclasses.replace(spec, egress=env_spec.egress)
-    sig = inspect.signature(spec)
-    stage_params = stage.signature.parameters
-    stage_hints = stage.type_hints
-    call_kw: dict[str, Any] = {}
-    for name, p in sig.parameters.items():
-        if name in wf_params:
-            raw_val = wf_params[name]
-            call_kw[name] = (
-                _coerce_value(stage_hints[name], raw_val, strict=False)
-                if name in stage_hints
-                else raw_val
-            )
-        elif p.default is not inspect.Parameter.empty:
-            call_kw[name] = p.default
-        elif name in stage_params and stage_params[name].default is not inspect.Parameter.empty:
-            call_kw[name] = stage_params[name].default
-        else:
-            return None
-    return dataclasses.replace(spec(**call_kw), egress=env_spec.egress)
+    if not callable(fn):
+        return kw
+    hints = _safe_hints(fn)
+    for name, param in inspect.signature(fn).parameters.items():
+        if name in kw or param.default is not inspect.Parameter.empty:
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        kw[name] = _synthesize_symbolic_value(hints.get(name, File[None]), label=name)
+    return kw
 
 
 def render_lineage(target: str, store: Store, *, max_depth: int = 16) -> str:
@@ -538,7 +508,7 @@ def _select_cloudrun_or_local(
     target_obj: Any,
     kw: Mapping[str, Any],
     platform: PlatformConfig,
-    budget: Decimal,
+    budget: Decimal | None = None,
 ) -> CloudRunTargetSpec | None:
     """Return `None` for local execution or a `CloudRunTargetSpec` for Cloud Run push."""
     if exec_target == "local":
@@ -563,120 +533,6 @@ def _select_cloudrun_or_local(
     return platform.target_for(chosen.node)
 
 
-def _validate_local_clean_env(
-    env_spec: EnvSpec,
-    lock: EnvLock | None,
-    *,
-    repo_root: Path,
-    stderr: TextIO,
-) -> None:
-    rev = ""
-    if lock is not None:
-        entry = lock.get(env_spec.name)
-        if entry is None:
-            raise DirtyTreeError(
-                f"Clean run refused (--clean): env {env_spec.name!r} not found in env.lock.json "
-                f"(known: {sorted(lock.envs)})."
-            )
-        rev = entry.image_revision
-    ensure_clean_or_warn(
-        repo_root=repo_root,
-        clean_required=True,
-        image_revision=rev,
-        interactive=False,
-        stderr=stderr,
-    )
-
-
-def _validate_local_clean_run(
-    target: Any,
-    platform: PlatformConfig,
-    args: argparse.Namespace,
-    *,
-    repo_root: Path,
-    stderr: TextIO,
-) -> None:
-    if not args.clean:
-        return
-    lock = _load_env_lock_for_cli(args, repo_root=repo_root)
-    if isinstance(target, Stage):
-        _validate_local_clean_env(
-            platform.env_for(target.env), lock, repo_root=repo_root, stderr=stderr
-        )
-        return
-    env_names: list[str | None] = [None]
-    seen_envs: set[str] = {platform.env_for(None).name}
-    for st in _discover_workflow_stages(target):
-        e_name = platform.env_for(st.env).name
-        if e_name not in seen_envs:
-            seen_envs.add(e_name)
-            env_names.append(st.env)
-    for raw_env in env_names:
-        _validate_local_clean_env(
-            platform.env_for(raw_env), lock, repo_root=repo_root, stderr=stderr
-        )
-
-
-def _validate_auto_workflow_clean(
-    stages: Sequence[Stage[Any, Any]],
-    wf_params: Mapping[str, Any],
-    candidates: Sequence[TargetSpec],
-    platform: PlatformConfig,
-    args: argparse.Namespace,
-    *,
-    repo_root: Path,
-    stderr: TextIO,
-) -> None:
-    if not args.clean:
-        return
-    lock = _load_env_lock_for_cli(args, repo_root=repo_root)
-    cr_ex: CloudRunPushExecutor | None = None
-
-    def _require_cr_ex() -> CloudRunPushExecutor:
-        nonlocal cr_ex
-        if cr_ex is None:
-            first_cr = next(iter(platform.targets.values()))
-            cr_ex = _make_cloudrun_executor(
-                first_cr, platform, args, local_store=None, stderr=stderr
-            )
-        return cr_ex
-
-    if not stages:
-        _require_cr_ex()._resolve_env_and_dirty(None)
-        return
-    checked_local: set[str] = set()
-    checked_cloud: set[str] = set()
-    for st in stages:
-        env_spec = platform.env_for(st.env)
-        res = _try_resolve_plan_resources(st, wf_params, env_spec)
-        routes_local = False
-        if res is not None:
-            try:
-                routes_local = select_target(res, candidates, budget_usd=None).tier == "local"
-            except NoQualifiedTargetError:
-                routes_local = False
-        if routes_local:
-            if env_spec.name not in checked_local and env_spec.name not in checked_cloud:
-                _validate_local_clean_env(env_spec, lock, repo_root=repo_root, stderr=stderr)
-                checked_local.add(env_spec.name)
-        elif env_spec.name not in checked_cloud:
-            _require_cr_ex()._resolve_env_and_dirty(st.env)
-            checked_cloud.add(env_spec.name)
-    default_env = platform.env_for(None)
-    if default_env.name not in checked_local and default_env.name not in checked_cloud:
-        _validate_local_clean_env(default_env, lock, repo_root=repo_root, stderr=stderr)
-
-
-def _parse_workflow_plan_params(args: argparse.Namespace, target: Any) -> dict[str, Any]:
-    fn = target.fn if isinstance(target, Stage | Workflow) else target
-    hints = _safe_hints(fn)
-    out: dict[str, Any] = {}
-    for k, v in _parse_kv_pairs(args.param).items():
-        parsed = _parse_param_value(v)
-        out[k] = _coerce_value(hints[k], parsed, strict=True) if k in hints else parsed
-    return out
-
-
 def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
@@ -694,11 +550,24 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         kw = _parse_call_kwargs(
             args, store, target, stage_local_paths=(exec_target == "local")
         )
-        cr_target = _select_cloudrun_or_local(exec_target, target, kw, platform, budget)
+        cr_target = _select_cloudrun_or_local(exec_target, target, kw, platform, budget=None)
         if cr_target is not None:
             cr_ex = _make_cloudrun_executor(
                 cr_target, platform, args, local_store=store, stderr=stderr
             )
+            if (
+                exec_target == "auto"
+                and isinstance(target, Stage)
+                and cr_ex.check_stage_cache(target, (), kw)[0] is None
+            ):
+                budget_target = _select_cloudrun_or_local(
+                    exec_target, target, kw, platform, budget=budget
+                )
+                if budget_target is not None and budget_target.name != cr_target.name:
+                    cr_target = budget_target
+                    cr_ex = _make_cloudrun_executor(
+                        cr_target, platform, args, local_store=store, stderr=stderr
+                    )
             outcome = cr_ex.execute_target(
                 _canonical_target_ref(args.spec, target),
                 target,
@@ -717,13 +586,14 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
 
         repo_root = _resolve_cli_repo_root(args)
         if exec_target == "auto" and not isinstance(target, Stage) and platform.targets:
+            if args.clean:
+                preflight = _make_plan_executor(
+                    exec_target, platform, args,
+                    local_store=store, budget=budget, stderr=stderr,
+                )
+                preflight.trace(target, kw)
             router = _make_auto_routing_executor(
                 platform, args, local_store=store, stderr=stderr
-            )
-            stages = _discover_workflow_stages(target)
-            _validate_auto_workflow_clean(
-                stages, kw, router.candidates, platform, args,
-                repo_root=repo_root, stderr=stderr,
             )
             with use_executor(router):
                 result = target(**kw)
@@ -732,9 +602,26 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             _emit_run_result(result, store, args.out, stdout)
             return 0
 
-        _validate_local_clean_run(target, platform, args, repo_root=repo_root, stderr=stderr)
+        env_lock = _load_env_lock_for_cli(args, repo_root=repo_root)
+        if args.clean:
+            validate_clean_env(
+                platform,
+                target.env if isinstance(target, Stage) else None,
+                env_lock=env_lock,
+                repo_root=repo_root,
+                require_locked_revision=False,
+                identity_hex=store.identity_hex,
+                stderr=stderr,
+            )
         ex = LocalInProcExecutor(
-            store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
+            store,
+            dirty=not args.clean,
+            clean=bool(args.clean),
+            platform=platform,
+            env_lock=env_lock,
+            repo_root=repo_root,
+            explain_miss=args.explain_miss,
+            pdb_on_error=args.pdb,
             models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
             models_root=_resolve_models_root(args),
             stderr=stderr,
@@ -759,6 +646,56 @@ def _emit_run_result(result: Any, store: Store, out_arg: str | None, stdout: Tex
         stdout.write(f"OK: {result!r}\n")
 
 
+def _emit_planned_entry(
+    entry: PlannedStageEntry,
+    *,
+    indent: str,
+    local_has_backing: bool,
+    stdout: TextIO,
+) -> None:
+    if entry.blocked_error is not None:
+        res_s = (
+            f"vram>={entry.resources.min_vram_mb}MB ram>={entry.resources.min_ram_mb}MB"
+            if entry.resources is not None
+            else "dynamic resources"
+        )
+        stdout.write(
+            f"{indent}{entry.op:<32} {'BLOCKED':<34} "
+            f"{res_s} -> UNAVAILABLE ({entry.blocked_error})\n"
+        )
+        return
+    if entry.resources is None:
+        stdout.write(
+            f"{indent}{entry.op:<32} {'MISS':<34} "
+            "dynamic resources -> auto (resolved at stage.run)\n"
+        )
+        return
+    link = DEFAULT_LINK_PROFILES[
+        "cloud_same_region"
+        if (entry.target_tier == "cloud" or local_has_backing)
+        else "local"
+    ]
+    cache_note = _format_plan_cache_note(entry.cache_record, entry.cost_usd_per_hour, link)
+    if entry.target_tier is None:
+        tgt = entry.target_node
+    elif entry.target_tier == "cloud":
+        if entry.cached:
+            tgt = f"{entry.target_node} ($0.00)"
+        else:
+            tgt = (
+                f"{entry.target_node} (${entry.estimated_cost_usd:.2f}; "
+                f"${entry.cost_usd_per_hour}/hr; timeout<={entry.task_timeout_s}s)"
+            )
+    else:
+        tgt = f"{entry.target_node} (${entry.estimated_cost_usd:.2f})"
+    stdout.write(
+        f"{indent}{entry.op:<32} {cache_note:<34} "
+        f"vram>={entry.resources.min_vram_mb}MB ram>={entry.resources.min_ram_mb}MB -> {tgt}\n"
+    )
+    for reason in entry.miss_reasons:
+        stdout.write(f"{indent}  miss: {reason}\n")
+
+
 def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
@@ -772,23 +709,19 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; "
         "policy: local > cheapest declared cloudrun target):\n"
     )
+    store = _open_local_store(args.cas_dir, args.backing_cas_dir)
+    plan_kw = _build_plan_call_kwargs(args, store, target)
 
     if not isinstance(target, Stage):
-        stages = _discover_workflow_stages(target)
         wf_name = target.name if isinstance(target, Workflow) else str(args.spec)
         if exec_target not in ("auto", "local"):
             cr_target = platform.target_for(exec_target)
-            checked_envs: set[str] = set()
-            for raw_env in (None, *(st.env for st in stages)):
-                env_spec = platform.env_for(raw_env)
-                if env_spec.name in checked_envs:
-                    continue
-                checked_envs.add(env_spec.name)
-                if cr_target.egress != env_spec.egress:
-                    raise NoQualifiedTargetError(
-                        f"Target {cr_target.name!r} egress={cr_target.egress!r} "
-                        f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
-                    )
+            env_spec = platform.env_for(None)
+            if cr_target.egress != env_spec.egress:
+                raise NoQualifiedTargetError(
+                    f"Target {cr_target.name!r} egress={cr_target.egress!r} "
+                    f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
+                )
             est = TargetSpec.from_cloudrun_target(cr_target).estimated_cost_usd()
             if budget <= _ZERO or est > budget:
                 raise BudgetExceededError(
@@ -797,14 +730,10 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 )
             timeout_s = compute_task_timeout_s(cr_target, budget)
             cr_ex = _make_cloudrun_executor(
-                cr_target, platform, args, local_store=None, stderr=stderr
+                cr_target, platform, args, local_store=store, stderr=stderr
             )
-            resolved_envs: set[str] = set()
-            for raw_env in (None, *(st.env for st in stages)):
-                e_name = platform.env_for(raw_env).name
-                if e_name not in resolved_envs:
-                    resolved_envs.add(e_name)
-                    cr_ex._resolve_env_and_dirty(raw_env)
+            cr_ex._resolve_env_and_dirty(None)
+            cr_ex._preflight_pinned_workflow(target, plan_kw)
             stdout.write(
                 f"  workflow {wf_name} (dynamic DAG) -> "
                 f"{cr_target.name} (~${est:.2f}; ${cr_target.cost_usd_per_hour}/hr; "
@@ -812,142 +741,46 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             )
             return 0
 
-        repo_root = _resolve_cli_repo_root(args)
+        planner = _make_plan_executor(
+            exec_target, platform, args, local_store=store, budget=budget, stderr=stderr
+        )
+        planner.trace(target, plan_kw)
         if exec_target == "auto" and platform.targets:
-            wf_params = _parse_workflow_plan_params(args, target)
-            local_spec = _probe_local_target()
-            candidates = [
-                local_spec,
-                *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
-            ]
-            _validate_auto_workflow_clean(
-                stages, wf_params, candidates, platform, args,
-                repo_root=repo_root, stderr=stderr,
-            )
-            cand_names = ", ".join(c.node for c in candidates)
+            cand_names = ", ".join(c.node for c in planner.candidates)
             stdout.write(
                 f"  workflow {wf_name} (auto per-stage routing; candidates: {cand_names}):\n"
             )
-            wf_plan_failed: BudgetExceededError | NoQualifiedTargetError | None = None
-            for st in stages:
-                env_spec = platform.env_for(st.env)
-                res = _try_resolve_plan_resources(st, wf_params, env_spec)
-                if res is None:
-                    stdout.write(
-                        f"    {st.op:<32} dynamic resources -> auto (resolved at stage.run)\n"
-                    )
-                    continue
-                try:
-                    wf_chosen = select_target(res, candidates, budget_usd=budget)
-                    if wf_chosen.tier == "cloud":
-                        cr_t = platform.target_for(wf_chosen.node)
-                        timeout_s = compute_task_timeout_s(cr_t, budget)
-                        tgt = (
-                            f"{wf_chosen.node} (~${wf_chosen.estimated_cost_usd():.2f}; "
-                            f"${cr_t.cost_usd_per_hour}/hr; timeout<={timeout_s}s)"
-                        )
-                    else:
-                        tgt = f"{wf_chosen.node} (${wf_chosen.estimated_cost_usd():.2f})"
-                    stdout.write(
-                        f"    {st.op:<32} vram>={res.min_vram_mb}MB "
-                        f"ram>={res.min_ram_mb}MB -> {tgt}\n"
-                    )
-                except (BudgetExceededError, NoQualifiedTargetError) as exc:
-                    if wf_plan_failed is None:
-                        wf_plan_failed = exc
-                    stdout.write(
-                        f"    {st.op:<32} BLOCKED vram>={res.min_vram_mb}MB "
-                        f"ram>={res.min_ram_mb}MB -> UNAVAILABLE ({exc})\n"
-                    )
-            if wf_plan_failed is not None:
-                raise wf_plan_failed
-            return 0
-
-        _validate_local_clean_run(target, platform, args, repo_root=repo_root, stderr=stderr)
-        stdout.write(f"  workflow {wf_name} (dynamic DAG) -> local ($0.00)\n")
+        else:
+            stdout.write(f"  workflow {wf_name} (dynamic DAG) -> local ($0.00)\n")
+        wf_failed: BudgetExceededError | NoQualifiedTargetError | None = None
+        for entry in planner.entries:
+            if wf_failed is None and entry.blocked_error is not None:
+                wf_failed = entry.blocked_error
+            _emit_planned_entry(
+                entry,
+                indent="    ",
+                local_has_backing=(store.backing_dir is not None),
+                stdout=stdout,
+            )
+        if not planner.traced_complete:
+            stdout.write("    ... (dynamic branch depends on uncached stage output .path)\n")
+        if wf_failed is not None:
+            raise wf_failed
         return 0
 
-    store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
-    kw = _parse_call_kwargs(
-        args, store, target, stage_local_paths=(exec_target == "local")
+    planner = _make_plan_executor(
+        exec_target, platform, args, local_store=store, budget=budget, stderr=stderr
     )
-    env_spec = platform.env_for(target.env)
-    res = dataclasses.replace(
-        target.resolve_resources(target.bind_arguments(**kw)),
-        egress=env_spec.egress,
-    )
-
-    if exec_target == "local":
-        candidates = [_probe_local_target()]
-    elif exec_target == "auto":
-        candidates = [
-            _probe_local_target(),
-            *(TargetSpec.from_cloudrun_target(t) for t in platform.targets.values()),
-        ]
-    else:
-        candidates = [TargetSpec.from_cloudrun_target(platform.target_for(exec_target))]
-
-    chosen: TargetSpec | None = None
-    plan_failed: BudgetExceededError | NoQualifiedTargetError | None = None
-    try:
-        chosen = select_target(res, candidates, budget_usd=budget)
-        if chosen.tier == "cloud":
-            cr_t = platform.target_for(chosen.node)
-            timeout_s = compute_task_timeout_s(cr_t, budget)
-            tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f}; timeout<={timeout_s}s)"
-        else:
-            tgt = f"{chosen.node} (${chosen.estimated_cost_usd():.2f})"
-    except BudgetExceededError as exc:
-        plan_failed = exc
-        tgt = f"UNAVAILABLE ({exc})"
-    except NoQualifiedTargetError as exc:
-        if exec_target not in ("auto", "local"):
-            plan_failed = exc
-        tgt = f"UNAVAILABLE ({exc})"
-
-    rec: ActionRecord | None = None
-    miss_reasons: list[str] = []
-    link: LinkProfile = DEFAULT_LINK_PROFILES["local"]
-
-    if plan_failed is not None:
-        stdout.write(
-            f"  {target.op:<32} {'BLOCKED':<34} "
-            f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
+    planner.trace(target, plan_kw)
+    for entry in planner.entries:
+        _emit_planned_entry(
+            entry,
+            indent="  ",
+            local_has_backing=(store.backing_dir is not None),
+            stdout=stdout,
         )
-        raise plan_failed
-
-    if chosen is not None and chosen.tier == "cloud":
-        cr_target = platform.target_for(chosen.node)
-        cr_ex = _make_cloudrun_executor(
-            cr_target, platform, args, local_store=store, stderr=stderr
-        )
-        rec, comps = cr_ex.check_stage_cache(target, (), kw)
-        link = DEFAULT_LINK_PROFILES["cloud_same_region"]
-        if rec is None and args.explain_miss:
-            miss_reasons = _plan_miss_reasons(store, target.op, comps)
-    else:
-        repo_root = _resolve_cli_repo_root(args)
-        _validate_local_clean_run(target, platform, args, repo_root=repo_root, stderr=stderr)
-        lex = LocalInProcExecutor(
-            store, dirty=not args.clean,
-            models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
-            models_root=_resolve_models_root(args),
-        )
-        prep = lex._prepare(target, (), kw)
-        rec = lex._check_hit(prep)
-        link = DEFAULT_LINK_PROFILES[
-            "cloud_same_region" if store.backing_dir is not None else "local"
-        ]
-        if rec is None and args.explain_miss:
-            miss_reasons = _plan_miss_reasons(store, target.op, prep.components)
-
-    cache_note = _format_plan_cache_note(rec, chosen, link)
-    stdout.write(
-        f"  {target.op:<32} {cache_note:<34} "
-        f"vram>={res.min_vram_mb}MB ram>={res.min_ram_mb}MB -> {tgt}\n"
-    )
-    for reason in miss_reasons:
-        stdout.write(f"    miss: {reason}\n")
+        if entry.blocked_error is not None:
+            raise entry.blocked_error
     return 0
 
 
@@ -976,12 +809,11 @@ def _cmd_exec_spec(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> 
 
 
 def _format_plan_cache_note(
-    rec: ActionRecord | None, chosen: TargetSpec | None, link: LinkProfile
+    rec: ActionRecord | None, cost_usd_per_hour: Decimal, link: LinkProfile
 ) -> str:
     if rec is None:
         return "MISS"
-    cost_hr = chosen.cost_usd_per_hour if chosen is not None else _ZERO
-    est = StageEstimate.from_action_record(rec, cost_usd_per_hour=cost_hr)
+    est = StageEstimate.from_action_record(rec, cost_usd_per_hour=cost_usd_per_hour)
     dec = decide_fetch_vs_recompute(est, link)
     if rec.provenance.wall_s > 0.0 and dec.action == "recompute":
         return f"RECOMPUTE ({dec.reason})"
@@ -990,14 +822,6 @@ def _format_plan_cache_note(
         f"HIT (saved {rec.provenance.wall_s:.2f}s from {rec.provenance.runner_node}; "
         f"{dec.reason} -> {action_label})"
     )
-
-
-def _plan_miss_reasons(
-    store: Store, op: str, new_components: dict[str, Any]
-) -> list[str]:
-    if not (hist := store.ac_get_history(op, limit=1)):
-        return [f"no prior ActionKey history for {op}"]
-    return explain_key_diff(hist[0][1], new_components) or ["cached output blobs missing/evicted"]
 
 
 def _cmd_cache_explain(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:

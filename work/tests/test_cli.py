@@ -1076,7 +1076,19 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         "    b = s_b.run(a)\n"
         "    c = s_c.run(b)\n"
         "    d = s_d.run(c)\n"
-        "    return BundleOut(cloud_c=c, local_d=d)\n",
+        "    return BundleOut(cloud_c=c, local_d=d)\n"
+        "@stage(resources=Resources(min_ram_mb=4096, gpu='required', min_vram_mb=48000))\n"
+        "def s_c_same_env(b: Dir[None]) -> Dir[None]:\n"
+        "    out = work.output_dir() / 'c_pose'\n"
+        "    out.mkdir()\n"
+        "    (out / 'c.txt').write_bytes((b / 'b.txt').read_bytes() + b'->C_POSE_BW')\n"
+        "    return Dir.from_path(out, filename='c_pose_dir')\n"
+        "@workflow\n"
+        "def run_single_env(raw: File[None]) -> File[None]:\n"
+        "    a = s_a.run(raw)\n"
+        "    b = s_b.run(a)\n"
+        "    c = s_c_same_env.run(b)\n"
+        "    return s_d.run(c)\n",
         encoding="utf-8",
     )
     plat = repo / "platform.toml"
@@ -1150,8 +1162,8 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert rc == 0, err
         assert "auto per-stage routing" in out
         assert "clihet__stages__s_a" in out and "-> local ($0.00)" in out
-        assert "clihet__stages__s_b" in out and "-> cloudrun-l4 (~$0.12; $1.42/hr;" in out
-        assert "clihet__stages__s_c" in out and "-> cloudrun-blackwell (~$0.27; $3.19/hr;" in out
+        assert "clihet__stages__s_b" in out and "-> cloudrun-l4 ($0.12; $1.42/hr;" in out
+        assert "clihet__stages__s_c" in out and "-> cloudrun-blackwell ($0.27; $3.19/hr;" in out
         assert "clihet__stages__s_d" in out and "-> local ($0.00)" in out
 
         #    - `work plan --clean` fails closed when secondary stage env `upscale` is unlocked!
@@ -1196,13 +1208,34 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert (out_auto / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
         assert (out_auto / "cloud_c" / "c.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW"
 
-        # Repeat `work run` hits caches with ZERO new Cloud Run job launches!
+        # Invalidate ONLY downstream local `s_d` in `cas_auto` so `s_d` is a cold MISS while
+        # upstream `s_a` (local) + `s_b` (L4 GCS AC) + `s_c` (Blackwell GCS AC) are cached:
+        # `work plan --budget 0.00` SUCCEEDS (`rc == 0`), reporting HIT ($0.00) on L4 & BW and
+        # MISS -> local ($0.00) on `s_d`!
+        with LocalStore(cas_auto) as st_inv:
+            for ak_d, _ in st_inv.ac_get_history("clihet__stages__s_d", limit=4):
+                st_inv.ac_invalidate(ak_d, dirty=False)
+        rc, out_p0, err = _run_cli(
+            [
+                "plan", "clihet.stages:run_all", "--platform", str(plat),
+                "--budget", "0.00", "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(cas_auto), "--input", f"raw={src}",
+            ]
+        )
+        assert rc == 0, err
+        assert "-> cloudrun-l4 ($0.00)" in out_p0
+        assert "-> cloudrun-blackwell ($0.00)" in out_p0
+        assert "clihet__stages__s_d" in out_p0 and "MISS" in out_p0
+
+        # And `work run --budget 0.00` SUCCEEDS even in a 100% cold `cas_cold_local` (running
+        # BOTH local `s_a` and local `s_d` cold for $0.00 while hitting L4 & BW GCS AC for $0.00)!
+        cas_cold_local = tmp_path / "cas_cold_local"
         out_auto2 = tmp_path / "out_auto2"
         rc, _, err = _run_cli(
             [
                 "run", "clihet.stages:run_all", "--platform", str(plat),
-                "--budget", "2.00", "--clean", "--env-lock", str(partial_lock),
-                "--cas-dir", str(cas_auto), "--input", f"raw={src}", "--out", str(out_auto2),
+                "--budget", "0.00", "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(cas_cold_local), "--input", f"raw={src}", "--out", str(out_auto2),
             ]
         )
         assert rc == 0, err
@@ -1222,11 +1255,24 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert len(jobs.starts) == 2
         assert (out_local / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
 
-        # 4. Explicit `--target cloudrun-blackwell` pins entire workflow to 1 Blackwell execution!
-        out_pin = tmp_path / "out_pin"
+        # 4a. Multi-env workflow (`pose` + `upscale`) pinned to single-container
+        #     `--target cloudrun-blackwell` MUST fail closed!
         rc, _, err = _run_cli(
             [
                 "run", "clihet.stages:run_all", "--platform", str(plat),
+                "--target", "cloudrun-blackwell", "--budget", "2.00",
+                "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(tmp_path / "cas_pin_bad"), "--input", f"raw={src}",
+            ]
+        )
+        assert rc != 0 and "use --target auto" in err
+        assert len(jobs.starts) == 2
+
+        # 4b. Single-env 4-stage workflow pinned to `--target cloudrun-blackwell` executes in 1 job!
+        out_pin = tmp_path / "out_pin"
+        rc, _, err = _run_cli(
+            [
+                "run", "clihet.stages:run_single_env", "--platform", str(plat),
                 "--target", "cloudrun-blackwell", "--budget", "2.00",
                 "--clean", "--env-lock", str(partial_lock),
                 "--cas-dir", str(tmp_path / "cas_pin"), "--input", f"raw={src}",
@@ -1235,9 +1281,233 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         )
         assert rc == 0, err
         assert len(jobs.starts) == 3 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
-        assert (out_pin / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        assert (out_pin / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_POSE_BW->D_LOCAL"
     finally:
         sys.path.remove(str(repo))
         for name in list(sys.modules):
             if name == "clihet" or name.startswith("clihet."):
+                del sys.modules[name]
+
+
+def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_override(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import subprocess
+    from decimal import Decimal
+
+    from work import (
+        CloudRunPushExecutor,
+        GcsCasClient,
+        TargetSpec,
+        write_env_lock,
+    )
+
+    class _NoopGcs:
+        def exists(self, bucket: str, object_path: str) -> bool:
+            return False
+
+        def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+            return None
+
+        def write_bytes(
+            self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+        ) -> bool:
+            return True
+
+        def upload_file(
+            self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+        ) -> bool:
+            return True
+
+        def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+            raise AssertionError("unexpected download")
+
+    repo = tmp_path / "rev_cli_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "revpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    # Secondary env stage defined in leaf_mod.py, invoked ONLY via a cross-module helper
+    # AND inside a list comprehension in wf_mod.py!
+    (pkg / "leaf_mod.py").write_text(
+        "import work\n"
+        "from work import File, Resources, stage\n"
+        "def _adaptive_res(*, big_gpu: bool = False) -> Resources:\n"
+        "    if big_gpu:\n"
+        "        return Resources(min_ram_mb=8192, gpu='required', min_vram_mb=49152)\n"
+        "    return Resources(min_ram_mb=1024, gpu='required', min_vram_mb=4096)\n"
+        "@stage(resources=_adaptive_res)\n"
+        "def adaptive_stage(inp: File[None], *, big_gpu: bool = False) -> File[None]:\n"
+        "    return inp\n"
+        "@stage(env='upscale', resources=Resources(min_ram_mb=1024, gpu='none'))\n"
+        "def secondary_stage(inp: File[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'sec.txt'\n"
+        "    out.write_bytes(b'SEC:' + inp.path.read_bytes())\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    (pkg / "helper_mod.py").write_text(
+        "from work import File\n"
+        "from revpkg.leaf_mod import secondary_stage\n"
+        "def dispatch_via_helper(item: File[None]) -> File[None]:\n"
+        "    return secondary_stage.run(item)\n",
+        encoding="utf-8",
+    )
+    (pkg / "wf_mod.py").write_text(
+        "from work import File, workflow\n"
+        "from revpkg.helper_mod import dispatch_via_helper\n"
+        "from revpkg.leaf_mod import adaptive_stage\n"
+        "@workflow\n"
+        "def run_hidden_env_comp(raw: File[None]) -> File[None]:\n"
+        "    outs = [dispatch_via_helper(x) for x in (raw,)]\n"
+        "    return outs[0]\n"
+        "@workflow\n"
+        "def run_override_big_gpu(raw: File[None]) -> File[None]:\n"
+        "    return adaptive_stage.run(raw, big_gpu=True)\n",
+        encoding="utf-8",
+    )
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "rev"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["revpkg"]\n'
+        '[envs.upscale]\nimage = "pose/up"\nbase_abi = "cu130"\ncode_roots = ["revpkg"]\n'
+        '[targets.cloudrun-l4]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-east4"\n'
+        'job = "pose-stage"\nbucket = "demo-bucket"\n'
+        'vram_mb = 22528\nram_mb = 32768\ncost_usd_per_hour = "1.42"\nmax_timeout_s = 10800\n'
+        '[targets.cloudrun-blackwell]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-central1"\n'
+        'job = "pose-stage-blackwell"\nbucket = "demo-bucket"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "c1"], check=True, capture_output=True
+    )
+    rev1 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo / "revpkg" / "__init__.py").write_text("# v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "c2"], check=True, capture_output=True
+    )
+    rev2 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Lock `pose` to rev2 (HEAD), leave `upscale` unlocked (and then stale at rev1)!
+    lock_p = tmp_path / "env.lock.json"
+    write_env_lock(
+        lock_p, "pose", image_digest="sha256:" + "1" * 64,
+        base_abi="cu130", uv_lock_slice_hash="sha256:" + "2" * 64, image_revision=rev2,
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"IN")
+
+    monkeypatch.setattr(
+        cli,
+        "_probe_local_target",
+        lambda: TargetSpec("local", "local", "local", vram_mb=16384, ram_mb=32768),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_make_cloudrun_executor",
+        lambda cr_target, platform, args, *, local_store, stderr: CloudRunPushExecutor(
+            cr_target,
+            platform,
+            env_lock=cli._load_env_lock_for_cli(args, repo_root=repo),
+            repo_root=repo,
+            dirty=True if args.dirty else (False if args.clean else None),
+            clean=bool(args.clean),
+            budget_usd=Decimal(args.budget),
+            cas_client=GcsCasClient(cr_target.bucket, cr_target.cas_prefix, transport=_NoopGcs()),
+            local_store=local_store,
+            poll_interval_s=0.0,
+            stderr=stderr,
+        ),
+    )
+
+    sys.path.insert(0, str(repo))
+    try:
+        # 1. Secondary env inside comprehension + cross-module helper fails closed on `--clean`
+        #    for BOTH `--target cloudrun-blackwell` AND `--target local` (run & plan)!
+        for subcmd in ("run", "plan"):
+            for tgt_args in (
+                ["--target", "cloudrun-blackwell", "--budget", "2.00"],
+                ["--target", "local"],
+                ["--target", "auto", "--budget", "2.00"],
+            ):
+                rc, _, err = _run_cli(
+                    [
+                        subcmd, "revpkg.wf_mod:run_hidden_env_comp", "--platform", str(plat),
+                        "--clean", "--env-lock", str(lock_p),
+                        "--cas-dir", str(tmp_path / "cas_c"), "--input", f"raw={src}",
+                        *tgt_args,
+                    ]
+                )
+                assert rc != 0 and "upscale" in err, (subcmd, tgt_args, err)
+
+        # Lock `upscale` to STALE `rev1` -> STILL fails closed on revision mismatch!
+        write_env_lock(
+            lock_p, "upscale", image_digest="sha256:" + "3" * 64,
+            base_abi="cu130", uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev1,
+        )
+        for subcmd in ("run", "plan"):
+            for tgt_args in (
+                ["--target", "cloudrun-blackwell", "--budget", "2.00"],
+                ["--target", "local"],
+            ):
+                rc, _, err = _run_cli(
+                    [
+                        subcmd, "revpkg.wf_mod:run_hidden_env_comp", "--platform", str(plat),
+                        "--clean", "--env-lock", str(lock_p),
+                        "--cas-dir", str(tmp_path / "cas_c2"), "--input", f"raw={src}",
+                        *tgt_args,
+                    ]
+                )
+                assert rc != 0 and "image revision" in err, (subcmd, tgt_args, err)
+
+        # Lock `upscale` to `rev2` (HEAD) -> `--target local --clean` now succeeds!
+        write_env_lock(
+            lock_p, "upscale", image_digest="sha256:" + "3" * 64,
+            base_abi="cu130", uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev2,
+        )
+        rc, _, err = _run_cli(
+            [
+                "run", "revpkg.wf_mod:run_hidden_env_comp", "--platform", str(plat),
+                "--target", "local", "--clean", "--env-lock", str(lock_p),
+                "--cas-dir", str(tmp_path / "cas_ok"), "--input", f"raw={src}",
+            ]
+        )
+        assert rc == 0, err
+
+        # 2. Workflow body overriding `adaptive_stage.run(raw, big_gpu=True)` (48 GiB > 16 GiB
+        #    local & 22 GiB L4, vs default `big_gpu=False` = 4 GiB) is planned accurately by
+        #    DryRunPlanExecutor -> routes to `cloudrun-blackwell` (and blocks at $0.00)!
+        rc, out0, err0 = _run_cli(
+            [
+                "plan", "revpkg.wf_mod:run_override_big_gpu",
+                "--platform", str(plat), "--budget", "0.00",
+            ]
+        )
+        assert rc != 0 and "exceed budget $0.00" in err0
+        assert "vram>=49152MB" in out0 and "BLOCKED" in out0
+
+        rc, out2, err2 = _run_cli(
+            [
+                "plan", "revpkg.wf_mod:run_override_big_gpu",
+                "--platform", str(plat), "--budget", "2.00",
+            ]
+        )
+        assert rc == 0, err2
+        assert "vram>=49152MB" in out2 and "-> cloudrun-blackwell" in out2
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "revpkg" or name.startswith("revpkg."):
                 del sys.modules[name]

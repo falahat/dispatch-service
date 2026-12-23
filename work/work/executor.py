@@ -15,14 +15,21 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Generic, Literal, TextIO, TypeVar, cast
 
-from .config import CloudRunTargetSpec, git_revision_matches, validate_git_revision
+from .config import (
+    CloudRunTargetSpec,
+    EnvLock,
+    PlatformConfig,
+    git_revision_matches,
+    validate_git_revision,
+)
 from .hashing import (
     canonical_json,
     compute_action_key,
     explain_key_diff,
+    sha256_file,
     stage_code_digest,
 )
-from .models import ModelLockEntry, resolve_model_ref
+from .models import ModelLockEntry, hash_manifest_dir, resolve_model_ref
 from .stage import (
     Stage,
     extract_stage_inputs,
@@ -170,6 +177,60 @@ def ensure_clean_or_warn(
     return effective_dirty, head_sha
 
 
+def validate_clean_env(
+    platform: PlatformConfig,
+    env_name: str | None,
+    *,
+    env_lock: EnvLock | None,
+    repo_root: Path,
+    require_locked_revision: bool = False,
+    identity_hex: str = "local",
+    stderr: TextIO | None = None,
+) -> str:
+    """Enforce `--clean` git tree + `env.lock.json` parity for `env_name`; returns `head_sha`."""
+    env_spec = platform.env_for(env_name)
+    if require_locked_revision:
+        entry = env_lock.get(env_spec.name) if env_lock is not None else None
+        rev = entry.image_revision if entry is not None else ""
+        if not rev:
+            raise DirtyTreeError(
+                f"Clean Cloud Run run (--clean) requires env {env_spec.name!r} with a "
+                "non-empty image_revision in env.lock.json."
+            )
+    elif env_lock is not None:
+        entry = env_lock.get(env_spec.name)
+        if entry is None:
+            raise DirtyTreeError(
+                f"Clean run refused (--clean): env {env_spec.name!r} not found in env.lock.json "
+                f"(known: {sorted(env_lock.envs)})."
+            )
+        rev = entry.image_revision
+    else:
+        rev = ""
+    _, head_sha = ensure_clean_or_warn(
+        repo_root=repo_root,
+        clean_required=True,
+        image_revision=rev,
+        interactive=False,
+        identity_hex=identity_hex,
+        stderr=stderr,
+    )
+    return head_sha
+
+
+class _DigestOnlyStore:
+    """Stateless hashing adapter reusing `extract_stage_inputs` without disk copies."""
+
+    def put_file(self, src: Path, *, media_type: str = "application/octet-stream") -> ArtifactRef:
+        p = Path(src)
+        return ArtifactRef(sha256_file(p), p.stat().st_size, "blob", media_type)
+
+    def put_dir(self, src: Path) -> ArtifactRef:
+        return ArtifactRef(
+            hash_manifest_dir(Path(src)), 0, "manifest", "application/vnd.dispatch.manifest+json"
+        )
+
+
 @dataclass(frozen=True)
 class _PreparedCall:
     is_dirty: bool
@@ -203,6 +264,7 @@ class _BaseExecutor(Generic[_S]):
         self, stage: Stage[Any, Any], args: tuple[Any, ...], kwargs: dict[str, Any], *,
         env_compat_key: str, is_dirty: bool, head_sha: str,
         project_roots: Sequence[Path], models_root: Path | None,
+        digest_only: bool = False,
     ) -> _PreparedCall:
         bound = stage.bind_arguments(*args, **kwargs)
         resolved, models = transform_models_in_args(
@@ -210,7 +272,8 @@ class _BaseExecutor(Generic[_S]):
         )
         m_digests = {m.name: (m.digest or f"unpinned:{m.name}") for m in models}
         m_mounts = sorted({m.mount_path for m in models if m.mount_path})
-        cas_in, params, _ = extract_stage_inputs(resolved, stage.batch_size_params(), self.store)
+        eff_store: Store = cast(Store, _DigestOnlyStore()) if digest_only else self.store
+        cas_in, params, _ = extract_stage_inputs(resolved, stage.batch_size_params(), eff_store)
         code_d, code_f = stage_code_digest(
             stage.fn, data_files=stage.data_files,
             dynamic_modules=stage.dynamic_modules, project_roots=project_roots,
@@ -297,28 +360,58 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         project_roots: Sequence[Path] = (),
         models_lock: Mapping[str, ModelLockEntry] | None = None,
         models_root: Path | None = None, dirty: bool = True,
+        clean: bool = False,
+        platform: PlatformConfig | None = None,
+        env_lock: EnvLock | None = None,
+        repo_root: Path | None = None,
         explain_miss: bool = False, pdb_on_error: bool = False, pdb_enter: bool = False,
         batch_scale: float | Decimal | None = None, bust_ops: set[str] | None = None,
         runner_node: str = "local",
         stderr: TextIO | None = None,
     ) -> None:
+        if clean and dirty:
+            raise ValueError("Cannot pass both clean=True and dirty=True")
         self.store, self.env_compat_key = store, env_compat_key
         self.project_roots = tuple(Path(p).resolve() for p in project_roots)
         self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
         self.models_root = Path(models_root) if models_root is not None else None
-        self.dirty, self.explain_miss = dirty, explain_miss
+        self.clean = clean
+        self.platform = platform
+        self.env_lock = env_lock
+        self.repo_root = Path(repo_root) if repo_root is not None else None
+        self.dirty, self.explain_miss = (False if clean else dirty), explain_miss
         self.pdb_on_error, self.pdb_enter = pdb_on_error, pdb_enter
         self.batch_scale, self.bust_ops = batch_scale, set(bust_ops or ())
         self.runner_node = runner_node or "local"
         self.stderr, self.last_provenance = stderr or sys.stderr, None
         self.run_count_by_op: dict[str, int] = {}
 
+    def _validate_stage_clean(self, stage: Stage[Any, Any]) -> str:
+        if not self.clean or self.platform is None or self.repo_root is None:
+            return ""
+        return validate_clean_env(
+            self.platform,
+            stage.env,
+            env_lock=self.env_lock,
+            repo_root=self.repo_root,
+            require_locked_revision=False,
+            identity_hex=self.store.identity_hex,
+            stderr=self.stderr,
+        )
+
     def _prepare(
-        self, stage: Stage[Any, Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+        self,
+        stage: Stage[Any, Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        digest_only: bool = False,
     ) -> _PreparedCall:
+        head_sha = self._validate_stage_clean(stage)
         return self._build_prep(
             stage, args, kwargs, env_compat_key=self.env_compat_key, is_dirty=self.dirty,
-            head_sha="", project_roots=self.project_roots, models_root=self.models_root,
+            head_sha=head_sha, project_roots=self.project_roots, models_root=self.models_root,
+            digest_only=digest_only,
         )
 
     def _check_hit(self, prep: _PreparedCall) -> ActionRecord | None:

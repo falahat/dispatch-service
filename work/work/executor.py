@@ -87,7 +87,7 @@ class TargetSpec:
 
 def select_target(
     resources: Resources, targets: Sequence[TargetSpec], *,
-    budget_usd: Decimal = _ZERO, prefer_nodes: Sequence[str] = (),
+    budget_usd: Decimal | None = _ZERO, prefer_nodes: Sequence[str] = (),
 ) -> TargetSpec:
     """Filter by hard predicates, then pick `idle free local > idle free LAN > cheapest cloud`."""
     qualified, budget_blocked = list[TargetSpec](), False
@@ -96,14 +96,16 @@ def select_target(
             continue
         if (t.ram_mb > 0 and t.ram_mb < resources.min_ram_mb) or t.egress != resources.egress:
             continue
-        if t.cost_usd_per_hour > _ZERO and (
-            budget_usd <= _ZERO or t.estimated_cost_usd() > budget_usd
+        if (
+            budget_usd is not None
+            and t.cost_usd_per_hour > _ZERO
+            and (budget_usd <= _ZERO or t.estimated_cost_usd() > budget_usd)
         ):
             budget_blocked = True
             continue
         qualified.append(t)
     if not qualified:
-        if budget_blocked:
+        if budget_blocked and budget_usd is not None:
             raise BudgetExceededError(
                 f"Qualified targets exceed budget ${budget_usd:.2f}; pass --budget to authorize"
             )

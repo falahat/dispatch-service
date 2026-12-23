@@ -929,3 +929,315 @@ def test_cli_repeated_sequence_and_mapping_inputs(tmp_path: Path) -> None:
         for name in list(sys.modules):
             if name == "multi_in_demo" or name.startswith("multi_in_demo."):
                 del sys.modules[name]
+
+
+def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import shutil
+    import subprocess
+    from collections.abc import Mapping
+    from decimal import Decimal
+
+    from work import (
+        CloudRunPushExecutor,
+        CloudRunTargetSpec,
+        ExecutionStatus,
+        GcsCasClient,
+        TargetSpec,
+        execute_run_spec,
+        write_env_lock,
+    )
+
+    class _CliGcsTransport:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def _p(self, bucket: str, obj: str) -> Path:
+            return self.root / bucket / Path(*obj.strip("/").split("/"))
+
+        def exists(self, bucket: str, object_path: str) -> bool:
+            return self._p(bucket, object_path).is_file()
+
+        def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+            p = self._p(bucket, object_path)
+            return p.read_bytes() if p.is_file() else None
+
+        def write_bytes(
+            self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+        ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            return True
+
+        def upload_file(
+            self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+        ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, p)
+            return True
+
+        def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+            p = self._p(bucket, object_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest)
+
+    class _CliJobTransport:
+        def __init__(self, gcs: _CliGcsTransport, scratch: Path, app_src: Path) -> None:
+            self.gcs = gcs
+            self.scratch = scratch
+            self.app_src = app_src
+            self.starts: list[dict[str, Any]] = []
+            self._st: dict[str, ExecutionStatus] = {}
+
+        def start_execution(
+            self,
+            target: CloudRunTargetSpec,
+            *,
+            env_vars: Mapping[str, str],
+            task_timeout_s: int,
+        ) -> str:
+            idx = len(self.starts) + 1
+            name = f"{target.job}-exec-{idx:03d}"
+            self.starts.append(
+                {"name": name, "target": target.name, "timeout_s": task_timeout_s}
+            )
+            mount = target.gcs_cas_mount.rstrip("/") + "/"
+            rel = env_vars["WORK_RUN_SPEC"][len(mount):]
+            backing = self.gcs.root / target.bucket / Path(*target.cas_prefix.split("/"))
+            execute_run_spec(
+                backing / Path(*rel.split("/")),
+                cas_dir=self.scratch / f"c_{idx:03d}",
+                backing_dir=backing,
+                app_src=self.app_src,
+            )
+            self._st[name] = ExecutionStatus("succeeded")
+            return name
+
+        def poll_execution(
+            self, target: CloudRunTargetSpec, execution_name: str
+        ) -> ExecutionStatus:
+            return self._st[execution_name]
+
+        def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+            self._st[execution_name] = ExecutionStatus("cancelled", "cancelled")
+
+    repo = tmp_path / "cli_het_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "clihet"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "from dataclasses import dataclass\n"
+        "import work\n"
+        "from work import Dir, File, Resources, stage, workflow\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='none'))\n"
+        "def s_a(raw: File[None]) -> Dir[None]:\n"
+        "    out = work.output_dir() / 'a'\n"
+        "    out.mkdir()\n"
+        "    (out / 'a.txt').write_bytes(b'A:' + raw.path.read_bytes())\n"
+        "    return Dir.from_path(out, filename='a_dir')\n"
+        "@stage(resources=Resources(min_ram_mb=2048, gpu='required', min_vram_mb=16384))\n"
+        "def s_b(a: Dir[None]) -> Dir[None]:\n"
+        "    out = work.output_dir() / 'b'\n"
+        "    out.mkdir()\n"
+        "    (out / 'b.txt').write_bytes((a / 'a.txt').read_bytes() + b'->B_L4')\n"
+        "    return Dir.from_path(out, filename='b_dir')\n"
+        "@stage(\n"
+        "    env='upscale',\n"
+        "    resources=Resources(min_ram_mb=4096, gpu='required', min_vram_mb=48000),\n"
+        ")\n"
+        "def s_c(b: Dir[None]) -> Dir[None]:\n"
+        "    out = work.output_dir() / 'c'\n"
+        "    out.mkdir()\n"
+        "    (out / 'c.txt').write_bytes((b / 'b.txt').read_bytes() + b'->C_BW')\n"
+        "    return Dir.from_path(out, filename='c_dir')\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='none'))\n"
+        "def s_d(c: Dir[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'd.txt'\n"
+        "    out.write_bytes((c / 'c.txt').read_bytes() + b'->D_LOCAL')\n"
+        "    return File.from_path(out)\n"
+        "@dataclass(frozen=True)\n"
+        "class BundleOut:\n"
+        "    cloud_c: Dir[None]\n"
+        "    local_d: File[None]\n"
+        "@workflow\n"
+        "def run_all(raw: File[None]) -> BundleOut:\n"
+        "    a = s_a.run(raw)\n"
+        "    b = s_b.run(a)\n"
+        "    c = s_c.run(b)\n"
+        "    d = s_d.run(c)\n"
+        "    return BundleOut(cloud_c=c, local_d=d)\n",
+        encoding="utf-8",
+    )
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "clihet"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["clihet"]\n'
+        '[envs.upscale]\nimage = "pose/up"\nbase_abi = "cu130"\ncode_roots = ["clihet"]\n'
+        '[targets.cloudrun-l4]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-east4"\n'
+        'job = "pose-stage"\nbucket = "bucket-e4"\n'
+        'vram_mb = 22528\nram_mb = 32768\ncost_usd_per_hour = "1.42"\nmax_timeout_s = 10800\n'
+        '[targets.cloudrun-blackwell]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-central1"\n'
+        'job = "pose-stage-blackwell"\nbucket = "bucket-bw"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "v1"], check=True, capture_output=True
+    )
+    rev1 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    gcs = _CliGcsTransport(tmp_path / "gcs_cli_het")
+    jobs = _CliJobTransport(gcs, tmp_path / "scratch_cli_het", repo)
+    monkeypatch.setattr(
+        cli,
+        "_probe_local_target",
+        lambda: TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_make_cloudrun_executor",
+        lambda cr_target, platform, args, *, local_store, stderr: CloudRunPushExecutor(
+            cr_target,
+            platform,
+            env_lock=cli._load_env_lock_for_cli(args, repo_root=repo),
+            repo_root=repo,
+            dirty=True if args.dirty else (False if args.clean else None),
+            clean=bool(args.clean),
+            budget_usd=Decimal(args.budget),
+            cas_client=GcsCasClient(cr_target.bucket, cr_target.cas_prefix, transport=gcs),
+            job_transport=jobs,
+            local_store=local_store,
+            poll_interval_s=0.0,
+            stderr=stderr,
+        ),
+    )
+
+    src = tmp_path / "scan.bin"
+    src.write_bytes(b"ROOM42")
+
+    sys.path.insert(0, str(repo))
+    try:
+        # 1. `work plan` under default `--target auto`:
+        #    - fails closed at --budget 0.00 while printing full per-stage routing table!
+        rc, out, err = _run_cli(
+            ["plan", "clihet.stages:run_all", "--platform", str(plat), "--budget", "0.00"]
+        )
+        assert rc != 0 and "exceed budget $0.00" in err
+        assert "clihet__stages__s_a" in out and "-> local ($0.00)" in out
+        assert "clihet__stages__s_b" in out and "BLOCKED" in out
+        assert "clihet__stages__s_c" in out and "BLOCKED" in out
+
+        #    - succeeds at --budget 2.00 and shows exact local -> L4 -> Blackwell -> local routing!
+        rc, out, err = _run_cli(
+            ["plan", "clihet.stages:run_all", "--platform", str(plat), "--budget", "2.00"]
+        )
+        assert rc == 0, err
+        assert "auto per-stage routing" in out
+        assert "clihet__stages__s_a" in out and "-> local ($0.00)" in out
+        assert "clihet__stages__s_b" in out and "-> cloudrun-l4 (~$0.12; $1.42/hr;" in out
+        assert "clihet__stages__s_c" in out and "-> cloudrun-blackwell (~$0.27; $3.19/hr;" in out
+        assert "clihet__stages__s_d" in out and "-> local ($0.00)" in out
+
+        #    - `work plan --clean` fails closed when secondary stage env `upscale` is unlocked!
+        partial_lock = tmp_path / "partial.lock.json"
+        write_env_lock(
+            partial_lock, "pose", image_digest="sha256:" + "1" * 64,
+            base_abi="cu130", uv_lock_slice_hash="sha256:" + "2" * 64, image_revision=rev1,
+        )
+        rc, _, err = _run_cli(
+            [
+                "plan", "clihet.stages:run_all", "--platform", str(plat),
+                "--budget", "2.00", "--clean", "--env-lock", str(partial_lock),
+            ]
+        )
+        assert rc != 0 and "upscale" in err
+
+        write_env_lock(
+            partial_lock, "upscale", image_digest="sha256:" + "3" * 64,
+            base_abi="cu130", uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev1,
+        )
+        rc, _, err = _run_cli(
+            [
+                "plan", "clihet.stages:run_all", "--platform", str(plat),
+                "--budget", "2.00", "--clean", "--env-lock", str(partial_lock),
+            ]
+        )
+        assert rc == 0, err
+
+        # 2. `work run` under default `--target auto`: routes B -> L4, C -> BW, A & D -> local,
+        #    and exports BOTH Cloud Run Dir `cloud_c` and local File `local_d` via `--out`!
+        cas_auto = tmp_path / "cas_auto"
+        out_auto = tmp_path / "out_auto"
+        rc, out, err = _run_cli(
+            [
+                "run", "clihet.stages:run_all", "--platform", str(plat),
+                "--budget", "2.00", "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(cas_auto), "--input", f"raw={src}", "--out", str(out_auto),
+            ]
+        )
+        assert rc == 0, err
+        assert [s["target"] for s in jobs.starts] == ["cloudrun-l4", "cloudrun-blackwell"]
+        assert (out_auto / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+        assert (out_auto / "cloud_c" / "c.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW"
+
+        # Repeat `work run` hits caches with ZERO new Cloud Run job launches!
+        out_auto2 = tmp_path / "out_auto2"
+        rc, _, err = _run_cli(
+            [
+                "run", "clihet.stages:run_all", "--platform", str(plat),
+                "--budget", "2.00", "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(cas_auto), "--input", f"raw={src}", "--out", str(out_auto2),
+            ]
+        )
+        assert rc == 0, err
+        assert len(jobs.starts) == 2
+        assert (out_auto2 / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+
+        # 3. Explicit `--target local` runs all 4 stages locally with ZERO Cloud Run launches!
+        out_local = tmp_path / "out_local"
+        rc, _, err = _run_cli(
+            [
+                "run", "clihet.stages:run_all", "--platform", str(plat), "--target", "local",
+                "--cas-dir", str(tmp_path / "cas_loc"), "--input", f"raw={src}",
+                "--out", str(out_local),
+            ]
+        )
+        assert rc == 0, err
+        assert len(jobs.starts) == 2
+        assert (out_local / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+
+        # 4. Explicit `--target cloudrun-blackwell` pins entire workflow to 1 Blackwell execution!
+        out_pin = tmp_path / "out_pin"
+        rc, _, err = _run_cli(
+            [
+                "run", "clihet.stages:run_all", "--platform", str(plat),
+                "--target", "cloudrun-blackwell", "--budget", "2.00",
+                "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(tmp_path / "cas_pin"), "--input", f"raw={src}",
+                "--out", str(out_pin),
+            ]
+        )
+        assert rc == 0, err
+        assert len(jobs.starts) == 3 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
+        assert (out_pin / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "clihet" or name.startswith("clihet."):
+                del sys.modules[name]

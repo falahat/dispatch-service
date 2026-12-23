@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from . import io
 from .cloudrun import (
+    AutoRoutingExecutor,
     CloudRunJobTransport,
     CloudRunPushExecutor,
     CloudRunRunOutcome,
@@ -16,6 +17,7 @@ from .cloudrun import (
     OutputArtifact,
     RunResult,
     RunSpec,
+    StageRouteRecord,
     compute_task_timeout_s,
     default_gcs_transport,
     execute_run_spec,
@@ -123,8 +125,8 @@ from .types import (
 from .worker import CompletionEvent, CompletionWorker
 
 __all__ = [
-    "AckDisposition", "AckResult", "ActionRecord", "ArtifactRef", "BatchSize",
-    "BudgetExceededError", "BundleLimitError", "CacheHit", "CasClientProtocol",
+    "AckDisposition", "AckResult", "ActionRecord", "ArtifactRef", "AutoRoutingExecutor",
+    "BatchSize", "BudgetExceededError", "BundleLimitError", "CacheHit", "CasClientProtocol",
     "CasMissError", "ClientConfig", "CloudRunJobTransport", "CloudRunPushExecutor",
     "CloudRunRunOutcome", "CloudRunTargetSpec", "CompletionEvent", "CompletionWorker",
     "CostDecision", "DEFAULT_LINK_PROFILES", "Dir", "DirtyConfig", "DirtyTreeError",
@@ -133,10 +135,10 @@ __all__ = [
     "GoogleCloudStorageTransport", "IntegrityError", "LinkProfile", "LocalInProcExecutor",
     "LocalStore", "Model", "ModelLockEntry", "ModelRef", "NoQualifiedTargetError",
     "NotMaterializedError", "OutputArtifact", "PlaneClientProtocol", "PlatformConfig",
-    "Provenance", "Resources", "RunResult", "RunSpec", "Stage", "StageEstimate", "Store",
-    "SubmittedJob", "TargetSpec", "WorkError", "Workflow", "active_executor",
-    "canonical_json", "canonicalize_param", "check_ancestor_inits", "check_git_state",
-    "check_registered_layout", "check_stage_layout", "collect_stage_files",
+    "Provenance", "Resources", "RunResult", "RunSpec", "Stage", "StageEstimate",
+    "StageRouteRecord", "Store", "SubmittedJob", "TargetSpec", "WorkError", "Workflow",
+    "active_executor", "canonical_json", "canonicalize_param", "check_ancestor_inits",
+    "check_git_state", "check_registered_layout", "check_stage_layout", "collect_stage_files",
     "compute_action_key", "compute_env_compat_key", "compute_task_timeout_s",
     "decide_fetch_vs_recompute", "decide_stay_vs_move", "decide_upload_vs_skip",
     "default_gcs_transport", "ensure_clean_or_warn", "execute_run_spec", "explain_key_diff",

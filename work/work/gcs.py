@@ -386,6 +386,59 @@ class GcsCasClient:
                 )
         return ref
 
+    def download_to_local_store(self, ref: ArtifactRef, local_store: LocalStore) -> ArtifactRef:
+        """Ensure `ref` (and manifest child blobs) exist in `local_store` from GCS CAS."""
+        if ref.kind == "manifest":
+            raw_manifest = (
+                local_store.get_bytes(ref.digest)
+                if local_store.has_blob(ref.digest)
+                else self.get_bytes(ref.digest)
+            )
+            entries = _validate_manifest(json.loads(raw_manifest.decode("utf-8")))
+            missing: list[ArtifactRef] = []
+            seen_digests: set[str] = set()
+            for item in entries:
+                b_digest = str(item["address"])
+                if b_digest not in seen_digests and not local_store.has_blob(b_digest):
+                    seen_digests.add(b_digest)
+                    missing.append(ArtifactRef(b_digest, int(item["size"]), "blob"))
+            if missing:
+                staging = Path(tempfile.mkdtemp(prefix=".gcs_hyd_", dir=local_store.blobs_dir))
+                try:
+                    for idx, child_ref in enumerate(missing):
+                        dl = self.download_blob(child_ref, staging / f"blob_{idx}")
+                        put_ref = local_store.put_file(dl)
+                        if put_ref.digest != child_ref.digest:
+                            raise IntegrityError(
+                                f"Hydrated blob digest mismatch: expected {child_ref.digest}, "
+                                f"got {put_ref.digest}"
+                            )
+                        _unlink_force(dl)
+                finally:
+                    safe_rmtree(staging)
+            if not local_store.has_blob(ref.digest):
+                m_ref = local_store.put_bytes(raw_manifest, media_type=_MANIFEST_MT)
+                if m_ref.digest != ref.digest:
+                    raise IntegrityError(
+                        f"Hydrated manifest digest mismatch: expected {ref.digest}, "
+                        f"got {m_ref.digest}"
+                    )
+            return ref
+
+        if not local_store.has_blob(ref.digest):
+            staging = Path(tempfile.mkdtemp(prefix=".gcs_hyd_", dir=local_store.blobs_dir))
+            try:
+                dl = self.download_blob(ref, staging / "blob")
+                put_ref = local_store.put_file(dl, media_type=ref.media_type)
+                if put_ref.digest != ref.digest:
+                    raise IntegrityError(
+                        f"Hydrated blob digest mismatch: expected {ref.digest}, "
+                        f"got {put_ref.digest}"
+                    )
+            finally:
+                safe_rmtree(staging)
+        return ref
+
     def get_bytes(self, digest: str) -> bytes:
         data = self.transport.read_bytes(self.bucket, self.blob_object(digest))
         if data is None:

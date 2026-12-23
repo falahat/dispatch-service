@@ -21,6 +21,7 @@ import pytest
 from work import (
     ActionRecord,
     ArtifactRef,
+    AutoRoutingExecutor,
     BudgetExceededError,
     BundleLimitError,
     CasMissError,
@@ -37,6 +38,7 @@ from work import (
     GcloudRunJobTransport,
     GcsCasClient,
     IntegrityError,
+    LocalStore,
     ModelRef,
     NoQualifiedTargetError,
     OutputArtifact,
@@ -44,6 +46,7 @@ from work import (
     Provenance,
     RunResult,
     RunSpec,
+    StageRouteRecord,
     TargetSpec,
     cli,
     compute_task_timeout_s,
@@ -2765,3 +2768,585 @@ def test_round6_bug3_multi_env_local_clean_and_workflow_plan_clean(
         for name in list(sys.modules):
             if name == "crdemo" or name.startswith("crdemo."):
                 del sys.modules[name]
+
+
+class EphemeralContainerCloudRunTransport:
+    """Stateless Cloud Run simulator giving EVERY job execution an empty scratch `cas_dir`."""
+
+    def __init__(self, gcs: FsGcsTransport, *, scratch_root: Path, app_src: Path) -> None:
+        self.gcs = gcs
+        self.scratch_root = Path(scratch_root)
+        self.app_src = Path(app_src)
+        self.starts: list[dict[str, Any]] = []
+        self._outcomes: dict[str, ExecutionStatus] = {}
+
+    def start_execution(
+        self,
+        target: CloudRunTargetSpec,
+        *,
+        env_vars: Mapping[str, str],
+        task_timeout_s: int,
+    ) -> str:
+        idx = len(self.starts) + 1
+        exec_name = f"{target.job}-exec-{idx:03d}"
+        self.starts.append(
+            {
+                "execution_name": exec_name,
+                "target": target,
+                "env_vars": dict(env_vars),
+                "task_timeout_s": task_timeout_s,
+            }
+        )
+        mount_prefix = target.gcs_cas_mount.rstrip("/") + "/"
+        spec_env = env_vars["WORK_RUN_SPEC"]
+        assert spec_env.startswith(mount_prefix), spec_env
+        rel = spec_env[len(mount_prefix):]
+        backing_dir = self.gcs.root / target.bucket / Path(*target.cas_prefix.split("/"))
+        spec_path = backing_dir / Path(*rel.split("/"))
+        isolated_cas = self.scratch_root / f"exec_{idx:03d}_{target.name}"
+        try:
+            execute_run_spec(
+                spec_path,
+                cas_dir=isolated_cas,
+                backing_dir=backing_dir,
+                app_src=self.app_src,
+            )
+            self._outcomes[exec_name] = ExecutionStatus("succeeded")
+        except Exception as exc:
+            self._outcomes[exec_name] = ExecutionStatus("failed", str(exc))
+        return exec_name
+
+    def poll_execution(self, target: CloudRunTargetSpec, execution_name: str) -> ExecutionStatus:
+        return self._outcomes[execution_name]
+
+    def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+        self._outcomes[execution_name] = ExecutionStatus("cancelled", "cancelled")
+
+
+def _init_heterogeneous_4stage_repo(repo: Path) -> str:
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "hetdemo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "contracts.py").write_text(
+        "from dataclasses import dataclass\n"
+        "@dataclass(frozen=True)\n"
+        "class StageMeta:\n"
+        "    frame_count: int\n"
+        "    producer: str\n",
+        encoding="utf-8",
+    )
+    (pkg / "s_a.py").write_text(
+        "import work\n"
+        "from work import Dir, File, Resources, stage\n"
+        "from hetdemo.contracts import StageMeta\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='none'))\n"
+        "def stage_a_decode(raw: File[None]) -> Dir[StageMeta]:\n"
+        "    out = work.output_dir() / 'decoded'\n"
+        "    (out / 'frames').mkdir(parents=True)\n"
+        "    payload = raw.path.read_bytes()\n"
+        "    (out / 'frames' / 'f0.bin').write_bytes(b'A0:' + payload)\n"
+        "    (out / 'frames' / 'f1.bin').write_bytes(b'A1:' + payload)\n"
+        "    return Dir.from_path(\n"
+        "        out, meta=StageMeta(frame_count=2, producer='local_a'), filename='a_dir'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    (pkg / "s_b.py").write_text(
+        "import work\n"
+        "from work import Dir, Resources, stage\n"
+        "from hetdemo.contracts import StageMeta\n"
+        "@stage(resources=Resources(min_ram_mb=4096, gpu='required', min_vram_mb=16384))\n"
+        "def stage_b_l4(decoded: Dir[StageMeta]) -> Dir[StageMeta]:\n"
+        "    assert decoded.meta == StageMeta(frame_count=2, producer='local_a')\n"
+        "    out = work.output_dir() / 'geom'\n"
+        "    out.mkdir(parents=True)\n"
+        "    f0 = (decoded / 'frames' / 'f0.bin').read_bytes()\n"
+        "    f1 = (decoded / 'frames' / 'f1.bin').read_bytes()\n"
+        "    (out / 'tracks.bin').write_bytes(b'B_L4[' + f0 + b'|' + f1 + b']')\n"
+        "    (out / 'shared.bin').write_bytes(f0)\n"
+        "    return Dir.from_path(\n"
+        "        out, meta=StageMeta(frame_count=2, producer='l4_b'), filename='b_dir'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    (pkg / "s_c.py").write_text(
+        "import work\n"
+        "from work import Dir, Resources, stage\n"
+        "from hetdemo.contracts import StageMeta\n"
+        "@stage(resources=Resources(min_ram_mb=8192, gpu='required', min_vram_mb=48000))\n"
+        "def stage_c_blackwell(geom: Dir[StageMeta], *, steps: int = 100) -> Dir[StageMeta]:\n"
+        "    assert geom.meta == StageMeta(frame_count=2, producer='l4_b')\n"
+        "    out = work.output_dir() / 'splats'\n"
+        "    out.mkdir(parents=True)\n"
+        "    tracks = (geom / 'tracks.bin').read_bytes()\n"
+        "    shared = (geom / 'shared.bin').read_bytes()\n"
+        "    (out / 'model.bin').write_bytes(tracks + f':C_BW:{steps}'.encode())\n"
+        "    (out / 'shared.bin').write_bytes(shared)\n"
+        "    return Dir.from_path(\n"
+        "        out, meta=StageMeta(frame_count=2, producer='bw_c'), filename='c_dir'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    (pkg / "s_d.py").write_text(
+        "import work\n"
+        "from work import Dir, File, Resources, stage\n"
+        "from hetdemo.contracts import StageMeta\n"
+        "@stage(resources=Resources(min_ram_mb=1024, gpu='none'))\n"
+        "def stage_d_export(splats: Dir[StageMeta]) -> File[None]:\n"
+        "    assert splats.meta == StageMeta(frame_count=2, producer='bw_c')\n"
+        "    out = work.output_dir() / 'final_room.txt'\n"
+        "    model = (splats / 'model.bin').read_bytes()\n"
+        "    shared = (splats / 'shared.bin').read_bytes()\n"
+        "    out.write_bytes(b'D_LOCAL{' + model + b'#' + shared + b'}')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    (pkg / "pipe.py").write_text(
+        "from dataclasses import dataclass\n"
+        "from work import Dir, File, workflow\n"
+        "from hetdemo.contracts import StageMeta\n"
+        "from hetdemo.s_a import stage_a_decode\n"
+        "from hetdemo.s_b import stage_b_l4\n"
+        "from hetdemo.s_c import stage_c_blackwell\n"
+        "from hetdemo.s_d import stage_d_export\n"
+        "@dataclass(frozen=True)\n"
+        "class AllOutputs:\n"
+        "    a: Dir[StageMeta]\n"
+        "    b: Dir[StageMeta]\n"
+        "    c: Dir[StageMeta]\n"
+        "    d: File[None]\n"
+        "@workflow\n"
+        "def run_het_scan(raw: File[None], *, steps: int = 100) -> AllOutputs:\n"
+        "    a = stage_a_decode.run(raw)\n"
+        "    b = stage_b_l4.run(a)\n"
+        "    c = stage_c_blackwell.run(b, steps=steps)\n"
+        "    d = stage_d_export.run(c)\n"
+        "    return AllOutputs(a=a, b=b, c=c, d=d)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init het"], check=True, capture_output=True
+    )
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_auto_routing_heterogeneous_4stage_workflow_dir_cas_bridge_and_repeat_cache_hit(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "het_repo"
+    _init_heterogeneous_4stage_repo(repo)
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4",
+        kind="cloudrun",
+        project="demo-proj",
+        region="us-east4",
+        job="pose-stage",
+        bucket="demo-bucket-e4",
+        cas_prefix="staging/cas",
+        vram_mb=22528,
+        ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+        max_timeout_s=10800,
+    )
+    bw_target = CloudRunTargetSpec(
+        name="cloudrun-blackwell",
+        kind="cloudrun",
+        project="demo-proj",
+        region="us-central1",
+        job="pose-stage-blackwell",
+        bucket="demo-bucket-bw-c1",
+        cas_prefix="staging/cas",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+        max_timeout_s=10800,
+    )
+    platform = PlatformConfig(
+        project_name="het",
+        default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",))},
+        targets={"cloudrun-l4": l4_target, "cloudrun-blackwell": bw_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_het")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "ephemeral_containers", app_src=repo
+    )
+    raw_clip = tmp_path / "room.mov"
+    raw_clip.write_bytes(b"CLIP7")
+
+    def _make_router(store: LocalStore, budget: str) -> AutoRoutingExecutor:
+        return AutoRoutingExecutor(
+            store,
+            platform,
+            local_target=local_hw,
+            repo_root=repo,
+            dirty=False,
+            budget_usd=Decimal(budget),
+            cloudrun_executor_factory=lambda cr_t: CloudRunPushExecutor(
+                cr_t,
+                platform,
+                repo_root=repo,
+                dirty=False,
+                budget_usd=Decimal(budget),
+                cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs),
+                job_transport=sim_jobs,
+                local_store=store,
+                poll_interval_s=0.0,
+            ),
+            poll_interval_s=0.0,
+        )
+
+    sys.path.insert(0, str(repo))
+    try:
+        pipe_mod = importlib.import_module("hetdemo.pipe")
+        s_a = importlib.import_module("hetdemo.s_a")
+        s_b = importlib.import_module("hetdemo.s_b")
+        s_c = importlib.import_module("hetdemo.s_c")
+        s_d = importlib.import_module("hetdemo.s_d")
+
+        with LocalStore(tmp_path / "local_cas") as store:
+            router1 = _make_router(store, "5.00")
+            with use_executor(router1):
+                out1 = pipe_mod.run_het_scan(File.from_path(raw_clip), steps=250)
+
+            # 1. Exact per-stage routing: A -> local ($0), B -> L4 ($1.42/hr),
+            #    C -> Blackwell ($3.19/hr), D -> local ($0)!
+            assert router1.routed_stages == [
+                StageRouteRecord(s_a.stage_a_decode.op, "local", "local", False),
+                StageRouteRecord(s_b.stage_b_l4.op, "cloudrun-l4", "cloud", False),
+                StageRouteRecord(s_c.stage_c_blackwell.op, "cloudrun-blackwell", "cloud", False),
+                StageRouteRecord(s_d.stage_d_export.op, "local", "local", False),
+            ]
+            assert len(sim_jobs.starts) == 2
+            assert sim_jobs.starts[0]["target"].name == "cloudrun-l4"
+            assert sim_jobs.starts[0]["target"].job == "pose-stage"
+            assert sim_jobs.starts[1]["target"].name == "cloudrun-blackwell"
+            assert sim_jobs.starts[1]["target"].job == "pose-stage-blackwell"
+            assert router1.local_executor.run_count_by_op == {
+                s_a.stage_a_decode.op: 1,
+                s_d.stage_d_export.op: 1,
+            }
+            # Cumulative budget deducted BOTH L4 ($0.12) and Blackwell ($0.27) = $0.39!
+            assert router1.remaining_budget_usd == Decimal("4.61")
+
+            # Verify Stage D materialized Stage C's GCS Dir and produced exact expected bytes!
+            mat_d = out1.d.materialize(store, tmp_path / "verify_d")
+            assert mat_d.path.read_bytes() == (
+                b"D_LOCAL{B_L4[A0:CLIP7|A1:CLIP7]:C_BW:250#A0:CLIP7}"
+            )
+            # Notice `shared.bin` (`b'A0:CLIP7'`) was already in LocalStore from Stage A, so
+            # hydrating Stage C's Dir downloaded ONLY `model.bin`, deduplicating `shared.bin`!
+
+            # 2. Repeat run in a BRAND-NEW AutoRoutingExecutor hits local + GCS Action Caches
+            #    with ZERO Cloud Run job launches, ZERO local stage re-runs, ZERO GCS downloads,
+            #    and $0.00 spent!
+            downloads_before_repeat = len(gcs.downloads)
+            uploads_before_repeat = len(gcs.uploads)
+            router2 = _make_router(store, "5.00")
+            with use_executor(router2):
+                out2 = pipe_mod.run_het_scan(File.from_path(raw_clip), steps=250)
+                assert router2.routed_stages == [
+                    StageRouteRecord(s_a.stage_a_decode.op, "local", "local", True),
+                    StageRouteRecord(s_b.stage_b_l4.op, "cloudrun-l4", "cloud", True),
+                    StageRouteRecord(
+                        s_c.stage_c_blackwell.op, "cloudrun-blackwell", "cloud", True
+                    ),
+                    StageRouteRecord(s_d.stage_d_export.op, "local", "local", True),
+                ]
+                # Also verify `.lookup()` and `.submit()` hit seamlessly across targets!
+                b_hit = s_b.stage_b_l4.lookup(out2.a)
+                assert b_hit is not None and b_hit.ref == out1.b.ref
+                c_sub = s_c.stage_c_blackwell.submit(out2.b, steps=250, job_key="c-hit")
+                assert c_sub.provenance.cached is True
+
+            assert out2.d.ref == out1.d.ref
+            assert len(sim_jobs.starts) == 2  # ZERO new Cloud Run job launches!
+            assert router2.local_executor.run_count_by_op == {}  # ZERO local stage executions!
+            assert len(gcs.downloads) == downloads_before_repeat  # ZERO blob downloads!
+            assert len(gcs.uploads) == uploads_before_repeat  # ZERO blob uploads!
+            assert router2.remaining_budget_usd == Decimal("5.00")  # $0.00 spent!
+
+        # 3. Same-bucket L4 -> Blackwell transfers ZERO intermediate downloads to laptop!
+        shared_bw = replace(bw_target, bucket=l4_target.bucket)
+        shared_plat = replace(
+            platform, targets={"cloudrun-l4": l4_target, "cloudrun-blackwell": shared_bw}
+        )
+        gcs_shared = FsGcsTransport(tmp_path / "gcs_shared")
+        sim_shared = EphemeralContainerCloudRunTransport(
+            gcs_shared, scratch_root=tmp_path / "ephemeral_shared", app_src=repo
+        )
+        with LocalStore(tmp_path / "local_shared") as st_sh:
+            r_sh = AutoRoutingExecutor(
+                st_sh,
+                shared_plat,
+                local_target=local_hw,
+                repo_root=repo,
+                dirty=False,
+                budget_usd=Decimal("5.00"),
+                cloudrun_executor_factory=lambda cr_t: CloudRunPushExecutor(
+                    cr_t,
+                    shared_plat,
+                    repo_root=repo,
+                    dirty=False,
+                    budget_usd=Decimal("5.00"),
+                    cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs_shared),
+                    job_transport=sim_shared,
+                    local_store=st_sh,
+                    poll_interval_s=0.0,
+                ),
+                poll_interval_s=0.0,
+            )
+            with use_executor(r_sh):
+                a_out = s_a.stage_a_decode.run(File.from_path(raw_clip))
+                b_out = s_b.stage_b_l4.run(a_out)
+                assert gcs_shared.downloads == []
+                c_out = s_c.stage_c_blackwell.run(b_out, steps=77)
+                # Stage B -> Stage C stayed 100% in GCS (0 client downloads)!
+                assert gcs_shared.downloads == []
+                d_out = s_d.stage_d_export.run(c_out)
+                # Only `model.bin` (1 blob!) downloaded for local Stage D (`shared.bin` was local)!
+                assert len(gcs_shared.downloads) == 1
+                mat_sh = d_out.materialize(st_sh, tmp_path / "verify_sh")
+                assert b":C_BW:77#" in mat_sh.path.read_bytes()
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]
+
+
+def test_auto_routing_cumulative_budget_cap_and_multi_env_clean_enforcement(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "het_budget_repo"
+    rev1 = _init_heterogeneous_4stage_repo(repo)
+    # Add a multi-env workflow referencing `upscale` (cloud) and `unlisted` (local) envs.
+    (repo / "hetdemo" / "multi_env.py").write_text(
+        "import work\n"
+        "from work import Dir, File, Resources, stage, workflow\n"
+        "from hetdemo.contracts import StageMeta\n"
+        "from hetdemo.s_a import stage_a_decode\n"
+        "@stage(\n"
+        "    env='upscale',\n"
+        "    resources=Resources(min_ram_mb=2048, gpu='required', min_vram_mb=16384),\n"
+        ")\n"
+        "def upscale_l4(decoded: Dir[StageMeta]) -> File[None]:\n"
+        "    out = work.output_dir() / 'up.bin'\n"
+        "    out.write_bytes((decoded / 'frames' / 'f0.bin').read_bytes() + b':UP')\n"
+        "    return File.from_path(out)\n"
+        "@stage(env='unlisted', resources=Resources(min_ram_mb=1024, gpu='none'))\n"
+        "def local_unlisted(raw: File[None]) -> File[None]:\n"
+        "    return raw\n"
+        "@workflow\n"
+        "def run_multi_env(raw: File[None]) -> File[None]:\n"
+        "    a = stage_a_decode.run(raw)\n"
+        "    return upscale_l4.run(a)\n"
+        "@workflow\n"
+        "def run_unlisted_local(raw: File[None]) -> File[None]:\n"
+        "    return local_unlisted.run(raw)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "multi env"], check=True, capture_output=True
+    )
+    rev2 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert rev1 != rev2
+
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4",
+        kind="cloudrun",
+        project="demo-proj",
+        region="us-east4",
+        job="pose-stage",
+        bucket="demo-bucket",
+        vram_mb=22528,
+        ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    bw_target = CloudRunTargetSpec(
+        name="cloudrun-blackwell",
+        kind="cloudrun",
+        project="demo-proj",
+        region="us-central1",
+        job="pose-stage-blackwell",
+        bucket="demo-bucket",
+        vram_mb=91136,
+        ram_mb=81920,
+        cost_usd_per_hour=Decimal("3.19"),
+    )
+    platform = PlatformConfig(
+        project_name="het",
+        default_env="pose",
+        envs={
+            "pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",)),
+            "upscale": EnvSpec("upscale", "img-up", "cu130", code_roots=("hetdemo",)),
+            "unlisted": EnvSpec("unlisted", "img-un", "cu130", code_roots=("hetdemo",)),
+        },
+        targets={"cloudrun-l4": l4_target, "cloudrun-blackwell": bw_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_bud")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_bud", app_src=repo
+    )
+    raw = tmp_path / "clip.mov"
+    raw.write_bytes(b"BUDGET_CLIP")
+
+    def _router(
+        store: LocalStore,
+        budget: str,
+        *,
+        clean: bool = False,
+        env_lock: EnvLock | None = None,
+    ) -> AutoRoutingExecutor:
+        return AutoRoutingExecutor(
+            store,
+            platform,
+            local_target=local_hw,
+            env_lock=env_lock,
+            repo_root=repo,
+            clean=clean,
+            dirty=False if clean else None,
+            budget_usd=Decimal(budget),
+            cloudrun_executor_factory=lambda cr_t: CloudRunPushExecutor(
+                cr_t,
+                platform,
+                env_lock=env_lock,
+                repo_root=repo,
+                clean=clean,
+                dirty=False if clean else None,
+                budget_usd=Decimal(budget),
+                cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs),
+                job_transport=sim_jobs,
+                local_store=store,
+                poll_interval_s=0.0,
+            ),
+            poll_interval_s=0.0,
+        )
+
+    sys.path.insert(0, str(repo))
+    try:
+        pipe_mod = importlib.import_module("hetdemo.pipe")
+        me_mod = importlib.import_module("hetdemo.multi_env")
+
+        with LocalStore(tmp_path / "cas_bud") as store:
+            # 1. Budget $0.20 allows Stage A ($0) + Stage B on L4 ($0.12 -> $0.08 left),
+            #    then FAILS CLOSED on Stage C (Blackwell est $0.27 > $0.08) with ZERO BW launch!
+            r_tight = _router(store, "0.20")
+            with pytest.raises(BudgetExceededError, match="exceed budget \\$0\\.08"):
+                with use_executor(r_tight):
+                    pipe_mod.run_het_scan(File.from_path(raw), steps=10)
+            assert len(sim_jobs.starts) == 1
+            assert sim_jobs.starts[0]["target"].name == "cloudrun-l4"
+            assert r_tight.remaining_budget_usd == Decimal("0.08")
+
+            # 2. Re-running with $0.30 hits cache on Stage A ($0) & Stage B ($0), keeping full
+            #    $0.30 available so Stage C (Blackwell est $0.27 <= $0.30, timeout=338s) succeeds!
+            r_resume = _router(store, "0.30")
+            with use_executor(r_resume):
+                res_ok = pipe_mod.run_het_scan(File.from_path(raw), steps=10)
+            assert len(sim_jobs.starts) == 2
+            assert sim_jobs.starts[1]["target"].name == "cloudrun-blackwell"
+            assert sim_jobs.starts[1]["task_timeout_s"] == compute_task_timeout_s(
+                bw_target, Decimal("0.30")
+            )
+            assert r_resume.remaining_budget_usd == Decimal("0.03")
+            assert res_ok.d.ref is not None
+
+            # 3. Fresh input at $0.50 uncached: Stage B spends $0.12 -> Stage C timeout is
+            #    tightened to remaining $0.38 (428s, NOT $0.50's 564s)!
+            raw2 = tmp_path / "clip2.mov"
+            raw2.write_bytes(b"FRESH_CLIP")
+            r_full = _router(store, "0.50")
+            with use_executor(r_full):
+                pipe_mod.run_het_scan(File.from_path(raw2), steps=20)
+            assert len(sim_jobs.starts) == 4
+            assert sim_jobs.starts[3]["target"].name == "cloudrun-blackwell"
+            assert sim_jobs.starts[3]["task_timeout_s"] == compute_task_timeout_s(
+                bw_target, Decimal("0.38")
+            )
+            assert r_full.remaining_budget_usd == Decimal("0.11")
+
+            # 4. Multi-env --clean enforcement across dispatched stages:
+            #    `pose` locked to HEAD (rev2), `upscale` stale at rev1 -> DirtyTreeError!
+            stale_lock = EnvLock(
+                envs={
+                    "pose": EnvLockEntry(
+                        "pose", "sha256:" + "1" * 64, "sha256:" + "2" * 64,
+                        "cu130", "sha256:" + "3" * 64, image_revision=rev2,
+                    ),
+                    "upscale": EnvLockEntry(
+                        "upscale", "sha256:" + "4" * 64, "sha256:" + "5" * 64,
+                        "cu130", "sha256:" + "6" * 64, image_revision=rev1,
+                    ),
+                }
+            )
+            r_stale = _router(store, "1.00", clean=True, env_lock=stale_lock)
+            with pytest.raises(DirtyTreeError, match="image revision"):
+                with use_executor(r_stale):
+                    me_mod.run_multi_env(File.from_path(raw))
+            assert len(sim_jobs.starts) == 4  # Zero job launched on --clean violation!
+
+            #    Local stage in `unlisted` env missing from env.lock.json -> DirtyTreeError!
+            r_unlist = _router(store, "1.00", clean=True, env_lock=stale_lock)
+            with pytest.raises(DirtyTreeError, match="not found in env\\.lock\\.json"):
+                with use_executor(r_unlist):
+                    me_mod.run_unlisted_local(File.from_path(raw))
+
+            #    Both `pose` and `upscale` locked to rev2 -> --clean succeeds!
+            valid_lock = EnvLock(
+                envs={
+                    **stale_lock.envs,
+                    "upscale": replace(stale_lock.envs["upscale"], image_revision=rev2),
+                }
+            )
+            r_clean_ok = _router(store, "1.00", clean=True, env_lock=valid_lock)
+            with use_executor(r_clean_ok):
+                up_out = me_mod.run_multi_env(File.from_path(raw))
+            assert up_out.ref is not None
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]
+
+
+def test_gcs_download_to_local_store_deduplication_and_corruption_guard(tmp_path: Path) -> None:
+    gcs = FsGcsTransport(tmp_path / "gcs_dl")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    src_dir = tmp_path / "remote_dir"
+    src_dir.mkdir()
+    (src_dir / "dup1.bin").write_bytes(b"IDENTICAL_BYTES")
+    (src_dir / "dup2.bin").write_bytes(b"IDENTICAL_BYTES")
+    (src_dir / "already_local.bin").write_bytes(b"ALREADY_IN_LOCAL_STORE")
+    dir_ref = cas.put_dir(src_dir)
+
+    with LocalStore(tmp_path / "lstore") as lstore:
+        lstore.put_bytes(b"ALREADY_IN_LOCAL_STORE")
+        gcs.downloads.clear()
+        cas.download_to_local_store(dir_ref, lstore)
+        # `already_local.bin` skipped AND `dup1.bin`/`dup2.bin` downloaded ONCE (not twice)!
+        assert len(gcs.downloads) == 1
+        mat = lstore.materialize_dir(dir_ref, tmp_path / "mat_dir")
+        assert (mat / "dup1.bin").read_bytes() == b"IDENTICAL_BYTES"
+        assert (mat / "dup2.bin").read_bytes() == b"IDENTICAL_BYTES"
+        assert (mat / "already_local.bin").read_bytes() == b"ALREADY_IN_LOCAL_STORE"
+
+        # Tampered GCS blob fails closed with IntegrityError without polluting LocalStore!
+        bad_ref = cas.put_bytes(b"GOOD_PAYLOAD")
+        blob_disk = gcs.obj_path("demo-bucket", cas.blob_object(bad_ref.digest))
+        blob_disk.write_bytes(b"TAMPERED_PAYLOAD")
+        with pytest.raises(IntegrityError):
+            cas.download_to_local_store(bad_ref, lstore)
+        assert not lstore.has_blob(bad_ref.digest)

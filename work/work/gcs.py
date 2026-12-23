@@ -432,7 +432,8 @@ class GcsCasClient:
             for item in _validate_manifest(json.loads(raw_manifest.decode("utf-8"))):
                 b_digest = str(item["address"])
                 if not self.has_blob(b_digest):
-                    up = self.put_file(local_store._require_blob(b_digest))
+                    with local_store.pin_blob(b_digest) as local_p:
+                        up = self.put_file(local_p)
                     if up.digest != b_digest:
                         raise IntegrityError(
                             f"Local CAS blob corrupted before GCS upload: expected {b_digest}"
@@ -440,7 +441,8 @@ class GcsCasClient:
             self.put_bytes(raw_manifest, media_type=_MANIFEST_MT)
             return ref
         if not self.has_blob(ref.digest):
-            up = self.put_file(local_store._require_blob(ref.digest), media_type=ref.media_type)
+            with local_store.pin_blob(ref.digest) as local_p:
+                up = self.put_file(local_p, media_type=ref.media_type)
             if up.digest != ref.digest:
                 raise IntegrityError(
                     f"Local CAS blob corrupted before GCS upload: expected {ref.digest}"

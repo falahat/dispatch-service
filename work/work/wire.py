@@ -48,6 +48,7 @@ from .store import (
     _entry_target,
     _write_atomic_bytes,
     manifest_payload_stats,
+    parse_max_local_cas_bytes,
     safe_rmtree,
 )
 from .types import (
@@ -78,6 +79,7 @@ __all__ = [
     "parse_pull_spec",
     "resolve_pull_slots",
     "spec_roundtrip_matches",
+    "validate_slot",
     "validate_static_pull_spec",
     "validate_target_ref",
 ]
@@ -846,7 +848,7 @@ class RunSpec:
         )
 
 
-def _validate_slot(slot: str) -> str:
+def validate_slot(slot: str) -> str:
     if not isinstance(slot, str) or not _SLOT_RE.match(slot) or ".." in slot:
         raise ValueError(f"Invalid output slot name: {slot!r}")
     return slot
@@ -859,7 +861,7 @@ class OutputArtifact:
     ref: ArtifactRef
 
     def __post_init__(self) -> None:
-        _validate_slot(self.slot)
+        validate_slot(self.slot)
         validate_filename(self.filename)
 
     def to_dict(self) -> dict[str, Any]:
@@ -966,7 +968,7 @@ def parse_pull_spec(raw_values: Sequence[str] | None) -> PullSpec:
             if slot == "all":
                 has_all = True
                 continue
-            _validate_slot(slot)
+            validate_slot(slot)
             if slot not in seen:
                 seen.add(slot)
                 parsed.append(slot)
@@ -1171,8 +1173,13 @@ def execute_run_spec(
     old_sys_path, old_cwd = list(sys.path), Path.cwd()
     old_pythonpath = os.environ.get("PYTHONPATH")
 
+    max_local_bytes = parse_max_local_cas_bytes(os.environ.get("WORK_MAX_LOCAL_CAS_GB"))
     with LocalStore(
-        Path(cas_dir), backing_dir=eff_backing, identity_hex=spec.identity_hex, async_backing=True
+        Path(cas_dir),
+        backing_dir=eff_backing,
+        identity_hex=spec.identity_hex,
+        async_backing=True,
+        max_local_bytes=max_local_bytes,
     ) as store:
         ex: LocalInProcExecutor | None = None
         try:

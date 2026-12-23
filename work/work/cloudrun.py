@@ -57,11 +57,11 @@ from .wire import (
     PullSpec,
     RunResult,
     RunSpec,
-    _validate_slot,
     build_run_manifest_record,
     encode_call_kwargs,
     enrich_output_artifact,
     resolve_pull_slots,
+    validate_slot,
     validate_static_pull_spec,
     validate_target_ref,
 )
@@ -420,7 +420,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             raise ValueError("pull_slots requires CloudRunPushExecutor(local_store=...)")
         views: list[tuple[str, Path]] = []
         for slot, item in selected:
-            _validate_slot(slot)
+            validate_slot(slot)
             validate_filename(item.filename)
             self.cas_client.download_to_local_store(item.ref, self.local_store)
             views.append((slot, self.local_store.materialize_view(item.ref)))

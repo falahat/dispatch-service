@@ -12,6 +12,7 @@ import math
 import tempfile
 import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from decimal import Decimal
 from enum import Enum
@@ -54,6 +55,10 @@ from .types import (
 
 P = ParamSpec("P")
 R = TypeVar("R")
+_T1 = TypeVar("_T1")
+_T2 = TypeVar("_T2")
+_T3 = TypeVar("_T3")
+_T4 = TypeVar("_T4")
 PathKey = tuple[str | int, ...]
 
 _out_var: contextvars.ContextVar[Path | None] = contextvars.ContextVar("work_out", default=None)
@@ -102,6 +107,69 @@ def use_executor(executor: Executor) -> Iterator[Executor]:
 
 def active_executor() -> Executor | None:
     return _exec_var.get()
+
+
+@overload
+def run_parallel(*, max_workers: int | None = None) -> tuple[()]: ...
+@overload
+def run_parallel(
+    t1: Callable[[], _T1], /, *, max_workers: int | None = None
+) -> tuple[_T1]: ...
+@overload
+def run_parallel(
+    t1: Callable[[], _T1], t2: Callable[[], _T2], /, *, max_workers: int | None = None
+) -> tuple[_T1, _T2]: ...
+@overload
+def run_parallel(
+    t1: Callable[[], _T1],
+    t2: Callable[[], _T2],
+    t3: Callable[[], _T3],
+    /,
+    *,
+    max_workers: int | None = None,
+) -> tuple[_T1, _T2, _T3]: ...
+@overload
+def run_parallel(
+    t1: Callable[[], _T1],
+    t2: Callable[[], _T2],
+    t3: Callable[[], _T3],
+    t4: Callable[[], _T4],
+    /,
+    *,
+    max_workers: int | None = None,
+) -> tuple[_T1, _T2, _T3, _T4]: ...
+@overload
+def run_parallel(
+    *thunks: Callable[[], R], max_workers: int | None = None
+) -> tuple[R, ...]: ...
+@overload
+def run_parallel(
+    *thunks: Callable[[], Any], max_workers: int | None = None
+) -> tuple[Any, ...]: ...
+def run_parallel(
+    *thunks: Callable[[], Any], max_workers: int | None = None
+) -> tuple[Any, ...]:
+    """Run independent stage thunks concurrently, propagating active `contextvars` cleanly.
+
+    Waits for all submitted thunks to settle and raises the first error in submission order
+    deterministically, preserving active executor context, thread-safe budget ledgers, and
+    local GPU serialization.
+    """
+    if max_workers is not None and (
+        isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
+    ):
+        raise ValueError(f"max_workers must be a positive int or None, got {max_workers!r}")
+    if not thunks:
+        return ()
+    if len(thunks) == 1:
+        return (thunks[0](),)
+    eff_workers = len(thunks) if max_workers is None else min(len(thunks), max_workers)
+    with ThreadPoolExecutor(
+        max_workers=eff_workers, thread_name_prefix="work-parallel"
+    ) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, thunk) for thunk in thunks]
+        wait(futures)
+    return tuple(fut.result() for fut in futures)
 
 
 def check_registered_layout() -> list[str]:

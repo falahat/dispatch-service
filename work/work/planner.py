@@ -1587,6 +1587,27 @@ class DryRunPlanExecutor:
         diffs = explain_key_diff(hist[0][1], comps)
         return tuple(diffs) if diffs else ("cached output blobs missing/evicted",)
 
+    def _plan_call_with_cached(
+        self,
+        stage: Stage[Any, R],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        budget_usd: Decimal | None = None,
+        cost_estimate_usd: Decimal | None = None,
+    ) -> tuple[R, bool]:
+        with self._plan_lock:
+            n_before = len(self.entries)
+            val = self._plan_call_locked(
+                stage,
+                args,
+                kwargs,
+                budget_usd=budget_usd,
+                cost_estimate_usd=cost_estimate_usd,
+            )
+            cached = len(self.entries) > n_before and self.entries[-1].cached
+            return val, cached
+
     def _plan_call(
         self,
         stage: Stage[Any, R],
@@ -1596,14 +1617,13 @@ class DryRunPlanExecutor:
         budget_usd: Decimal | None = None,
         cost_estimate_usd: Decimal | None = None,
     ) -> R:
-        with self._plan_lock:
-            return self._plan_call_locked(
-                stage,
-                args,
-                kwargs,
-                budget_usd=budget_usd,
-                cost_estimate_usd=cost_estimate_usd,
-            )
+        return self._plan_call_with_cached(
+            stage,
+            args,
+            kwargs,
+            budget_usd=budget_usd,
+            cost_estimate_usd=cost_estimate_usd,
+        )[0]
 
     def _plan_call_locked(
         self,
@@ -2300,14 +2320,13 @@ class DryRunPlanExecutor:
         budget_usd: Decimal | None = None,
         cost_estimate_usd: Decimal | None = None,
     ) -> CacheHit[R] | SubmittedJob[R]:
-        val = self._plan_call(
+        val, cached = self._plan_call_with_cached(
             stage,
             args,
             kwargs,
             budget_usd=budget_usd,
             cost_estimate_usd=cost_estimate_usd,
         )
-        cached = bool(self.entries and self.entries[-1].cached)
         prov = Provenance("plan", stage.op, "plan", "", cached=cached)
         return CacheHit(value=val, provenance=prov)
 

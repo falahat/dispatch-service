@@ -73,6 +73,8 @@ _MICRO_USD = Decimal("0.000001")
 _YELLOW, _RESET = "\x1b[1;33m", "\x1b[0m"
 _CACHED_SMI_INFO: tuple[str, str] | None = None
 _SMI_UNAVAILABLE: bool = False
+_GPU_THREAD_LOCKS_GUARD = threading.Lock()
+_GPU_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 
 def quantize_usd(amount: Decimal, quantum: Decimal = _CENT_USD) -> Decimal:
@@ -933,9 +935,12 @@ class _BaseExecutor(Generic[_S]):
 
 @contextmanager
 def _acquire_local_gpu_lock(lock_path: Path) -> Iterator[None]:
-    """OS-kernel-backed cross-process exclusive lock for local GPU execution."""
+    """Thread-safe and OS-kernel-backed cross-process exclusive lock for local GPU execution."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+b") as fh:
+    resolved = lock_path.resolve()
+    with _GPU_THREAD_LOCKS_GUARD:
+        thread_lock = _GPU_THREAD_LOCKS.setdefault(resolved, threading.Lock())
+    with thread_lock, open(lock_path, "a+b") as fh:
         if sys.platform == "win32":
             import msvcrt
 
@@ -1034,6 +1039,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             )
         )
         self.stderr, self.last_provenance = stderr or sys.stderr, None
+        self._state_lock = threading.Lock()
         self.run_count_by_op: dict[str, int] = {}
         self.prepared_stage_count: int = 0
         self.recorded_stage_runs: list[StageRunRecord] = []
@@ -1042,8 +1048,9 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
 
     def _next_run_key(self) -> tuple[str, int]:
         if self.run_id_prefix:
-            seq = self._stage_seq
-            self._stage_seq += 1
+            with self._state_lock:
+                seq = self._stage_seq
+                self._stage_seq += 1
             return self.run_id_prefix, seq
         return f"local_{uuid.uuid4().hex[:16]}", 0
 
@@ -1052,15 +1059,21 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             return prep.head_sha
         if self.git_sha is not None:
             return self.git_sha
-        if self._cached_git_sha is None:
+        with self._state_lock:
+            cached = self._cached_git_sha
+        if cached is None:
             if self.repo_root is not None:
-                _, self._cached_git_sha = check_git_state(self.repo_root)
+                _, computed = check_git_state(self.repo_root)
             else:
-                self._cached_git_sha = ""
-        return self._cached_git_sha
+                computed = ""
+            with self._state_lock:
+                self._cached_git_sha = computed
+            return computed
+        return cached
 
     def _emit_stage_run(self, record: StageRunRecord) -> None:
-        self.recorded_stage_runs.append(record)
+        with self._state_lock:
+            self.recorded_stage_runs.append(record)
         self.store.record_stage_run(record)
 
     def _validate_pinned_env(self, stage: Stage[Any, Any]) -> None:
@@ -1101,7 +1114,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
     ) -> _PreparedCall:
         self._validate_pinned_env(stage)
         head_sha = self._validate_stage_clean(stage)
-        self.prepared_stage_count += 1
+        with self._state_lock:
+            self.prepared_stage_count += 1
         return self._build_prep(
             stage, args, kwargs, env_compat_key=self.env_compat_key, is_dirty=self.dirty,
             head_sha=head_sha, project_roots=self.project_roots, models_root=self.models_root,
@@ -1235,7 +1249,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                 peak_rss_mb = rss_sampler.peak_mb
                 peak_vram_mb = _read_torch_vram_peak_mb() if uses_gpu else None
             gpu_model, driver_ver = probe_local_gpu_info()
-            self.run_count_by_op[stage.op] = self.run_count_by_op.get(stage.op, 0) + 1
+            with self._state_lock:
+                self.run_count_by_op[stage.op] = self.run_count_by_op.get(stage.op, 0) + 1
             outputs, meta = serialize_stage_output(raw, self.store)
             val: R = reconstruct_stage_output(stage.return_type, outputs, meta, store=self.store)
             out_meta = extract_output_meta(val)

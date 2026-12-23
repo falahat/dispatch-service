@@ -76,7 +76,13 @@ from .stage import (
     collect_output_handles,
     use_executor,
 )
-from .store import LocalStore, Store, _entry_target, manifest_payload_stats
+from .store import (
+    LocalStore,
+    Store,
+    _entry_target,
+    manifest_payload_stats,
+    parse_max_local_cas_bytes,
+)
 from .types import (
     ActionRecord,
     ArtifactRef,
@@ -349,11 +355,13 @@ def _open_local_store(
     cas_path = Path(cas_dir).expanduser() if cas_dir else cfg.local_cas_dir
     raw_backing = backing_cas_dir or os.environ.get("WORK_BACKING_CAS_DIR") or ""
     backing = Path(raw_backing).expanduser() if raw_backing.strip() else None
+    max_local_bytes = parse_max_local_cas_bytes(os.environ.get("WORK_MAX_LOCAL_CAS_GB"))
     return LocalStore(
         cas_path,
         backing_dir=backing,
         identity_hex=cfg.identity_hex or "local",
         async_backing=async_backing,
+        max_local_bytes=max_local_bytes,
     )
 
 

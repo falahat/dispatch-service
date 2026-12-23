@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import pdb
 import subprocess
@@ -9,7 +10,8 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -20,6 +22,7 @@ from .config import (
     EnvLock,
     PlatformConfig,
     git_revision_matches,
+    load_client_config,
     validate_git_revision,
 )
 from .hashing import (
@@ -352,6 +355,52 @@ class _BaseExecutor(Generic[_S]):
         return hit[0]
 
 
+@contextmanager
+def _acquire_local_gpu_lock(lock_path: Path) -> Iterator[None]:
+    """OS-kernel-backed cross-process exclusive lock for local GPU execution."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as fh:
+        if sys.platform == "win32":
+            import msvcrt
+
+            class _Overlapped(ctypes.Structure):
+                _fields_ = [
+                    ("Internal", ctypes.c_void_p),
+                    ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", ctypes.c_uint32),
+                    ("OffsetHigh", ctypes.c_uint32),
+                    ("hEvent", ctypes.c_void_p),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.LockFileEx.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            k32.LockFileEx.restype = ctypes.c_int
+            k32.UnlockFileEx.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            k32.UnlockFileEx.restype = ctypes.c_int
+            handle = msvcrt.get_osfhandle(fh.fileno())
+            ov = _Overlapped()
+            if not k32.LockFileEx(handle, 0x00000002, 0, 1, 0, ctypes.byref(ov)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield
+            finally:
+                k32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov))
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 class LocalInProcExecutor(_BaseExecutor[LocalStore]):
     """In-process local executor with `/ac/` caching, Early Cutoff, `--explain-miss`, `--pdb`."""
 
@@ -359,18 +408,24 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self, store: LocalStore, *, env_compat_key: str = "local",
         project_roots: Sequence[Path] = (),
         models_lock: Mapping[str, ModelLockEntry] | None = None,
-        models_root: Path | None = None, dirty: bool = True,
+        models_root: Path | None = None, dirty: bool | None = None,
         clean: bool = False,
         platform: PlatformConfig | None = None,
         env_lock: EnvLock | None = None,
         repo_root: Path | None = None,
+        pinned_env: str | None = None,
+        gpu_lock_path: Path | None = None,
         explain_miss: bool = False, pdb_on_error: bool = False, pdb_enter: bool = False,
         batch_scale: float | Decimal | None = None, bust_ops: set[str] | None = None,
         runner_node: str = "local",
         stderr: TextIO | None = None,
     ) -> None:
-        if clean and dirty:
+        if clean and dirty is True:
             raise ValueError("Cannot pass both clean=True and dirty=True")
+        if clean and (platform is None or repo_root is None):
+            raise ValueError(
+                "LocalInProcExecutor(clean=True) requires both platform and repo_root"
+            )
         self.store, self.env_compat_key = store, env_compat_key
         self.project_roots = tuple(Path(p).resolve() for p in project_roots)
         self.models_lock: Mapping[str, ModelLockEntry] = models_lock or {}
@@ -379,16 +434,47 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.platform = platform
         self.env_lock = env_lock
         self.repo_root = Path(repo_root) if repo_root is not None else None
-        self.dirty, self.explain_miss = (False if clean else dirty), explain_miss
+        self.pinned_env = pinned_env
+        self.dirty = False if clean else (True if dirty is None else dirty)
+        self.explain_miss = explain_miss
         self.pdb_on_error, self.pdb_enter = pdb_on_error, pdb_enter
         self.batch_scale, self.bust_ops = batch_scale, set(bust_ops or ())
         self.runner_node = runner_node or "local"
+        self.gpu_lock_path: Path = (
+            Path(gpu_lock_path)
+            if gpu_lock_path is not None
+            else (
+                load_client_config().local_cas_dir / "gpu.lock"
+                if self.runner_node == "local"
+                else Path(store.cas_dir) / "gpu.lock"
+            )
+        )
         self.stderr, self.last_provenance = stderr or sys.stderr, None
         self.run_count_by_op: dict[str, int] = {}
+        self.prepared_stage_count: int = 0
+
+    def _validate_pinned_env(self, stage: Stage[Any, Any]) -> None:
+        if self.pinned_env is None:
+            return
+        stage_env_name = (
+            self.platform.env_for(stage.env).name
+            if self.platform is not None
+            else (stage.env if stage.env is not None else self.pinned_env)
+        )
+        if stage_env_name != self.pinned_env:
+            raise NoQualifiedTargetError(
+                f"Cannot run stage {stage.op!r} requiring env {stage_env_name!r} inside "
+                f"single-container target {self.runner_node!r} pinned to env "
+                f"{self.pinned_env!r}; use --target auto"
+            )
 
     def _validate_stage_clean(self, stage: Stage[Any, Any]) -> str:
-        if not self.clean or self.platform is None or self.repo_root is None:
+        if not self.clean:
             return ""
+        if self.platform is None or self.repo_root is None:
+            raise ValueError(
+                "LocalInProcExecutor(clean=True) requires both platform and repo_root"
+            )
         return validate_clean_env(
             self.platform,
             stage.env,
@@ -407,7 +493,9 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         *,
         digest_only: bool = False,
     ) -> _PreparedCall:
+        self._validate_pinned_env(stage)
         head_sha = self._validate_stage_clean(stage)
+        self.prepared_stage_count += 1
         return self._build_prep(
             stage, args, kwargs, env_compat_key=self.env_compat_key, is_dirty=self.dirty,
             head_sha=head_sha, project_roots=self.project_roots, models_root=self.models_root,
@@ -448,23 +536,31 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         work_dir = Path(tempfile.mkdtemp(prefix=f"work_{stage.op[:24]}_"))
         try:
             mat_args = materialize_stage_inputs(exec_args, self.store, work_dir / "inputs")
-            t0 = time.monotonic()
-            with use_output_dir(work_dir / "outputs"):
-                try:
-                    raw: R = (
-                        cast(R, pdb.runcall(stage.fn, **mat_args))
-                        if self.pdb_enter else stage.fn(**mat_args)
-                    )
-                except Exception as exc:
-                    if self.pdb_on_error:
-                        pdb.post_mortem(exc.__traceback__)
-                    raise
+            res = stage.resolve_resources(mat_args)
+            gpu_lock: AbstractContextManager[None] = (
+                _acquire_local_gpu_lock(self.gpu_lock_path)
+                if res.gpu == "required"
+                else nullcontext()
+            )
+            with gpu_lock:
+                t0 = time.monotonic()
+                with use_output_dir(work_dir / "outputs"):
+                    try:
+                        raw: R = (
+                            cast(R, pdb.runcall(stage.fn, **mat_args))
+                            if self.pdb_enter else stage.fn(**mat_args)
+                        )
+                    except Exception as exc:
+                        if self.pdb_on_error:
+                            pdb.post_mortem(exc.__traceback__)
+                        raise
+                wall_s = round(time.monotonic() - t0, 4)
             self.run_count_by_op[stage.op] = self.run_count_by_op.get(stage.op, 0) + 1
             outputs, meta = serialize_stage_output(raw, self.store)
             prov = Provenance(
                 prep.action_key, stage.op, self.env_compat_key, prep.code_digest,
                 dirty=self.dirty, runner_node=self.runner_node,
-                wall_s=round(time.monotonic() - t0, 4),
+                wall_s=wall_s,
             )
             self._put_action_record(stage, prep, inv.digest, outputs, meta, prov)
             self.last_provenance = prov

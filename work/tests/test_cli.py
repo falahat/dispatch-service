@@ -1256,7 +1256,19 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert (out_local / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_BW->D_LOCAL"
 
         # 4a. Multi-env workflow (`pose` + `upscale`) pinned to single-container
-        #     `--target cloudrun-blackwell` MUST fail closed!
+        #     `--target cloudrun-blackwell` MUST fail closed in BOTH `plan` (0 launches)
+        #     and `run` (enforced at runtime via `pinned_env` inside `execute_run_spec`)!
+        rc, _, err = _run_cli(
+            [
+                "plan", "clihet.stages:run_all", "--platform", str(plat),
+                "--target", "cloudrun-blackwell", "--budget", "2.00",
+                "--clean", "--env-lock", str(partial_lock),
+                "--cas-dir", str(tmp_path / "cas_pin_bad"), "--input", f"raw={src}",
+            ]
+        )
+        assert rc != 0 and "use --target auto" in err
+        assert len(jobs.starts) == 2
+
         rc, _, err = _run_cli(
             [
                 "run", "clihet.stages:run_all", "--platform", str(plat),
@@ -1266,7 +1278,7 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
             ]
         )
         assert rc != 0 and "use --target auto" in err
-        assert len(jobs.starts) == 2
+        assert len(jobs.starts) == 3
 
         # 4b. Single-env 4-stage workflow pinned to `--target cloudrun-blackwell` executes in 1 job!
         out_pin = tmp_path / "out_pin"
@@ -1280,7 +1292,7 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
             ]
         )
         assert rc == 0, err
-        assert len(jobs.starts) == 3 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
+        assert len(jobs.starts) == 4 and jobs.starts[-1]["target"] == "cloudrun-blackwell"
         assert (out_pin / "d.txt").read_bytes() == b"A:ROOM42->B_L4->C_POSE_BW->D_LOCAL"
     finally:
         sys.path.remove(str(repo))
@@ -1292,35 +1304,93 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
 def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_override(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    import shutil
     import subprocess
+    from collections.abc import Mapping
     from decimal import Decimal
 
     from work import (
         CloudRunPushExecutor,
+        CloudRunTargetSpec,
+        ExecutionStatus,
         GcsCasClient,
         TargetSpec,
+        execute_run_spec,
         write_env_lock,
     )
 
-    class _NoopGcs:
+    class _SimGcs:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def _p(self, bucket: str, obj: str) -> Path:
+            return self.root / bucket / Path(*obj.strip("/").split("/"))
+
         def exists(self, bucket: str, object_path: str) -> bool:
-            return False
+            return self._p(bucket, object_path).is_file()
 
         def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
-            return None
+            p = self._p(bucket, object_path)
+            return p.read_bytes() if p.is_file() else None
 
         def write_bytes(
             self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
         ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
             return True
 
         def upload_file(
             self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
         ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, p)
             return True
 
         def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
-            raise AssertionError("unexpected download")
+            p = self._p(bucket, object_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest)
+
+    class _SimJobs:
+        def __init__(self, gcs: _SimGcs, scratch: Path, app_src: Path) -> None:
+            self.gcs = gcs
+            self.scratch = scratch
+            self.app_src = app_src
+            self.count = 0
+
+        def start_execution(
+            self,
+            target: CloudRunTargetSpec,
+            *,
+            env_vars: Mapping[str, str],
+            task_timeout_s: int,
+        ) -> str:
+            self.count += 1
+            mount = target.gcs_cas_mount.rstrip("/") + "/"
+            rel = env_vars["WORK_RUN_SPEC"][len(mount):]
+            backing = self.gcs.root / target.bucket / Path(*target.cas_prefix.split("/"))
+            execute_run_spec(
+                backing / Path(*rel.split("/")),
+                cas_dir=self.scratch / f"c_{self.count:03d}",
+                backing_dir=backing,
+                app_src=self.app_src,
+            )
+            return f"{target.job}-{self.count}"
+
+        def poll_execution(
+            self, target: CloudRunTargetSpec, execution_name: str
+        ) -> ExecutionStatus:
+            return ExecutionStatus("succeeded")
+
+        def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+            return None
 
     repo = tmp_path / "rev_cli_repo"
     subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
@@ -1409,6 +1479,8 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
     src = tmp_path / "in.bin"
     src.write_bytes(b"IN")
 
+    sim_gcs = _SimGcs(tmp_path / "sim_gcs_rev")
+    sim_jobs = _SimJobs(sim_gcs, tmp_path / "sim_scratch_rev", repo)
     monkeypatch.setattr(
         cli,
         "_probe_local_target",
@@ -1425,7 +1497,8 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
             dirty=True if args.dirty else (False if args.clean else None),
             clean=bool(args.clean),
             budget_usd=Decimal(args.budget),
-            cas_client=GcsCasClient(cr_target.bucket, cr_target.cas_prefix, transport=_NoopGcs()),
+            cas_client=GcsCasClient(cr_target.bucket, cr_target.cas_prefix, transport=sim_gcs),
+            job_transport=sim_jobs,
             local_store=local_store,
             poll_interval_s=0.0,
             stderr=stderr,
@@ -1435,7 +1508,7 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
     sys.path.insert(0, str(repo))
     try:
         # 1. Secondary env inside comprehension + cross-module helper fails closed on `--clean`
-        #    for BOTH `--target cloudrun-blackwell` AND `--target local` (run & plan)!
+        #    for BOTH `--target cloudrun-blackwell`, `--target local`, and `--target auto`!
         for subcmd in ("run", "plan"):
             for tgt_args in (
                 ["--target", "cloudrun-blackwell", "--budget", "2.00"],
@@ -1452,25 +1525,28 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
                 )
                 assert rc != 0 and "upscale" in err, (subcmd, tgt_args, err)
 
-        # Lock `upscale` to STALE `rev1` -> STILL fails closed on revision mismatch!
+        # Lock `upscale` to STALE `rev1` -> STILL fails closed on revision mismatch in local/auto
+        # and plan, and fails closed via container `pinned_env` on pinned cloudrun-blackwell run!
         write_env_lock(
             lock_p, "upscale", image_digest="sha256:" + "3" * 64,
             base_abi="cu130", uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev1,
         )
-        for subcmd in ("run", "plan"):
-            for tgt_args in (
-                ["--target", "cloudrun-blackwell", "--budget", "2.00"],
-                ["--target", "local"],
-            ):
-                rc, _, err = _run_cli(
-                    [
-                        subcmd, "revpkg.wf_mod:run_hidden_env_comp", "--platform", str(plat),
-                        "--clean", "--env-lock", str(lock_p),
-                        "--cas-dir", str(tmp_path / "cas_c2"), "--input", f"raw={src}",
-                        *tgt_args,
-                    ]
-                )
-                assert rc != 0 and "image revision" in err, (subcmd, tgt_args, err)
+        for subcmd, tgt_args, expected_msg in (
+            ("plan", ["--target", "cloudrun-blackwell", "--budget", "2.00"], "image revision"),
+            ("plan", ["--target", "local"], "image revision"),
+            ("run", ["--target", "local"], "image revision"),
+            ("run", ["--target", "auto", "--budget", "2.00"], "image revision"),
+            ("run", ["--target", "cloudrun-blackwell", "--budget", "2.00"], "use --target auto"),
+        ):
+            rc, _, err = _run_cli(
+                [
+                    subcmd, "revpkg.wf_mod:run_hidden_env_comp", "--platform", str(plat),
+                    "--clean", "--env-lock", str(lock_p),
+                    "--cas-dir", str(tmp_path / "cas_c2"), "--input", f"raw={src}",
+                    *tgt_args,
+                ]
+            )
+            assert rc != 0 and expected_msg in err, (subcmd, tgt_args, err)
 
         # Lock `upscale` to `rev2` (HEAD) -> `--target local --clean` now succeeds!
         write_env_lock(
@@ -1510,4 +1586,343 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
         sys.path.remove(str(repo))
         for name in list(sys.modules):
             if name == "revpkg" or name.startswith("revpkg."):
+                del sys.modules[name]
+
+
+def test_cli_dynamic_workflow_validated_dataclass_indexing_meta_and_non_default_env_clean(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import shutil
+    import subprocess
+    from collections.abc import Mapping
+    from decimal import Decimal
+
+    from work import (
+        CloudRunPushExecutor,
+        CloudRunTargetSpec,
+        ExecutionStatus,
+        GcsCasClient,
+        TargetSpec,
+        execute_run_spec,
+        write_env_lock,
+    )
+
+    class _DynGcs:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def _p(self, bucket: str, obj: str) -> Path:
+            return self.root / bucket / Path(*obj.strip("/").split("/"))
+
+        def exists(self, bucket: str, object_path: str) -> bool:
+            return self._p(bucket, object_path).is_file()
+
+        def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+            p = self._p(bucket, object_path)
+            return p.read_bytes() if p.is_file() else None
+
+        def write_bytes(
+            self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+        ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            return True
+
+        def upload_file(
+            self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+        ) -> bool:
+            p = self._p(bucket, object_path)
+            if if_not_exists and p.is_file():
+                return False
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, p)
+            return True
+
+        def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+            p = self._p(bucket, object_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest)
+
+    class _DynJobs:
+        def __init__(self, gcs: _DynGcs, scratch: Path, app_src: Path) -> None:
+            self.gcs = gcs
+            self.scratch = scratch
+            self.app_src = app_src
+            self.count = 0
+
+        def start_execution(
+            self,
+            target: CloudRunTargetSpec,
+            *,
+            env_vars: Mapping[str, str],
+            task_timeout_s: int,
+        ) -> str:
+            self.count += 1
+            mount = target.gcs_cas_mount.rstrip("/") + "/"
+            rel = env_vars["WORK_RUN_SPEC"][len(mount):]
+            backing = self.gcs.root / target.bucket / Path(*target.cas_prefix.split("/"))
+            execute_run_spec(
+                backing / Path(*rel.split("/")),
+                cas_dir=self.scratch / f"c_{self.count:03d}",
+                backing_dir=backing,
+                app_src=self.app_src,
+            )
+            return f"{target.job}-{self.count}"
+
+        def poll_execution(
+            self, target: CloudRunTargetSpec, execution_name: str
+        ) -> ExecutionStatus:
+            return ExecutionStatus("succeeded")
+
+        def cancel_execution(self, target: CloudRunTargetSpec, execution_name: str) -> None:
+            return None
+
+    repo = tmp_path / "dyn_repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    pkg = repo / "dynpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "pipe.py").write_text(
+        "from dataclasses import dataclass\n"
+        "import work\n"
+        "from work import File, Resources, stage, workflow\n"
+        "@dataclass(frozen=True)\n"
+        "class ClipMeta:\n"
+        "    fps: int\n"
+        "    tag: str\n"
+        "    def __post_init__(self) -> None:\n"
+        "        if self.fps <= 0 or not self.tag:\n"
+        "            raise ValueError('fps must be > 0 and tag non-empty')\n"
+        "@dataclass(frozen=True)\n"
+        "class ValidatedSummary:\n"
+        "    count: int\n"
+        "    first_file: File[ClipMeta]\n"
+        "    def __post_init__(self) -> None:\n"
+        "        if self.count < 1:\n"
+        "            raise ValueError('count must be >= 1')\n"
+        "@stage(resources=Resources(min_ram_mb=512, gpu='none'))\n"
+        "def split_chunks(raw: File[None]) -> list[File[ClipMeta]]:\n"
+        "    out0 = work.output_dir() / 'c0.bin'\n"
+        "    out1 = work.output_dir() / 'c1.bin'\n"
+        "    data = raw.path.read_bytes()\n"
+        "    out0.write_bytes(data + b':0')\n"
+        "    out1.write_bytes(data + b':1')\n"
+        "    return [\n"
+        "        File.from_path(out0, meta=ClipMeta(fps=60, tag='hi')),\n"
+        "        File.from_path(out1, meta=ClipMeta(fps=30, tag='lo')),\n"
+        "    ]\n"
+        "@stage(resources=Resources(min_ram_mb=512, gpu='none'))\n"
+        "def make_summary(raw: File[None]) -> ValidatedSummary:\n"
+        "    out = work.output_dir() / 'sum.bin'\n"
+        "    out.write_bytes(raw.path.read_bytes() + b':SUM')\n"
+        "    return ValidatedSummary(\n"
+        "        count=2, first_file=File.from_path(out, meta=ClipMeta(fps=48, tag='s'))\n"
+        "    )\n"
+        "@stage(resources=Resources(min_ram_mb=2048, gpu='required', min_vram_mb=16384))\n"
+        "def refine_gpu(clip: File[ClipMeta], *, fps: int) -> File[None]:\n"
+        "    out = work.output_dir() / 'final.bin'\n"
+        "    out.write_bytes(clip.path.read_bytes() + f':GPU@{fps}'.encode())\n"
+        "    return File.from_path(out)\n"
+        "@stage(env='upscale', resources=Resources(min_ram_mb=512, gpu='none'))\n"
+        "def upscale_only_stage(raw: File[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'up_only.bin'\n"
+        "    out.write_bytes(b'UP_ONLY:' + raw.path.read_bytes())\n"
+        "    return File.from_path(out)\n"
+        "@workflow\n"
+        "def wf_chunks_and_meta(raw: File[None]) -> File[None]:\n"
+        "    chunks = split_chunks.run(raw)\n"
+        "    first = chunks[0]\n"
+        "    fps = first.meta.fps if first.meta is not None else 0\n"
+        "    return refine_gpu.run(first, fps=fps)\n"
+        "@workflow\n"
+        "def wf_validated_dc(raw: File[None]) -> File[None]:\n"
+        "    summary = make_summary.run(raw)\n"
+        "    assert summary.count >= 1\n"
+        "    fps = summary.first_file.meta.fps if summary.first_file.meta is not None else 0\n"
+        "    return refine_gpu.run(summary.first_file, fps=fps)\n"
+        "@workflow\n"
+        "def wf_upscale_only(raw: File[None]) -> File[None]:\n"
+        "    return upscale_only_stage.run(raw)\n"
+        "@workflow\n"
+        "def wf_empty(raw: File[None]) -> File[None]:\n"
+        "    return raw\n",
+        encoding="utf-8",
+    )
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "dyn"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["dynpkg"]\n'
+        '[envs.upscale]\nimage = "pose/up"\nbase_abi = "cu130"\ncode_roots = ["dynpkg"]\n'
+        '[targets.cloudrun-l4]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-east4"\n'
+        'job = "pose-stage"\nbucket = "demo-bucket"\n'
+        'vram_mb = 22528\nram_mb = 32768\ncost_usd_per_hour = "1.42"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "c1"], check=True, capture_output=True
+    )
+    rev1 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo / "dynpkg" / "__init__.py").write_text("# v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "c2"], check=True, capture_output=True
+    )
+    rev2 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    full_lock = tmp_path / "full.lock.json"
+    write_env_lock(
+        full_lock, "pose", image_digest="sha256:" + "1" * 64,
+        base_abi="cu130", uv_lock_slice_hash="sha256:" + "2" * 64, image_revision=rev2,
+    )
+    write_env_lock(
+        full_lock, "upscale", image_digest="sha256:" + "3" * 64,
+        base_abi="cu130", uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev2,
+    )
+
+    # Lock ONLY `upscale` to rev2, leave `pose` (default_env) STALE at rev1!
+    upscale_only_lock = tmp_path / "upscale_only.lock.json"
+    write_env_lock(
+        upscale_only_lock, "pose", image_digest="sha256:" + "1" * 64,
+        base_abi="cu130", uv_lock_slice_hash="sha256:" + "2" * 64, image_revision=rev1,
+    )
+    write_env_lock(
+        upscale_only_lock, "upscale", image_digest="sha256:" + "3" * 64,
+        base_abi="cu130", uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev2,
+    )
+
+    gcs = _DynGcs(tmp_path / "gcs_dyn")
+    jobs = _DynJobs(gcs, tmp_path / "scratch_dyn", repo)
+    monkeypatch.setattr(
+        cli,
+        "_probe_local_target",
+        lambda: TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_make_cloudrun_executor",
+        lambda cr_target, platform, args, *, local_store, stderr: CloudRunPushExecutor(
+            cr_target,
+            platform,
+            env_lock=cli._load_env_lock_for_cli(args, repo_root=repo),
+            repo_root=repo,
+            dirty=True if args.dirty else (False if args.clean else None),
+            clean=bool(args.clean),
+            budget_usd=Decimal(args.budget),
+            cas_client=GcsCasClient(cr_target.bucket, cr_target.cas_prefix, transport=gcs),
+            job_transport=jobs,
+            local_store=local_store,
+            poll_interval_s=0.0,
+            stderr=stderr,
+        ),
+    )
+
+    src = tmp_path / "clip.bin"
+    src.write_bytes(b"VID")
+
+    sys.path.insert(0, str(repo))
+    try:
+        # 1. Cold `work plan` on dynamic `@workflow`s indexing `chunks[0]`, reading `out.meta.fps`,
+        #    and returning `__post_init__`-validated dataclass `ValidatedSummary` succeeds cleanly
+        #    (no ValueError/IndexError/AttributeError) and marks partial trace!
+        for wf_ref in ("dynpkg.pipe:wf_chunks_and_meta", "dynpkg.pipe:wf_validated_dc"):
+            for tgt_args in (
+                ["--target", "auto", "--budget", "2.00"],
+                ["--target", "local"],
+                ["--target", "cloudrun-l4", "--budget", "2.00"],
+            ):
+                rc, out, err = _run_cli(
+                    [
+                        "plan", wf_ref, "--platform", str(plat), "--clean",
+                        "--env-lock", str(full_lock),
+                        "--cas-dir", str(tmp_path / "cas_cold_plan"),
+                        "--input", f"raw={src}", *tgt_args,
+                    ]
+                )
+                assert rc == 0, (wf_ref, tgt_args, err)
+                assert "dynamic branch depends on uncached stage output" in out
+
+        # 2. Cold `work run --clean` works NATIVELY for dynamic `@workflow`s under `--target auto`,
+        #    `--target local`, AND pinned `--target cloudrun-l4`!
+        cas_run = tmp_path / "cas_dyn_run"
+        for wf_ref, expected in (
+            ("dynpkg.pipe:wf_chunks_and_meta", b"VID:0:GPU@60"),
+            ("dynpkg.pipe:wf_validated_dc", b"VID:SUM:GPU@48"),
+        ):
+            for idx, tgt_args in enumerate((
+                ["--target", "auto", "--budget", "2.00"],
+                ["--target", "cloudrun-l4", "--budget", "2.00"],
+                ["--target", "local"],
+            )):
+                out_d = tmp_path / f"out_{wf_ref.split(':')[1]}_{idx}"
+                rc, _, err = _run_cli(
+                    [
+                        "run", wf_ref, "--platform", str(plat), "--clean",
+                        "--env-lock", str(full_lock),
+                        "--cas-dir", str(cas_run), "--input", f"raw={src}",
+                        "--out", str(out_d), *tgt_args,
+                    ]
+                )
+                assert rc == 0, (wf_ref, tgt_args, err)
+                assert (out_d / "final.bin").read_bytes() == expected
+
+        # 3. Warm `work plan` hits cache on upstream stage (never builds symbolic proxy on HIT!)
+        #    and traces all the way through `refine_gpu` completely!
+        for wf_ref in ("dynpkg.pipe:wf_chunks_and_meta", "dynpkg.pipe:wf_validated_dc"):
+            rc, out_warm, err = _run_cli(
+                [
+                    "plan", wf_ref, "--platform", str(plat), "--clean",
+                    "--env-lock", str(full_lock), "--budget", "0.00",
+                    "--cas-dir", str(cas_run), "--input", f"raw={src}",
+                ]
+            )
+            assert rc == 0, (wf_ref, err)
+            assert "refine_gpu" in out_warm
+            assert "dynamic branch" not in out_warm
+
+        # 4. Non-default-env-only `@workflow` (`upscale`) under `--clean` succeeds even when
+        #    `default_env` (`pose`) is STALE at rev1 (no spurious default_env check)!
+        for subcmd in ("plan", "run"):
+            for tgt_args in (["--target", "local"], ["--target", "auto", "--budget", "2.00"]):
+                rc, _, err = _run_cli(
+                    [
+                        subcmd, "dynpkg.pipe:wf_upscale_only", "--platform", str(plat),
+                        "--clean", "--env-lock", str(upscale_only_lock),
+                        "--cas-dir", str(tmp_path / "cas_up"), "--input", f"raw={src}",
+                        *tgt_args,
+                    ]
+                )
+                assert rc == 0, (subcmd, tgt_args, err)
+
+        # 5. Empty 0-stage `@workflow` under `--clean` STILL validates `default_env` (`pose`)!
+        for subcmd in ("plan", "run"):
+            for tgt_args in (
+                ["--target", "local"],
+                ["--target", "auto", "--budget", "2.00"],
+                ["--target", "cloudrun-l4", "--budget", "2.00"],
+            ):
+                rc, _, err = _run_cli(
+                    [
+                        subcmd, "dynpkg.pipe:wf_empty", "--platform", str(plat),
+                        "--clean", "--env-lock", str(upscale_only_lock),
+                        "--cas-dir", str(tmp_path / "cas_emp"), "--input", f"raw={src}",
+                        *tgt_args,
+                    ]
+                )
+                assert rc != 0 and "image revision" in err, (subcmd, tgt_args, err)
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "dynpkg" or name.startswith("dynpkg."):
                 del sys.modules[name]

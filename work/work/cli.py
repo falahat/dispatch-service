@@ -24,7 +24,7 @@ from .cloudrun import (
     CloudRunPushExecutor,
     DryRunPlanExecutor,
     PlannedStageEntry,
-    _synthesize_symbolic_value,
+    _unmaterialized_output,
     compute_task_timeout_s,
     execute_run_spec,
 )
@@ -425,6 +425,7 @@ def _make_plan_executor(
     local_store: LocalStore,
     budget: Decimal,
     stderr: TextIO,
+    pinned_env: str | None = None,
 ) -> DryRunPlanExecutor:
     repo_root = _resolve_cli_repo_root(args)
     cfg = load_client_config()
@@ -441,6 +442,7 @@ def _make_plan_executor(
         identity_hex=cfg.identity_hex or "local",
         clean=bool(args.clean),
         explain_miss=bool(args.explain_miss),
+        pinned_env=pinned_env,
         cloudrun_executor_factory=lambda cr_t: _make_cloudrun_executor(
             cr_t, platform, args, local_store=local_store, stderr=stderr
         ),
@@ -463,7 +465,7 @@ def _build_plan_call_kwargs(
             continue
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        kw[name] = _synthesize_symbolic_value(hints.get(name, File[None]), label=name)
+        kw[name] = _unmaterialized_output(hints.get(name, File[None]))
     return kw
 
 
@@ -555,25 +557,36 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             cr_ex = _make_cloudrun_executor(
                 cr_target, platform, args, local_store=store, stderr=stderr
             )
-            if (
-                exec_target == "auto"
-                and isinstance(target, Stage)
-                and cr_ex.check_stage_cache(target, (), kw)[0] is None
-            ):
-                budget_target = _select_cloudrun_or_local(
-                    exec_target, target, kw, platform, budget=budget
+            skip_cache = False
+            resolved_env: tuple[str, bool, str, tuple[str, ...], str] | None = None
+            cached_rec: ActionRecord | None = None
+            if exec_target == "auto" and isinstance(target, Stage):
+                resolved_env = cr_ex._resolve_env_and_dirty(target.env)
+                ak, eff_dirty, _ = cr_ex._compute_stage_action_key(
+                    target, (), kw, env_compat=resolved_env[0], is_dirty=resolved_env[1]
                 )
-                if budget_target is not None and budget_target.name != cr_target.name:
-                    cr_target = budget_target
-                    cr_ex = _make_cloudrun_executor(
-                        cr_target, platform, args, local_store=store, stderr=stderr
+                cached_rec = cr_ex._lookup_gcs_ac(ak, is_dirty=eff_dirty)
+                if cached_rec is None:
+                    skip_cache = True
+                    budget_target = _select_cloudrun_or_local(
+                        exec_target, target, kw, platform, budget=budget
                     )
+                    if budget_target is not None and budget_target.name != cr_target.name:
+                        cr_target = budget_target
+                        cr_ex = _make_cloudrun_executor(
+                            cr_target, platform, args, local_store=store, stderr=stderr
+                        )
+                        cached_rec = cr_ex._lookup_gcs_ac(ak, is_dirty=eff_dirty)
+                        skip_cache = cached_rec is None
             outcome = cr_ex.execute_target(
                 _canonical_target_ref(args.spec, target),
                 target,
                 kw,
                 out_dir=Path(args.out) if args.out else None,
                 budget_usd=budget,
+                _skip_cache_check=skip_cache,
+                _resolved_env=resolved_env,
+                _cached_rec=cached_rec,
             )
             if outcome.exported_paths:
                 for p in outcome.exported_paths:
@@ -586,36 +599,30 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
 
         repo_root = _resolve_cli_repo_root(args)
         if exec_target == "auto" and not isinstance(target, Stage) and platform.targets:
-            if args.clean:
-                preflight = _make_plan_executor(
-                    exec_target, platform, args,
-                    local_store=store, budget=budget, stderr=stderr,
-                )
-                preflight.trace(target, kw)
             router = _make_auto_routing_executor(
                 platform, args, local_store=store, stderr=stderr
             )
             with use_executor(router):
                 result = target(**kw)
+            if args.clean and router.checked_stage_count == 0:
+                validate_clean_env(
+                    platform,
+                    None,
+                    env_lock=_load_env_lock_for_cli(args, repo_root=repo_root),
+                    repo_root=repo_root,
+                    require_locked_revision=False,
+                    identity_hex=store.identity_hex,
+                    stderr=stderr,
+                )
             if args.out:
                 router.ensure_handles_in_local_store(result)
             _emit_run_result(result, store, args.out, stdout)
             return 0
 
         env_lock = _load_env_lock_for_cli(args, repo_root=repo_root)
-        if args.clean:
-            validate_clean_env(
-                platform,
-                target.env if isinstance(target, Stage) else None,
-                env_lock=env_lock,
-                repo_root=repo_root,
-                require_locked_revision=False,
-                identity_hex=store.identity_hex,
-                stderr=stderr,
-            )
         ex = LocalInProcExecutor(
             store,
-            dirty=not args.clean,
+            dirty=True if args.dirty else (False if args.clean else None),
             clean=bool(args.clean),
             platform=platform,
             env_lock=env_lock,
@@ -628,6 +635,16 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         )
         with use_executor(ex):
             result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
+        if args.clean and ex.prepared_stage_count == 0:
+            validate_clean_env(
+                platform,
+                target.env if isinstance(target, Stage) else None,
+                env_lock=env_lock,
+                repo_root=repo_root,
+                require_locked_revision=False,
+                identity_hex=store.identity_hex,
+                stderr=stderr,
+            )
         _emit_run_result(result, store, args.out, stdout)
     return 0
 
@@ -729,16 +746,26 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                     f"exceeds budget ${budget:.2f}"
                 )
             timeout_s = compute_task_timeout_s(cr_target, budget)
-            cr_ex = _make_cloudrun_executor(
-                cr_target, platform, args, local_store=store, stderr=stderr
+            planner = _make_plan_executor(
+                exec_target,
+                platform,
+                args,
+                local_store=store,
+                budget=budget,
+                stderr=stderr,
+                pinned_env=env_spec.name,
             )
-            cr_ex._resolve_env_and_dirty(None)
-            cr_ex._preflight_pinned_workflow(target, plan_kw)
+            planner.trace(target, plan_kw)
+            for entry in planner.entries:
+                if entry.blocked_error is not None:
+                    raise entry.blocked_error
             stdout.write(
                 f"  workflow {wf_name} (dynamic DAG) -> "
                 f"{cr_target.name} (~${est:.2f}; ${cr_target.cost_usd_per_hour}/hr; "
                 f"timeout<={timeout_s}s)\n"
             )
+            if not planner.traced_complete:
+                stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
             return 0
 
         planner = _make_plan_executor(
@@ -763,7 +790,7 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 stdout=stdout,
             )
         if not planner.traced_complete:
-            stdout.write("    ... (dynamic branch depends on uncached stage output .path)\n")
+            stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
         if wf_failed is not None:
             raise wf_failed
         return 0

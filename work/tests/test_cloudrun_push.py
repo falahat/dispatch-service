@@ -29,6 +29,7 @@ from work import (
     CloudRunTargetSpec,
     Dir,
     DirtyTreeError,
+    DryRunPlanExecutor,
     EnvLock,
     EnvLockEntry,
     EnvSpec,
@@ -38,12 +39,15 @@ from work import (
     GcloudRunJobTransport,
     GcsCasClient,
     IntegrityError,
+    LocalInProcExecutor,
     LocalStore,
     ModelRef,
     NoQualifiedTargetError,
+    NotMaterializedError,
     OutputArtifact,
     PlatformConfig,
     Provenance,
+    Resources,
     RunResult,
     RunSpec,
     StageRouteRecord,
@@ -54,14 +58,17 @@ from work import (
     extract_dirty_overlay,
     load_platform_config,
     pack_git_dirty_bundle,
+    stage,
     use_executor,
     validate_git_revision,
     validate_target_ref,
+    workflow,
 )
 from work.cloudrun import (
     _cls_ref,
     _decode_spec_value,
     _encode_spec_value,
+    _unmaterialized_output,
     _values_equal_strict,
     _win_to_wsl_path,
 )
@@ -3484,3 +3491,444 @@ def test_reviewer_zero_budget_cached_cloud_stages_with_cold_local_downstream(
         for name in list(sys.modules):
             if name == "hetdemo" or name.startswith("hetdemo."):
                 del sys.modules[name]
+
+
+def test_r2_unmaterialized_proxy_and_empty_workflow_clean_locked_rev(tmp_path: Path) -> None:
+    @dataclass(frozen=True)
+    class _StrictDc:
+        n: int
+
+        def __post_init__(self) -> None:
+            if self.n <= 0:
+                raise ValueError("n must be > 0")
+
+    f_sym: Any = _unmaterialized_output(File[_StrictDc])
+    assert isinstance(f_sym, File) and f_sym.ref is None
+    with pytest.raises(NotMaterializedError):
+        _ = f_sym.path
+    f_meta: Any = f_sym.meta
+    with pytest.raises(NotMaterializedError, match="not materialized during dry-run plan"):
+        _ = f_meta.n
+
+    d_sym: Any = _unmaterialized_output(Dir[_StrictDc])
+    assert isinstance(d_sym, Dir) and d_sym.ref is None
+    d_meta: Any = d_sym.meta
+    with pytest.raises(NotMaterializedError):
+        _ = d_meta.n
+
+    for tp in (_StrictDc, list[File[None]], int, tuple[File[None], int]):
+        proxy: Any = _unmaterialized_output(tp)
+        with pytest.raises(NotMaterializedError):
+            _ = proxy.some_attr
+        with pytest.raises(NotMaterializedError):
+            _ = proxy[0]
+        with pytest.raises(NotMaterializedError):
+            list(proxy)
+        with pytest.raises(NotMaterializedError):
+            len(proxy)
+        with pytest.raises(NotMaterializedError):
+            bool(proxy)
+        with pytest.raises(NotMaterializedError):
+            _ = proxy + 1
+        with pytest.raises(NotMaterializedError):
+            _ = proxy > 0
+
+    # Empty 0-stage workflow on pinned Cloud Run target with `clean=True, env_lock=None`
+    # MUST enforce `require_locked_revision=True` (no always-False boolean!).
+    repo = tmp_path / "emp_repo"
+    _init_demo_repo(repo)
+    cr_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="demo-bucket", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    platform = PlatformConfig(
+        project_name="emp", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        targets={"cloudrun-l4": cr_target},
+    )
+
+    @workflow
+    def _empty_wf() -> int:
+        return 42
+
+    with LocalStore(tmp_path / "cas_emp") as store:
+        planner = DryRunPlanExecutor(
+            store, platform, exec_target="cloudrun-l4",
+            local_target=TargetSpec("local", "local", "local"),
+            budget_usd=Decimal("2.00"), env_lock=None, repo_root=repo, clean=True,
+        )
+        with pytest.raises(DirtyTreeError, match="non-empty image_revision"):
+            planner.trace(_empty_wf, {})
+
+
+def test_r2_executor_clean_dirty_constructor_validation(tmp_path: Path) -> None:
+    repo = tmp_path / "ctor_repo"
+    _init_demo_repo(repo)
+    cr_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="demo-bucket", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    platform = PlatformConfig(
+        project_name="ctor", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130")},
+        targets={"cloudrun-l4": cr_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+
+    with LocalStore(tmp_path / "cas_ctor") as store:
+        ex_default = LocalInProcExecutor(store)
+        assert ex_default.dirty is True and ex_default.clean is False
+
+        # Ergonomic `clean=True` without explicit `dirty=False` succeeds & sets `dirty=False`!
+        ex_clean = LocalInProcExecutor(store, clean=True, platform=platform, repo_root=repo)
+        assert ex_clean.clean is True and ex_clean.dirty is False
+
+        # Fail-loud when `clean=True` omits `platform` or `repo_root`!
+        with pytest.raises(ValueError, match="requires both platform and repo_root"):
+            LocalInProcExecutor(store, clean=True)
+        with pytest.raises(ValueError, match="requires both platform and repo_root"):
+            LocalInProcExecutor(store, clean=True, platform=platform)
+        with pytest.raises(ValueError, match="requires both platform and repo_root"):
+            LocalInProcExecutor(store, clean=True, repo_root=repo)
+
+        # Reject contradictory `clean=True, dirty=True` across all 3 executors!
+        with pytest.raises(ValueError, match="clean=True and dirty=True"):
+            LocalInProcExecutor(
+                store, dirty=True, clean=True, platform=platform, repo_root=repo
+            )
+        with pytest.raises(ValueError, match="clean=True and dirty=True"):
+            CloudRunPushExecutor(cr_target, platform, repo_root=repo, clean=True, dirty=True)
+        with pytest.raises(ValueError, match="clean=True and dirty=True"):
+            AutoRoutingExecutor(
+                store, platform, local_target=local_hw, repo_root=repo, clean=True, dirty=True
+            )
+
+
+def test_r2_single_dirty_warning_and_single_action_key_probe_per_stage(tmp_path: Path) -> None:
+    repo = tmp_path / "dirty_warn_repo"
+    _init_heterogeneous_4stage_repo(repo)
+    # Make working tree dirty so interactive CloudRunPushExecutor emits a dirty warning!
+    (repo / "hetdemo" / "uncommitted.py").write_text("# dirty\n", encoding="utf-8")
+
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="demo-bucket", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    platform = PlatformConfig(
+        project_name="dw", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",))},
+        targets={"cloudrun-l4": l4_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_dw")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_dw", app_src=repo
+    )
+    raw = tmp_path / "clip.mov"
+    raw.write_bytes(b"DIRTY_ONCE")
+
+    sys.path.insert(0, str(repo))
+    try:
+        s_a = importlib.import_module("hetdemo.s_a")
+        s_b = importlib.import_module("hetdemo.s_b")
+
+        with LocalStore(tmp_path / "cas_dw") as store:
+            with use_executor(LocalInProcExecutor(store, dirty=True)):
+                a_out = s_a.stage_a_decode.run(File.from_path(raw))
+
+            def _make_spied_cr(
+                cr_t: CloudRunTargetSpec, err_buf: io.StringIO, calls: list[str]
+            ) -> CloudRunPushExecutor:
+                cr = CloudRunPushExecutor(
+                    cr_t, platform, repo_root=repo, interactive=True,
+                    budget_usd=Decimal("2.00"),
+                    cas_client=GcsCasClient(cr_t.bucket, cr_t.cas_prefix, transport=gcs),
+                    job_transport=sim_jobs, local_store=store,
+                    poll_interval_s=0.0, stderr=err_buf,
+                )
+                orig = cr._compute_stage_action_key
+
+                def _wrapped(*a: Any, **kw: Any) -> tuple[str, bool, dict[str, Any]]:
+                    calls.append(a[0].op)
+                    return orig(*a, **kw)
+
+                cr._compute_stage_action_key = _wrapped  # type: ignore[method-assign]
+                return cr
+
+            # 1. DryRunPlanExecutor.trace on cold cloud stage -> 1 hash, 1 dirty warning!
+            err_plan = io.StringIO()
+            plan_calls: list[str] = []
+            planner = DryRunPlanExecutor(
+                store, platform, exec_target="auto", local_target=local_hw,
+                budget_usd=Decimal("2.00"), repo_root=repo,
+                cloudrun_executor_factory=lambda t: _make_spied_cr(t, err_plan, plan_calls),
+                stderr=err_plan,
+            )
+            planner.trace(s_b.stage_b_l4, {"decoded": a_out})
+            assert plan_calls == [s_b.stage_b_l4.op]
+            assert err_plan.getvalue().count("Dirty git tree detected") == 1
+
+            # 2. AutoRoutingExecutor._dispatch on cold cloud stage -> 1 hash, 1 dirty warning,
+            #    and dead `_raw_env_lock` attribute removed!
+            err_auto = io.StringIO()
+            auto_calls: list[str] = []
+            router = AutoRoutingExecutor(
+                store, platform, local_target=local_hw, repo_root=repo,
+                interactive=True, budget_usd=Decimal("2.00"),
+                cloudrun_executor_factory=lambda t: _make_spied_cr(t, err_auto, auto_calls),
+                poll_interval_s=0.0, stderr=err_auto,
+            )
+            assert not hasattr(router, "_raw_env_lock")
+            with use_executor(router):
+                s_b.stage_b_l4.run(a_out)
+            assert auto_calls == [s_b.stage_b_l4.op]
+            assert err_auto.getvalue().count("Dirty git tree detected") == 1
+
+            # 3. Direct CloudRunPushExecutor.execute_target -> 1 hash, 1 dirty warning!
+            err_direct = io.StringIO()
+            direct_calls: list[str] = []
+            direct_cr = _make_spied_cr(l4_target, err_direct, direct_calls)
+            direct_cr.execute_target(
+                f"{s_b.stage_b_l4.fn.__module__}:{s_b.stage_b_l4.fn.__qualname__}",
+                s_b.stage_b_l4,
+                {"decoded": a_out},
+            )
+            assert direct_calls == [s_b.stage_b_l4.op]
+            assert err_direct.getvalue().count("Dirty git tree detected") == 1
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]
+
+
+def test_r2_dry_run_plan_submit_forwards_budget_and_cost_estimate(tmp_path: Path) -> None:
+    repo = tmp_path / "sub_plan_repo"
+    _init_heterogeneous_4stage_repo(repo)
+    l4_target = CloudRunTargetSpec(
+        name="cloudrun-l4", kind="cloudrun", project="demo-proj", region="us-east4",
+        job="pose-stage", bucket="demo-bucket", vram_mb=22528, ram_mb=32768,
+        cost_usd_per_hour=Decimal("1.42"),
+    )
+    platform = PlatformConfig(
+        project_name="subp", default_env="pose",
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("hetdemo",))},
+        targets={"cloudrun-l4": l4_target},
+    )
+    local_hw = TargetSpec("local", "local", "local", vram_mb=8192, ram_mb=32768)
+    gcs = FsGcsTransport(tmp_path / "gcs_subp")
+    sim_jobs = EphemeralContainerCloudRunTransport(
+        gcs, scratch_root=tmp_path / "eph_subp", app_src=repo
+    )
+    raw = tmp_path / "clip.mov"
+    raw.write_bytes(b"SUBMIT_BUDGET")
+
+    sys.path.insert(0, str(repo))
+    try:
+        s_a = importlib.import_module("hetdemo.s_a")
+        s_b = importlib.import_module("hetdemo.s_b")
+
+        with LocalStore(tmp_path / "cas_subp") as store:
+            with use_executor(LocalInProcExecutor(store, dirty=False)):
+                a_out = s_a.stage_a_decode.run(File.from_path(raw))
+
+            def _planner(budget: str) -> DryRunPlanExecutor:
+                return DryRunPlanExecutor(
+                    store, platform, exec_target="auto", local_target=local_hw,
+                    budget_usd=Decimal(budget), repo_root=repo,
+                    cloudrun_executor_factory=lambda t: CloudRunPushExecutor(
+                        t, platform, repo_root=repo, dirty=False,
+                        budget_usd=Decimal(budget),
+                        cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                        job_transport=sim_jobs, local_store=store, poll_interval_s=0.0,
+                    ),
+                )
+
+            # 1. Per-call `budget_usd=Decimal("0.05")` < L4 est `$0.12` blocks even with $5 cap!
+            p1 = _planner("5.00")
+            with use_executor(p1):
+                s_b.stage_b_l4.submit(a_out, job_key="k1", budget_usd=Decimal("0.05"))
+            assert len(p1.entries) == 1
+            assert isinstance(p1.entries[0].blocked_error, BudgetExceededError)
+
+            # 2. Per-call `cost_estimate_usd=Decimal("6.00")` > $5.00 cap blocks!
+            p2 = _planner("5.00")
+            with use_executor(p2):
+                s_b.stage_b_l4.submit(a_out, job_key="k2", cost_estimate_usd=Decimal("6.00"))
+            assert len(p2.entries) == 1
+            assert isinstance(p2.entries[0].blocked_error, BudgetExceededError)
+
+            # 3. Qualifying `budget_usd=Decimal("1.00")` & `cost_estimate_usd=Decimal("0.40")`:
+            #    computes timeout against $1.00 and deducts max($0.12, $0.40) = $0.40!
+            p3 = _planner("5.00")
+            with use_executor(p3):
+                res3 = s_b.stage_b_l4.submit(
+                    a_out, job_key="k3",
+                    budget_usd=Decimal("1.00"), cost_estimate_usd=Decimal("0.40"),
+                )
+            assert res3.provenance.cached is False
+            assert p3.entries[0].blocked_error is None
+            assert p3.entries[0].estimated_cost_usd == Decimal("0.40")
+            assert p3.entries[0].task_timeout_s == compute_task_timeout_s(
+                l4_target, Decimal("1.00")
+            )
+            assert p3.remaining_budget_usd == Decimal("4.60")
+
+            # 4. Warm cache hit takes $0.00 even with `budget_usd=Decimal("0.00")`!
+            router = AutoRoutingExecutor(
+                store, platform, local_target=local_hw, repo_root=repo, dirty=False,
+                budget_usd=Decimal("2.00"),
+                cloudrun_executor_factory=lambda t: CloudRunPushExecutor(
+                    t, platform, repo_root=repo, dirty=False, budget_usd=Decimal("2.00"),
+                    cas_client=GcsCasClient(t.bucket, t.cas_prefix, transport=gcs),
+                    job_transport=sim_jobs, local_store=store, poll_interval_s=0.0,
+                ),
+                poll_interval_s=0.0,
+            )
+            with use_executor(router):
+                s_b.stage_b_l4.run(a_out)
+            p4 = _planner("0.00")
+            with use_executor(p4):
+                res4 = s_b.stage_b_l4.submit(a_out, job_key="k4", budget_usd=Decimal("0.00"))
+            assert res4.provenance.cached is True
+            assert p4.entries[0].cached is True
+            assert p4.entries[0].blocked_error is None
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "hetdemo" or name.startswith("hetdemo."):
+                del sys.modules[name]
+
+
+def test_local_inproc_cross_process_gpu_lock_serialization_exception_and_cpu_concurrency(
+    tmp_path: Path,
+) -> None:
+    import os
+    import threading
+    import time
+
+    lock_file = tmp_path / "shared_gpu.lock"
+    events_log = tmp_path / "gpu_events.log"
+    worker_mod = tmp_path / "gpu_lock_worker.py"
+    worker_mod.write_text(
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "from work import LocalInProcExecutor, LocalStore, Resources, stage, use_executor\n"
+        "@stage(resources=Resources(min_ram_mb=512, gpu='required', min_vram_mb=4096))\n"
+        "def gpu_work(tag: str, log_path: str, hold_s: float) -> str:\n"
+        "    p = Path(log_path)\n"
+        "    with p.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'ENTER:{tag}\\n')\n"
+        "        fh.flush()\n"
+        "    time.sleep(hold_s)\n"
+        "    with p.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'EXIT:{tag}\\n')\n"
+        "        fh.flush()\n"
+        "    return tag\n"
+        "if __name__ == '__main__':\n"
+        "    tag, cas_dir, lock_p, log_p, out_json, hold_s = sys.argv[1:7]\n"
+        "    with LocalStore(Path(cas_dir)) as st:\n"
+        "        ex = LocalInProcExecutor(st, dirty=True, gpu_lock_path=Path(lock_p))\n"
+        "        with use_executor(ex):\n"
+        "            res = gpu_work.run(tag, log_p, float(hold_s))\n"
+        "        wall_s = ex.last_provenance.wall_s if ex.last_provenance else -1.0\n"
+        "    payload = json.dumps({'res': res, 'wall_s': wall_s})\n"
+        "    Path(out_json).write_text(payload, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    work_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = (
+        f"{work_root}{os.pathsep}{tmp_path}"
+        + (f"{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+    )
+    out_a = tmp_path / "res_a.json"
+    out_b = tmp_path / "res_b.json"
+
+    # 1. Two separate OS processes with DIFFERENT `--cas-dir`s serialize cleanly on `gpu_lock_path`!
+    proc_a = subprocess.Popen(
+        [
+            sys.executable, str(worker_mod), "A", str(tmp_path / "cas_a"),
+            str(lock_file), str(events_log), str(out_a), "0.35",
+        ],
+        env=env,
+    )
+    proc_b = subprocess.Popen(
+        [
+            sys.executable, str(worker_mod), "B", str(tmp_path / "cas_b"),
+            str(lock_file), str(events_log), str(out_b), "0.35",
+        ],
+        env=env,
+    )
+    assert proc_a.wait(timeout=30) == 0
+    assert proc_b.wait(timeout=30) == 0
+
+    lines = events_log.read_text(encoding="utf-8").splitlines()
+    assert lines in (
+        ["ENTER:A", "EXIT:A", "ENTER:B", "EXIT:B"],
+        ["ENTER:B", "EXIT:B", "ENTER:A", "EXIT:A"],
+    ), f"GPU stages overlapped across processes: {lines}"
+    # Neither process's Provenance.wall_s includes the other's ~0.35s wait time!
+    wall_a = json.loads(out_a.read_text(encoding="utf-8"))["wall_s"]
+    wall_b = json.loads(out_b.read_text(encoding="utf-8"))["wall_s"]
+    assert 0.25 <= wall_a < 0.65 and 0.25 <= wall_b < 0.65, (wall_a, wall_b)
+
+    # 2. Automatic release on exception + CPU (`gpu="none"`) stages run concurrently unblocked!
+    gpu_entered = threading.Event()
+    release_gpu = threading.Event()
+    cpu_finished_while_gpu_held = False
+
+    @stage(resources=Resources(min_ram_mb=256, gpu="required", min_vram_mb=2048))
+    def _gpu_stage(should_fail: bool, wait_ev: bool) -> str:
+        if should_fail:
+            raise RuntimeError("boom on gpu")
+        if wait_ev:
+            gpu_entered.set()
+            assert release_gpu.wait(timeout=10.0)
+        return "gpu_ok"
+
+    @stage(resources=Resources(min_ram_mb=256, gpu="none"))
+    def _cpu_stage(val: str) -> str:
+        return f"cpu:{val}"
+
+    with LocalStore(tmp_path / "cas_exc") as st_exc, LocalStore(tmp_path / "cas_cpu") as st_cpu:
+        ex_gpu = LocalInProcExecutor(st_exc, dirty=True, gpu_lock_path=lock_file)
+        ex_cpu = LocalInProcExecutor(st_cpu, dirty=True, gpu_lock_path=lock_file)
+
+        # Exception releases GPU lock immediately so next GPU call succeeds!
+        with pytest.raises(RuntimeError, match="boom on gpu"):
+            with use_executor(ex_gpu):
+                _gpu_stage.run(True, False)
+        with use_executor(ex_gpu):
+            assert _gpu_stage.run(False, False) == "gpu_ok"
+
+        # Hold GPU lock in background thread; CPU stage completes immediately without blocking!
+        gpu_err: list[BaseException] = []
+
+        def _hold_gpu() -> None:
+            try:
+                ex_hold = LocalInProcExecutor(st_exc, dirty=True, gpu_lock_path=lock_file)
+                ex_hold.bust_ops.add(_gpu_stage.op)
+                with use_executor(ex_hold):
+                    _gpu_stage.run(False, True)
+            except BaseException as exc:
+                gpu_err.append(exc)
+
+        t = threading.Thread(target=_hold_gpu)
+        t.start()
+        try:
+            assert gpu_entered.wait(timeout=5.0)
+            t0 = time.monotonic()
+            with use_executor(ex_cpu):
+                assert _cpu_stage.run("concurrent") == "cpu:concurrent"
+            cpu_elapsed = time.monotonic() - t0
+            cpu_finished_while_gpu_held = not release_gpu.is_set() and cpu_elapsed < 2.0
+        finally:
+            release_gpu.set()
+            t.join(timeout=10.0)
+        assert not gpu_err
+        assert cpu_finished_while_gpu_held is True

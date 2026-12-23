@@ -56,14 +56,15 @@ from work import (
     validate_target_ref,
 )
 from work.cloudrun import (
+    _cls_ref,
     _decode_spec_value,
     _encode_spec_value,
     _values_equal_strict,
     _win_to_wsl_path,
 )
-from work.config import git_revision_matches
+from work.config import git_revision_matches, write_env_lock
 from work.executor import ensure_clean_or_warn
-from work.gcs import is_gcs_not_found, validate_identity, validate_run_id
+from work.gcs import default_gcs_transport, is_gcs_not_found, validate_identity, validate_run_id
 from work.hashing import canonicalize_param, sha256_bytes
 from work.overlay import _assert_no_symlink_inside, _git_dirty_paths, resolve_git_toplevel
 from work.store import normalize_ref_uri
@@ -1840,21 +1841,66 @@ def test_round3_bug4_no_silent_fallbacks_in_exec_spec_and_run_spec_from_dict(
                 del sys.modules[name]
 
 
+@dataclass(frozen=True)
+class _MetaA:
+    fps: int
+
+
+@dataclass(frozen=True)
+class _MetaB:
+    tag: str
+
+
+class _StdMode(Enum):
+    FAST = "fast"
+    SLOW = "slow"
+
+
+class _AltMode(Enum):
+    FAST = "fast"
+
+
+class _MyStrMode(StrEnum):
+    HIGH = "high"
+
+
+class _MyIntLevel(IntEnum):
+    ONE = 1
+    TWO = 2
+
+
+@dataclass
+class _DerivedRect:
+    width: int
+    height: int
+    area: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.area = self.width * self.height
+
+
+@dataclass(frozen=True)
+class _PerspectiveCam:
+    fov_deg: float
+
+
+@dataclass(frozen=True)
+class _FisheyeCam:
+    fov_deg: float
+
+
+@dataclass(frozen=True)
+class _FullCfg:
+    steps: int = 100
+    damping: float = 0.01
+
+
+@dataclass(frozen=True)
+class _SimpleCfg:
+    steps: int = 100
+
+
 def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
-    @dataclass(frozen=True)
-    class MetaA:
-        fps: int
-
-    @dataclass(frozen=True)
-    class MetaB:
-        tag: str
-
-    class Mode(Enum):
-        FAST = "fast"
-
-    class Level(IntEnum):
-        ONE = 1
-
     f_ref = ArtifactRef(sha256_bytes(b"f"), 1, "blob").to_dict()
     d_ref = ArtifactRef(
         sha256_bytes(b"d"), 1, "manifest", "application/vnd.dispatch.manifest+json"
@@ -1864,34 +1910,38 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
         "kind": "file",
         "ref": f_ref,
         "filename": "a.bin",
-        "meta": {"__work_type__": "dataclass", "fields": {"fps": 60}},
+        "meta": {"__work_type__": "dataclass", "cls": _cls_ref(_MetaA), "fields": {"fps": 60}},
     }
     dir_node = {
         "__work_type__": "handle",
         "kind": "dir",
         "ref": d_ref,
         "filename": "frames",
-        "meta": {"__work_type__": "dataclass", "fields": {"tag": "ok"}},
+        "meta": {"__work_type__": "dataclass", "cls": _cls_ref(_MetaB), "fields": {"tag": "ok"}},
     }
     tuple_node = {"__work_type__": "tuple", "items": [1, 2]}
     map_node = {"__work_type__": "mapping", "entries": [["unknown", 1]]}
 
     # 1. Union dispatch runs FIRST for handles, tuples/lists, mappings, scalars, and None.
-    dec_f = _decode_spec_value(file_node, File[MetaA] | Dir[MetaB])
-    assert isinstance(dec_f, File) and dec_f.meta == MetaA(fps=60)
-    dec_d = _decode_spec_value(dir_node, File[MetaA] | Dir[MetaB])
-    assert isinstance(dec_d, Dir) and dec_d.meta == MetaB(tag="ok")
+    dec_f = _decode_spec_value(file_node, File[_MetaA] | Dir[_MetaB])
+    assert isinstance(dec_f, File) and dec_f.meta == _MetaA(fps=60)
+    dec_d = _decode_spec_value(dir_node, File[_MetaA] | Dir[_MetaB])
+    assert isinstance(dec_d, Dir) and dec_d.meta == _MetaB(tag="ok")
     dec_f2 = _decode_spec_value(
         {
             "__work_type__": "handle",
             "kind": "file",
             "ref": f_ref,
             "filename": "a.bin",
-            "meta": {"__work_type__": "dataclass", "fields": {"tag": "b"}},
+            "meta": {
+                "__work_type__": "dataclass",
+                "cls": _cls_ref(_MetaB),
+                "fields": {"tag": "b"},
+            },
         },
-        File[MetaA] | File[MetaB],
+        File[_MetaA] | File[_MetaB],
     )
-    assert isinstance(dec_f2, File) and dec_f2.meta == MetaB(tag="b")
+    assert isinstance(dec_f2, File) and dec_f2.meta == _MetaB(tag="b")
     assert _decode_spec_value("42", int | str) == "42"
     assert _decode_spec_value(42, int | str) == 42
     assert _decode_spec_value(None, int | None) is None
@@ -1906,10 +1956,10 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
 
     # 2. _decode_handle_node rejects mismatched handle kind, non-handle types, and bad meta.
     with pytest.raises(TypeError):
-        _decode_spec_value(file_node, Dir[MetaA])
+        _decode_spec_value(file_node, Dir[_MetaA])
     with pytest.raises(TypeError):
-        _decode_spec_value(dir_node, File[MetaB])
-    for bad_t in (int, str, MetaA, Path, Mode):
+        _decode_spec_value(dir_node, File[_MetaB])
+    for bad_t in (int, str, _MetaA, Path, _StdMode):
         with pytest.raises(TypeError):
             _decode_spec_value(file_node, bad_t)
     with pytest.raises(TypeError):
@@ -1921,7 +1971,7 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
             _decode_spec_value({"filename": "x"}, handle_t)
 
     # 3. No silent untyped mapping/list/tuple fallback for concrete non-matching types.
-    concrete_types: tuple[Any, ...] = (int, str, Path, Mode, Level, File[None], MetaA)
+    concrete_types: tuple[Any, ...] = (int, str, Path, _StdMode, _MyIntLevel, File[None], _MetaA)
     for concrete_t in concrete_types:
         with pytest.raises((TypeError, ValueError)):
             _decode_spec_value(map_node, concrete_t)
@@ -1944,10 +1994,10 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
         (True, Decimal),
         ("1.25", Decimal),
         ("a/b", Path),
-        ("fast", Mode),
-        (1, Level),
+        ("fast", _StdMode),
+        (1, _MyIntLevel),
         (True, Literal[1]),
-        (True, Level),
+        (True, _MyIntLevel),
         ("42", int),
         (1, bool),
         (123, str),
@@ -1969,12 +2019,18 @@ def test_round4_bug1_strict_decode_spec_value_and_union_dispatch() -> None:
     ) == Decimal("1.25")
     assert _decode_spec_value({"__work_type__": "path", "value": "a/b"}, Path) == Path("a/b")
     assert (
-        _decode_spec_value({"__work_type__": "enum", "name": "FAST", "value": "fast"}, Mode)
-        is Mode.FAST
+        _decode_spec_value(
+            {"__work_type__": "enum", "cls": _cls_ref(_StdMode), "name": "FAST", "value": "fast"},
+            _StdMode,
+        )
+        is _StdMode.FAST
     )
     assert (
-        _decode_spec_value({"__work_type__": "enum", "name": "ONE", "value": 1}, Level)
-        is Level.ONE
+        _decode_spec_value(
+            {"__work_type__": "enum", "cls": _cls_ref(_MyIntLevel), "name": "ONE", "value": 1},
+            _MyIntLevel,
+        )
+        is _MyIntLevel.ONE
     )
     assert _decode_spec_value("fast", Literal["fast", "slow"]) == "fast"
     assert _decode_spec_value(
@@ -2164,26 +2220,6 @@ def test_round4_bug5_execute_target_uses_cas_client_run_object(
 def test_round5_self_describing_codec_exact_types_unions_mappings_and_init_false(
     tmp_path: Path,
 ) -> None:
-    class StdMode(Enum):
-        FAST = "fast"
-        SLOW = "slow"
-
-    class MyStrMode(StrEnum):
-        HIGH = "high"
-
-    class MyIntLevel(IntEnum):
-        ONE = 1
-        TWO = 2
-
-    @dataclass
-    class DerivedRect:
-        width: int
-        height: int
-        area: int = field(init=False)
-
-        def __post_init__(self) -> None:
-            self.area = self.width * self.height
-
     gcs = FsGcsTransport(tmp_path / "gcs_r5u")
     cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
     f_path = tmp_path / "sample.bin"
@@ -2212,25 +2248,25 @@ def test_round5_self_describing_codec_exact_types_unions_mappings_and_init_false
         (Path("clips/dec16.mp4"), Path | str),
         ("clips/dec16.mp4", str | Path),
         ("clips/dec16.mp4", Path | str),
-        (StdMode.FAST, StdMode),
-        (StdMode.FAST, str | StdMode),
-        (StdMode.FAST, StdMode | str),
-        (StdMode.FAST, Literal[StdMode.FAST]),
-        (MyStrMode.HIGH, str | MyStrMode),
-        (MyStrMode.HIGH, MyStrMode | str),
-        ("high", str | MyStrMode),
-        ("high", MyStrMode | str),
-        (MyIntLevel.ONE, int | MyIntLevel),
-        (MyIntLevel.ONE, MyIntLevel | int),
-        (1, int | MyIntLevel),
-        (1, MyIntLevel | int),
+        (_StdMode.FAST, _StdMode),
+        (_StdMode.FAST, str | _StdMode),
+        (_StdMode.FAST, _StdMode | str),
+        (_StdMode.FAST, Literal[_StdMode.FAST]),
+        (_MyStrMode.HIGH, str | _MyStrMode),
+        (_MyStrMode.HIGH, _MyStrMode | str),
+        ("high", str | _MyStrMode),
+        ("high", _MyStrMode | str),
+        (_MyIntLevel.ONE, int | _MyIntLevel),
+        (_MyIntLevel.ONE, _MyIntLevel | int),
+        (1, int | _MyIntLevel),
+        (1, _MyIntLevel | int),
         ([1, 2], list[int] | tuple[int, ...]),
         ([1, 2], tuple[int, ...] | list[int]),
         ((1, 2), list[int] | tuple[int, ...]),
         ((1, 2), tuple[int, ...] | list[int]),
-        ({StdMode.FAST: 10, StdMode.SLOW: 20}, dict[StdMode, int]),
-        ({MyStrMode.HIGH: 99}, dict[MyStrMode, int]),
-        ({MyIntLevel.ONE: "one", MyIntLevel.TWO: "two"}, dict[MyIntLevel, str]),
+        ({_StdMode.FAST: 10, _StdMode.SLOW: 20}, dict[_StdMode, int]),
+        ({_MyStrMode.HIGH: 99}, dict[_MyStrMode, int]),
+        ({_MyIntLevel.ONE: "one", _MyIntLevel.TWO: "two"}, dict[_MyIntLevel, str]),
         ({1: "one", 2: "two"}, dict[Literal[1, 2], str]),
         ({(1, 2): "pt"}, dict[tuple[int, int], str]),
         ({1: "num", "1": "text"}, dict[int | str, str]),
@@ -2242,8 +2278,8 @@ def test_round5_self_describing_codec_exact_types_unions_mappings_and_init_false
             {"__work_type__": "handle", "kind": "file", "filename": "spoof.txt"},
             File[None] | dict[str, Any],
         ),
-        (DerivedRect(width=3, height=4), DerivedRect),
-        (DerivedRect(width=3, height=4), dict[str, int] | DerivedRect),
+        (_DerivedRect(width=3, height=4), _DerivedRect),
+        (_DerivedRect(width=3, height=4), dict[str, int] | _DerivedRect),
     ]
     for orig, tp in cases:
         dec = _roundtrip(orig, tp)
@@ -2255,14 +2291,14 @@ def test_round5_self_describing_codec_exact_types_unions_mappings_and_init_false
     dec_zero = _roundtrip(Decimal("0.00"), str | Decimal)
     assert str(dec_zero) == "0.00" and canonicalize_param(dec_zero) == "0.0"
 
-    # File[DerivedRect] round-trips .meta with init=False field recomputed!
-    fh = File.from_path(f_path, meta=DerivedRect(width=5, height=6))
-    dec_fh = _roundtrip(fh, dict[str, Any] | File[DerivedRect])
+    # File[_DerivedRect] round-trips .meta with init=False field recomputed!
+    fh = File.from_path(f_path, meta=_DerivedRect(width=5, height=6))
+    dec_fh = _roundtrip(fh, dict[str, Any] | File[_DerivedRect])
     assert isinstance(dec_fh, File)
-    assert isinstance(dec_fh.meta, DerivedRect) and dec_fh.meta.area == 30
+    assert isinstance(dec_fh.meta, _DerivedRect) and dec_fh.meta.area == 30
 
     # Mutated init=False field MUST fail loud at encode time (preventing silent ActionKey drift)!
-    mutated = DerivedRect(width=3, height=4)
+    mutated = _DerivedRect(width=3, height=4)
     mutated.area = 999
     with pytest.raises(ValueError, match="init=False field 'area'"):
         _encode_spec_value(mutated, cas, allow_handles=False)
@@ -2404,4 +2440,328 @@ def test_round5_end_to_end_action_key_cache_hit_parity(tmp_path: Path) -> None:
         sys.path.remove(str(repo))
         for name in list(sys.modules):
             if name == "r5demo" or name.startswith("r5demo."):
+                del sys.modules[name]
+
+
+def test_round6_bug1_dataclass_enum_cls_identity_unions_any_and_security(tmp_path: Path) -> None:
+    gcs = FsGcsTransport(tmp_path / "gcs_r6b1")
+    cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
+    f_path = tmp_path / "clip.bin"
+    f_path.write_bytes(b"clip")
+
+    def _rt(val: Any, tp: Any) -> Any:
+        wire = json.loads(json.dumps(_encode_spec_value(val, cas, allow_handles=True)))
+        return _decode_spec_value(wire, tp)
+
+    # 1. Ambiguous dataclass Unions (identical fields & defaulted superset fields) preserve exact
+    #    runtime class!
+    c1 = _rt(_FisheyeCam(90.0), _PerspectiveCam | _FisheyeCam)
+    assert type(c1) is _FisheyeCam and c1 == _FisheyeCam(90.0)
+    c2 = _rt(_PerspectiveCam(60.0), _FisheyeCam | _PerspectiveCam)
+    assert type(c2) is _PerspectiveCam and c2 == _PerspectiveCam(60.0)
+    cfg = _rt(_SimpleCfg(steps=50), _FullCfg | _SimpleCfg)
+    assert type(cfg) is _SimpleCfg and cfg == _SimpleCfg(steps=50)
+    assert canonicalize_param(cfg) == canonicalize_param(_SimpleCfg(steps=50))
+
+    # 2. Ambiguous Enum Unions sharing identical (name, value) preserve exact runtime Enum!
+    e1 = _rt(_AltMode.FAST, _StdMode | _AltMode)
+    assert e1 is _AltMode.FAST
+    e2 = _rt(_StdMode.FAST, _AltMode | _StdMode)
+    assert e2 is _StdMode.FAST
+
+    # 3. `Any` / `dict[str, Any]` / unparameterized `File` `.meta` decode dataclass & Enum cleanly!
+    any_map = _rt(
+        {"cam": _FisheyeCam(110.0), "rect": _DerivedRect(3, 4), "mode": _AltMode.FAST},
+        dict[str, Any],
+    )
+    assert type(any_map["cam"]) is _FisheyeCam and any_map["cam"].fov_deg == 110.0
+    assert type(any_map["rect"]) is _DerivedRect and any_map["rect"].area == 12
+    assert any_map["mode"] is _AltMode.FAST
+
+    bare_file = _rt(File.from_path(f_path, meta=_DerivedRect(4, 5)), File)
+    assert isinstance(bare_file, File)
+    assert type(bare_file.meta) is _DerivedRect and bare_file.meta.area == 20
+    bare_file_enum = _rt(File.from_path(f_path, meta=_AltMode.FAST), File)
+    assert isinstance(bare_file_enum, File) and bare_file_enum.meta is _AltMode.FAST
+
+    # 4. Function-local (`<locals>`) dataclass and Enum fail loud at encode time!
+    @dataclass
+    class _LocalOnly:
+        x: int
+
+    class _LocalEnum(Enum):
+        A = "a"
+
+    with pytest.raises(TypeError, match="function-local type"):
+        _encode_spec_value(_LocalOnly(1), cas, allow_handles=False)
+    with pytest.raises(TypeError, match="function-local type"):
+        _encode_spec_value(_LocalEnum.A, cas, allow_handles=False)
+
+    # 5. Malicious non-dataclass / non-Enum `cls` refs fail closed with IntegrityError BEFORE call!
+    for evil_cls in ("os:system", "subprocess:Popen", "builtins:eval", "work.types:File"):
+        with pytest.raises(IntegrityError):
+            _decode_spec_value(
+                {"__work_type__": "dataclass", "cls": evil_cls, "fields": {"command": "id"}},
+                Any,
+            )
+        with pytest.raises(IntegrityError):
+            _decode_spec_value(
+                {"__work_type__": "enum", "cls": evil_cls, "name": "A", "value": "a"},
+                Any,
+            )
+
+    # 6. End-to-end ActionKey cache HIT parity for `FullCfg | SimpleCfg` & `Perspective | Fisheye`!
+    repo = tmp_path / "r6_e2e"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    pkg = repo / "r6demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "ambig.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "import work\n"
+        "from work import File, stage\n"
+        "@dataclass(frozen=True)\n"
+        "class FullCfg:\n"
+        "    steps: int = 100\n"
+        "    damping: float = 0.01\n"
+        "@dataclass(frozen=True)\n"
+        "class SimpleCfg:\n"
+        "    steps: int = 100\n"
+        "@stage(gpu='6g')\n"
+        "def solve(raw: File[None], cfg: FullCfg | SimpleCfg) -> File[None]:\n"
+        "    assert type(cfg) is SimpleCfg\n"
+        "    out = work.output_dir() / 'res.txt'\n"
+        "    out.write_text(f'{type(cfg).__name__}:{cfg.steps}', encoding='utf-8')\n"
+        "    return File.from_path(out)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+    )
+    bw = _make_target("cloudrun-blackwell")
+    sim_jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "r6_cas", app_src=repo)
+    platform = PlatformConfig(
+        "demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("r6demo",))},
+        targets={bw.name: bw},
+    )
+    sys.path.insert(0, str(repo))
+    try:
+        mod = importlib.import_module("r6demo.ambig")
+        ex = CloudRunPushExecutor(
+            bw, platform, repo_root=repo, dirty=False, budget_usd=Decimal("5.00"),
+            cas_client=cas, job_transport=sim_jobs, poll_interval_s=0.0,
+        )
+        kw = {"raw": File.from_path(f_path), "cfg": mod.SimpleCfg(steps=50)}
+        o1 = ex.execute_target("r6demo.ambig:solve", mod.solve, kw)
+        assert o1.cached is False and len(sim_jobs.starts) == 1
+        assert cas.get_bytes(o1.result.outputs[0].ref.digest) == b"SimpleCfg:50"
+        hit, _ = ex.check_stage_cache(mod.solve, (), kw)
+        assert hit is not None
+        o2 = ex.execute_target("r6demo.ambig:solve", mod.solve, kw)
+        assert o2.cached is True and len(sim_jobs.starts) == 1
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "r6demo" or name.startswith("r6demo."):
+                del sys.modules[name]
+
+
+def test_round6_bug2_gcloud_cli_transport_threads_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        seen_cmds.append(list(cmd))
+        if "cat" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"payload", b"")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    tr = GcloudCliTransport(gcloud_prefix=("gcloud",), uses_wsl=False, project="my-proj-1")
+    assert tr.exists("demo-bucket", "staging/cas/a") is True
+    assert tr.read_bytes("demo-bucket", "staging/cas/a") == b"payload"
+    src = tmp_path / "f.bin"
+    src.write_bytes(b"abc")
+    assert tr.upload_file(src, "demo-bucket", "staging/cas/a", if_not_exists=True) is True
+    tr.download_file("demo-bucket", "staging/cas/a", tmp_path / "out.bin")
+    assert len(seen_cmds) == 4
+    for cmd in seen_cmds:
+        idx = cmd.index("--project")
+        assert cmd[idx + 1] == "my-proj-1"
+
+    # Invalid GCP project identifiers fail loud!
+    for bad_proj in ("", "--evil", "BAD_UPPER"):
+        with pytest.raises(ValueError, match="Invalid Cloud Run target project"):
+            GcloudCliTransport(gcloud_prefix=("gcloud",), uses_wsl=False, project=bad_proj)
+
+    # default_gcs_transport(project=...) preserves project on ImportError fallback to CLI!
+    real_import = importlib.import_module
+
+    def _no_gcs_sdk(name: str, package: str | None = None) -> Any:
+        if name == "google.cloud.storage":
+            raise ImportError("no google-cloud-storage")
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _no_gcs_sdk)
+    fallback = default_gcs_transport(project="my-proj-1")
+    assert isinstance(fallback, GcloudCliTransport)
+    assert fallback._project == "my-proj-1"
+
+
+def test_round6_bug3_multi_env_local_clean_and_workflow_plan_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "r6b3_repo"
+    rev1 = _init_demo_repo(repo)
+    (repo / "crdemo" / "multi.py").write_text(
+        "import work\n"
+        "from work import File, stage\n"
+        "@stage(env='upscale')\n"
+        "def up_stage(prev: File[None]) -> File[None]:\n"
+        "    out = work.output_dir() / 'up.txt'\n"
+        "    out.write_bytes(b'UP|' + prev.path.read_bytes())\n"
+        "    return File.from_path(out)\n"
+        "@stage(env='pose')\n"
+        "def pose_stage(prev: File[None]) -> File[None]:\n"
+        "    return prev\n"
+        "@stage(env='unlisted')\n"
+        "def unlisted_stage(prev: File[None]) -> File[None]:\n"
+        "    return prev\n",
+        encoding="utf-8",
+    )
+    plat = repo / "platform.toml"
+    plat.write_text(
+        '[project]\nname = "demo"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/work"\nbase_abi = "cu130"\ncode_roots = ["crdemo"]\n'
+        '[envs.upscale]\nimage = "pose/up"\nbase_abi = "cu130"\ncode_roots = ["crdemo"]\n'
+        '[envs.unlisted]\nimage = "pose/un"\nbase_abi = "cu130"\ncode_roots = ["crdemo"]\n'
+        '[targets.cloudrun-blackwell]\n'
+        'kind = "cloudrun"\nproject = "demo-proj"\nregion = "us-central1"\n'
+        'job = "pose-stage-blackwell"\nbucket = "demo-bucket"\n'
+        'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 10800\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "v2"], check=True, capture_output=True
+    )
+    rev2 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert rev1 != rev2
+
+    # Multi-env lockfile (outside repo so working tree stays clean): `pose` (FIRST entry!) is
+    # locked to old `rev1`; `upscale` is locked to `rev2`.
+    lock_p = tmp_path / "env.lock.json"
+    write_env_lock(
+        lock_p, "pose", image_digest="sha256:" + "1" * 64, base_abi="cu130",
+        uv_lock_slice_hash="sha256:" + "2" * 64, image_revision=rev1,
+    )
+    write_env_lock(
+        lock_p, "upscale", image_digest="sha256:" + "3" * 64, base_abi="cu130",
+        uv_lock_slice_hash="sha256:" + "4" * 64, image_revision=rev2,
+    )
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"clip")
+
+    sys.path.insert(0, str(repo))
+    monkeypatch.chdir(repo)
+    try:
+        # 1. `@stage(env="upscale") --local --clean` succeeds using `upscale`'s rev2 (not `pose`)!
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli.main(
+            [
+                "run", "crdemo.multi:up_stage", "--local", "--clean", "--platform", str(plat),
+                "--env-lock", str(lock_p), "--cas-dir", str(tmp_path / "c1"),
+                "--input", f"prev={src}",
+            ],
+            stdout=out, stderr=err,
+        )
+        assert rc == 0, err.getvalue()
+
+        # 2. `@stage(env="pose") --local --clean` fails closed because HEAD (rev2) != pose (rev1)!
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli.main(
+            [
+                "run", "crdemo.multi:pose_stage", "--local", "--clean", "--platform", str(plat),
+                "--env-lock", str(lock_p), "--cas-dir", str(tmp_path / "c1"),
+                "--input", f"prev={src}",
+            ],
+            stdout=out, stderr=err,
+        )
+        assert rc != 0 and "image revision" in err.getvalue()
+
+        # 3. `@stage(env="unlisted") --local --clean` fails closed because env not in env.lock.json!
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli.main(
+            [
+                "run", "crdemo.multi:unlisted_stage", "--local", "--clean", "--platform", str(plat),
+                "--env-lock", str(lock_p), "--cas-dir", str(tmp_path / "c1"),
+                "--input", f"prev={src}",
+            ],
+            stdout=out, stderr=err,
+        )
+        assert rc != 0 and "not found in env.lock.json" in err.getvalue()
+
+        # 4. `@workflow` `work plan --clean` on Cloud Run AND --local fails closed on rev mismatch!
+        for extra in (["--target", "cloudrun-blackwell", "--budget", "2.00"], ["--local"]):
+            out, err = io.StringIO(), io.StringIO()
+            rc = cli.main(
+                [
+                    "plan", "crdemo.pipe:run_pipe", "--clean", "--platform", str(plat),
+                    "--env-lock", str(lock_p), *extra,
+                ],
+                stdout=out, stderr=err,
+            )
+            assert rc != 0 and "image revision" in err.getvalue()
+
+        # Update `pose` lock to rev2 -> clean workflow plan succeeds on Cloud Run & --local!
+        write_env_lock(
+            lock_p, "pose", image_digest="sha256:" + "1" * 64, base_abi="cu130",
+            uv_lock_slice_hash="sha256:" + "2" * 64, image_revision=rev2,
+        )
+        for extra in (["--target", "cloudrun-blackwell", "--budget", "2.00"], ["--local"]):
+            out, err = io.StringIO(), io.StringIO()
+            rc = cli.main(
+                [
+                    "plan", "crdemo.pipe:run_pipe", "--clean", "--platform", str(plat),
+                    "--env-lock", str(lock_p), *extra,
+                ],
+                stdout=out, stderr=err,
+            )
+            assert rc == 0, err.getvalue()
+
+        # Make working tree dirty -> `work plan --clean` fails closed for BOTH workflow AND stage!
+        (repo / "crdemo" / "dirty_note.py").write_text("# dirty\n", encoding="utf-8")
+        for extra in (["--target", "cloudrun-blackwell", "--budget", "2.00"], ["--local"]):
+            out, err = io.StringIO(), io.StringIO()
+            rc = cli.main(
+                [
+                    "plan", "crdemo.pipe:run_pipe", "--clean", "--platform", str(plat),
+                    "--env-lock", str(lock_p), *extra,
+                ],
+                stdout=out, stderr=err,
+            )
+            assert rc != 0 and "uncommitted changes" in err.getvalue()
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli.main(
+            [
+                "plan", "crdemo.multi:up_stage", "--local", "--clean", "--platform", str(plat),
+                "--env-lock", str(lock_p), "--cas-dir", str(tmp_path / "c1"),
+                "--input", f"prev={src}",
+            ],
+            stdout=out, stderr=err,
+        )
+        assert rc != 0 and "uncommitted changes" in err.getvalue()
+    finally:
+        sys.path.remove(str(repo))
+        for name in list(sys.modules):
+            if name == "crdemo" or name.startswith("crdemo."):
                 del sys.modules[name]

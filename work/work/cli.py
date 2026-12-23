@@ -60,6 +60,7 @@ from .types import (
     ArtifactRef,
     BudgetExceededError,
     Dir,
+    DirtyTreeError,
     File,
     NoQualifiedTargetError,
     validate_digest,
@@ -448,6 +449,36 @@ def _select_cloudrun_or_local(
     return platform.target_for(chosen.node)
 
 
+def _validate_local_clean_run(
+    target: Any,
+    platform: PlatformConfig,
+    args: argparse.Namespace,
+    *,
+    repo_root: Path,
+    stderr: TextIO,
+) -> None:
+    if not args.clean:
+        return
+    env_spec = platform.env_for(target.env if isinstance(target, Stage) else None)
+    lock = _load_env_lock_for_cli(args, repo_root=repo_root)
+    rev = ""
+    if lock is not None:
+        entry = lock.get(env_spec.name)
+        if entry is None:
+            raise DirtyTreeError(
+                f"Clean run refused (--clean): env {env_spec.name!r} not found in env.lock.json "
+                f"(known: {sorted(lock.envs)})."
+            )
+        rev = entry.image_revision
+    ensure_clean_or_warn(
+        repo_root=repo_root,
+        clean_required=True,
+        image_revision=rev,
+        interactive=False,
+        stderr=stderr,
+    )
+
+
 def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     if args.clean and args.dirty:
         raise ValueError("Cannot pass both --clean and --dirty")
@@ -487,13 +518,7 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             return 0
 
         repo_root = _resolve_cli_repo_root(args)
-        if args.clean:
-            lock = _load_env_lock_for_cli(args, repo_root=repo_root)
-            rev = next(iter(lock.envs.values())).image_revision if (lock and lock.envs) else ""
-            ensure_clean_or_warn(
-                repo_root=repo_root, clean_required=True, image_revision=rev,
-                interactive=False, stderr=stderr,
-            )
+        _validate_local_clean_run(target, platform, args, repo_root=repo_root, stderr=stderr)
         ex = LocalInProcExecutor(
             store, dirty=not args.clean, explain_miss=args.explain_miss, pdb_on_error=args.pdb,
             models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),
@@ -550,12 +575,18 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                     f"exceeds budget ${budget:.2f}"
                 )
             timeout_s = compute_task_timeout_s(cr_target, budget)
+            cr_ex = _make_cloudrun_executor(
+                cr_target, platform, args, local_store=None, stderr=stderr
+            )
+            cr_ex._resolve_env_and_dirty(None)
             stdout.write(
                 f"  workflow {getattr(target, 'name', args.spec)} (dynamic DAG) -> "
                 f"{cr_target.name} (~${est:.2f}; ${cr_target.cost_usd_per_hour}/hr; "
                 f"timeout<={timeout_s}s)\n"
             )
             return 0
+        repo_root = _resolve_cli_repo_root(args)
+        _validate_local_clean_run(target, platform, args, repo_root=repo_root, stderr=stderr)
         stdout.write(f"  workflow {getattr(target, 'name', args.spec)} (dynamic DAG)\n")
         return 0
 
@@ -619,6 +650,7 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             miss_reasons = _plan_miss_reasons(store, target.op, comps)
     else:
         repo_root = _resolve_cli_repo_root(args)
+        _validate_local_clean_run(target, platform, args, repo_root=repo_root, stderr=stderr)
         lex = LocalInProcExecutor(
             store, dirty=not args.clean,
             models_lock=_load_models_lock_for_cli(args, repo_root=repo_root),

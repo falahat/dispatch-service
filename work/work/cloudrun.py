@@ -51,7 +51,13 @@ from .gcs import (
     validate_identity,
     validate_run_id,
 )
-from .hashing import compute_action_key, sha256_bytes, sha256_file, stage_code_digest
+from .hashing import (
+    canonicalize_param,
+    compute_action_key,
+    sha256_bytes,
+    sha256_file,
+    stage_code_digest,
+)
 from .io import check_manifest_relpath
 from .models import ModelLockEntry, hash_manifest_dir, load_models_lock, resolve_model_ref
 from .overlay import extract_dirty_overlay, pack_git_dirty_bundle, resolve_git_toplevel
@@ -278,6 +284,108 @@ def _contains_handle(val: Any) -> bool:
 
 
 _WIRE_TYPE_KEY = "__work_type__"
+_CLS_REF_RE = re.compile(
+    r"\A(?P<mod>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
+    r":(?P<qual>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\Z"
+)
+
+
+def _cls_ref(cls: type[Any]) -> str:
+    """Return strict `module:QualName` identifier for a dataclass/Enum, rejecting `<locals>`."""
+    mod, qual = cls.__module__, cls.__qualname__
+    if "<locals>" in qual:
+        raise TypeError(
+            f"Cannot encode function-local type {mod}:{qual} in RunSpec; "
+            "define dataclass/Enum types at module scope."
+        )
+    ref = f"{mod}:{qual}"
+    if not _CLS_REF_RE.match(ref) or any(
+        seg.startswith("__") for seg in (*mod.split("."), *qual.split("."))
+    ):
+        raise TypeError(f"Unsupported type reference for RunSpec: {ref!r}")
+    return ref
+
+
+def _resolve_cls_ref(cls_ref: str, *, expected: Literal["dataclass", "enum"]) -> type[Any]:
+    """Safely import & verify a dataclass or Enum class reference before instantiation."""
+    if not isinstance(cls_ref, str) or not (m := _CLS_REF_RE.match(cls_ref)):
+        raise IntegrityError(f"Invalid RunSpec class reference: {cls_ref!r}")
+    mod_name, qual = m.group("mod"), m.group("qual")
+    if any(seg.startswith("__") for seg in (*mod_name.split("."), *qual.split("."))):
+        raise IntegrityError(f"Dunder class reference not allowed in RunSpec: {cls_ref!r}")
+    try:
+        obj: Any = importlib.import_module(mod_name)
+        for part in qual.split("."):
+            obj = getattr(obj, part)
+    except (ImportError, AttributeError) as exc:
+        raise IntegrityError(f"Cannot resolve RunSpec class {cls_ref!r}: {exc}") from exc
+    if not isinstance(obj, type):
+        raise IntegrityError(f"RunSpec class ref {cls_ref!r} is not a type")
+    if expected == "enum":
+        if not issubclass(obj, Enum):
+            raise IntegrityError(f"RunSpec enum ref {cls_ref!r} is not an Enum subclass")
+        return obj
+    if not dataclasses.is_dataclass(obj) or obj in (File, Dir, ModelRef):
+        raise IntegrityError(f"RunSpec dataclass ref {cls_ref!r} is not a valid dataclass")
+    return obj
+
+
+def _contains_model_ref(val: Any) -> bool:
+    if isinstance(val, ModelRef):
+        return True
+    if isinstance(val, list | tuple):
+        return any(_contains_model_ref(x) for x in val)
+    if isinstance(val, Mapping):
+        return any(_contains_model_ref(v) for v in val.values())
+    if (
+        dataclasses.is_dataclass(val)
+        and not isinstance(val, type)
+        and not isinstance(val, File | Dir)
+    ):
+        return any(_contains_model_ref(getattr(val, f.name)) for f in dataclasses.fields(val))
+    return False
+
+
+def _spec_roundtrip_matches(orig: Any, decoded: Any) -> bool:
+    """Verify exact runtime type & value parity across RunSpec JSON encode -> decode."""
+    if type(orig) is not type(decoded):
+        return False
+    if isinstance(orig, File | Dir):
+        if orig.filename != decoded.filename:
+            return False
+        if orig.ref is not None and orig.ref != decoded.ref:
+            return False
+        return _spec_roundtrip_matches(orig.meta, decoded.meta)
+    if isinstance(orig, ModelRef):
+        return bool(orig.name == decoded.name)
+    if isinstance(orig, float):
+        return (not math.isnan(orig)) and (not math.isnan(decoded)) and orig == decoded
+    if isinstance(orig, Decimal):
+        return (not orig.is_nan()) and (not decoded.is_nan()) and orig == decoded
+    if isinstance(orig, list | tuple):
+        return len(orig) == len(decoded) and all(
+            _spec_roundtrip_matches(x, y) for x, y in zip(orig, decoded, strict=True)
+        )
+    if isinstance(orig, Mapping):
+        if len(orig) != len(decoded):
+            return False
+        for k, v in orig.items():
+            matched = False
+            for dk, dv in decoded.items():
+                if _values_equal_strict(k, dk):
+                    if not _spec_roundtrip_matches(v, dv):
+                        return False
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    if dataclasses.is_dataclass(orig) and not isinstance(orig, type):
+        return all(
+            _spec_roundtrip_matches(getattr(orig, f.name), getattr(decoded, f.name))
+            for f in dataclasses.fields(orig)
+        )
+    return bool(orig == decoded)
 
 
 def _values_equal_strict(a: Any, b: Any) -> bool:
@@ -327,6 +435,7 @@ def _encode_spec_value(
     if isinstance(val, Enum):
         return {
             _WIRE_TYPE_KEY: "enum",
+            "cls": _cls_ref(type(val)),
             "name": val.name,
             "value": _encode_spec_value(
                 val.value, cas_client, local_store=local_store, allow_handles=False
@@ -401,6 +510,7 @@ def _encode_spec_value(
         ]
         return {_WIRE_TYPE_KEY: "mapping", "entries": entries}
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        cls_ref = _cls_ref(type(val))
         all_fields = sorted(dataclasses.fields(val), key=lambda x: x.name)
         init_fields = [f for f in all_fields if f.init]
         non_init_fields = [f for f in all_fields if not f.init]
@@ -416,6 +526,7 @@ def _encode_spec_value(
                     )
         return {
             _WIRE_TYPE_KEY: "dataclass",
+            "cls": cls_ref,
             "fields": {
                 f.name: _encode_spec_value(
                     getattr(val, f.name),
@@ -513,31 +624,46 @@ def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any
         raise TypeError(f"Expected {inner!r}, got RunSpec Path")
 
     if wtype == "enum":
-        raw_name = node.get("name")
-        if not isinstance(raw_name, str) or not raw_name or "value" not in node:
+        raw_cls, raw_name = node.get("cls"), node.get("name")
+        if (
+            not isinstance(raw_cls, str)
+            or not isinstance(raw_name, str)
+            or not raw_name
+            or "value" not in node
+        ):
             raise IntegrityError(f"Malformed RunSpec enum object: {node!r}")
-        if isinstance(inner, type) and issubclass(inner, Enum):
-            member = inner.__members__.get(raw_name)
-            if member is None:
-                raise ValueError(f"{raw_name!r} is not a member of {inner.__name__}")
-            dec_val = _decode_spec_value(node["value"], type(member.value))
-            if not _values_equal_strict(dec_val, member.value):
-                raise ValueError(
-                    f"Enum {inner.__name__}.{raw_name} value mismatch: "
-                    f"expected {member.value!r}, got {dec_val!r}"
-                )
-            return member
-        if origin is Literal:
+        if inner in (Any, object):
+            enum_cls = _resolve_cls_ref(raw_cls, expected="enum")
+        elif isinstance(inner, type) and issubclass(inner, Enum):
+            if _cls_ref(inner) != raw_cls:
+                raise TypeError(f"Expected enum {_cls_ref(inner)!r}, got {raw_cls!r}")
+            enum_cls = inner
+        elif origin is Literal:
             for cand in get_args(inner):
-                if isinstance(cand, Enum) and cand.name == raw_name:
+                if (
+                    isinstance(cand, Enum)
+                    and _cls_ref(type(cand)) == raw_cls
+                    and cand.name == raw_name
+                ):
                     try:
                         dec_val = _decode_spec_value(node["value"], type(cand.value))
                     except (TypeError, ValueError):
                         continue
                     if _values_equal_strict(dec_val, cand.value):
                         return cand
-            raise ValueError(f"Enum {raw_name!r} not in {inner!r}")
-        raise TypeError(f"Expected {inner!r}, got RunSpec enum {raw_name!r}")
+            raise ValueError(f"Enum {raw_cls}.{raw_name} not in {inner!r}")
+        else:
+            raise TypeError(f"Expected {inner!r}, got RunSpec enum {raw_cls}.{raw_name}")
+        member = enum_cls.__members__.get(raw_name)
+        if member is None:
+            raise ValueError(f"{raw_name!r} is not a member of {enum_cls.__name__}")
+        dec_val = _decode_spec_value(node["value"], type(member.value))
+        if not _values_equal_strict(dec_val, member.value):
+            raise ValueError(
+                f"Enum {enum_cls.__name__}.{raw_name} value mismatch: "
+                f"expected {member.value!r}, got {dec_val!r}"
+            )
+        return member
 
     if wtype == "tuple":
         raw_items = node.get("items")
@@ -579,18 +705,28 @@ def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any
         return out
 
     if wtype == "dataclass":
-        raw_fields = node.get("fields")
-        if not isinstance(raw_fields, Mapping):
-            raise IntegrityError(
-                f"RunSpec dataclass fields must be mapping, got {type(raw_fields).__name__}"
-            )
-        if (
+        raw_cls, raw_fields = node.get("cls"), node.get("fields")
+        if not isinstance(raw_cls, str) or not isinstance(raw_fields, Mapping):
+            raise IntegrityError(f"Malformed RunSpec dataclass object: {node!r}")
+        if inner in (Any, object):
+            dc_cls = _resolve_cls_ref(raw_cls, expected="dataclass")
+        elif (
             isinstance(inner, type)
             and dataclasses.is_dataclass(inner)
             and inner not in (File, Dir, ModelRef)
         ):
-            return _decode_dc(inner, raw_fields, lambda t, x: _decode_spec_value(x, t), strict=True)
-        raise TypeError(f"Expected {inner!r}, got RunSpec dataclass")
+            if _cls_ref(inner) == raw_cls:
+                dc_cls = inner
+            elif inner.__subclasses__():
+                cand = _resolve_cls_ref(raw_cls, expected="dataclass")
+                if not issubclass(cand, inner):
+                    raise TypeError(f"Expected dataclass {_cls_ref(inner)!r}, got {raw_cls!r}")
+                dc_cls = cand
+            else:
+                raise TypeError(f"Expected dataclass {_cls_ref(inner)!r}, got {raw_cls!r}")
+        else:
+            raise TypeError(f"Expected {inner!r}, got RunSpec dataclass {raw_cls!r}")
+        return _decode_dc(dc_cls, raw_fields, lambda t, x: _decode_spec_value(x, t), strict=True)
 
     raise IntegrityError(f"Unknown RunSpec wire type: {wtype!r}")
 
@@ -1351,17 +1487,32 @@ class CloudRunPushExecutor:
         exec_name = ""
         t0 = time.monotonic()
         try:
+            hints = _safe_hints(target_obj.fn)
             spec_inputs: dict[str, Any] = {}
             spec_params: dict[str, Any] = {}
             for k, v in call_kwargs.items():
-                if _contains_handle(v):
-                    spec_inputs[k] = _encode_spec_value(
-                        v, self.cas_client, local_store=self.local_store, allow_handles=True
+                has_handle = _contains_handle(v)
+                encoded = _encode_spec_value(
+                    v, self.cas_client, local_store=self.local_store, allow_handles=has_handle
+                )
+                wire = json.loads(json.dumps(encoded))
+                decoded = _decode_spec_value(wire, hints.get(k, Any))
+                if not _spec_roundtrip_matches(v, decoded):
+                    raise IntegrityError(
+                        f"RunSpec round-trip type/value mismatch for parameter {k!r}: "
+                        f"original={v!r} ({type(v).__name__}), "
+                        f"decoded={decoded!r} ({type(decoded).__name__})"
                     )
+                if not has_handle and not _contains_model_ref(v):
+                    if canonicalize_param(decoded) != canonicalize_param(v):
+                        raise IntegrityError(
+                            f"RunSpec ActionKey canonicalization drift for parameter {k!r}: "
+                            f"{canonicalize_param(v)!r} != {canonicalize_param(decoded)!r}"
+                        )
+                if has_handle:
+                    spec_inputs[k] = encoded
                 else:
-                    spec_params[k] = _encode_spec_value(
-                        v, self.cas_client, local_store=self.local_store, allow_handles=False
-                    )
+                    spec_params[k] = encoded
 
             dirty_bundle_ref, dirty_deleted = (
                 pack_git_dirty_bundle(

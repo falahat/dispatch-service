@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+from .config import _validate_gcp_ident
 from .hashing import canonical_json, sha256_bytes, sha256_file
 from .io import check_manifest_relpath, walk_regular_files
 from .store import (
@@ -135,10 +136,15 @@ class GoogleCloudStorageTransport:
     def __init__(self, client: Any | None = None, *, project: str | None = None) -> None:
         gcs_mod: Any = importlib.import_module("google.cloud.storage")
         exc_mod: Any = importlib.import_module("google.api_core.exceptions")
+        valid_proj = _validate_gcp_ident("project", project) if project is not None else None
         self._client: Any = (
             client
             if client is not None
-            else (gcs_mod.Client(project=project) if project is not None else gcs_mod.Client())
+            else (
+                gcs_mod.Client(project=valid_proj)
+                if valid_proj is not None
+                else gcs_mod.Client()
+            )
         )
         self._not_found: type[Exception] = exc_mod.NotFound
         self._precond: type[Exception] = exc_mod.PreconditionFailed
@@ -190,15 +196,27 @@ class GcloudCliTransport:
     """Zero-dependency `gcloud storage` transport with Windows WSL fallback."""
 
     def __init__(
-        self, *, gcloud_prefix: Sequence[str] | None = None, uses_wsl: bool | None = None
+        self,
+        *,
+        gcloud_prefix: Sequence[str] | None = None,
+        uses_wsl: bool | None = None,
+        project: str | None = None,
     ) -> None:
         self._prefix = tuple(gcloud_prefix) if gcloud_prefix is not None else None
         self._uses_wsl = uses_wsl
+        self._project = _validate_gcp_ident("project", project) if project is not None else None
 
     def _cmd_base(self) -> tuple[tuple[str, ...], bool]:
         if self._prefix is None or self._uses_wsl is None:
             self._prefix, self._uses_wsl = resolve_gcloud_command()
         return self._prefix, self._uses_wsl
+
+    def _storage_cmd(self, subcmd: str) -> tuple[list[str], bool]:
+        prefix, uses_wsl = self._cmd_base()
+        cmd = [*prefix, "storage", subcmd]
+        if self._project is not None:
+            cmd.extend(["--project", self._project])
+        return cmd, uses_wsl
 
     def _uri(self, bucket: str, object_path: str) -> str:
         clean = object_path.lstrip("/")
@@ -207,9 +225,9 @@ class GcloudCliTransport:
         return f"gs://{bucket}/{clean}"
 
     def exists(self, bucket: str, object_path: str) -> bool:
-        prefix, _ = self._cmd_base()
+        cmd, _ = self._storage_cmd("ls")
         proc = subprocess.run(
-            [*prefix, "storage", "ls", "--", self._uri(bucket, object_path)],
+            [*cmd, "--", self._uri(bucket, object_path)],
             capture_output=True, text=True, check=False,
         )
         if proc.returncode == 0:
@@ -219,9 +237,9 @@ class GcloudCliTransport:
         raise RuntimeError(f"gcloud storage ls failed ({proc.returncode}): {proc.stderr.strip()}")
 
     def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
-        prefix, _ = self._cmd_base()
+        cmd, _ = self._storage_cmd("cat")
         proc = subprocess.run(
-            [*prefix, "storage", "cat", "--", self._uri(bucket, object_path)],
+            [*cmd, "--", self._uri(bucket, object_path)],
             capture_output=True, check=False,
         )
         if proc.returncode == 0:
@@ -242,9 +260,8 @@ class GcloudCliTransport:
     def upload_file(
         self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
     ) -> bool:
-        prefix, uses_wsl = self._cmd_base()
+        cmd, uses_wsl = self._storage_cmd("cp")
         local = _win_to_wsl_path(Path(src).resolve()) if uses_wsl else str(Path(src).resolve())
-        cmd = [*prefix, "storage", "cp"]
         if if_not_exists:
             cmd.append("--if-generation-match=0")
         cmd.extend(["--", local, self._uri(bucket, object_path)])
@@ -258,13 +275,13 @@ class GcloudCliTransport:
         )
 
     def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
-        prefix, uses_wsl = self._cmd_base()
+        cmd, uses_wsl = self._storage_cmd("cp")
         dest_p = Path(dest).resolve()
         dest_p.parent.mkdir(parents=True, exist_ok=True)
         local = _win_to_wsl_path(dest_p) if uses_wsl else str(dest_p)
         uri = self._uri(bucket, object_path)
         proc = subprocess.run(
-            [*prefix, "storage", "cp", "--", uri, local],
+            [*cmd, "--", uri, local],
             capture_output=True, text=True, check=False,
         )
         if proc.returncode == 0:
@@ -281,7 +298,7 @@ def default_gcs_transport(*, project: str | None = None) -> GcsTransport:
     try:
         return GoogleCloudStorageTransport(project=project)
     except ImportError:
-        return GcloudCliTransport()
+        return GcloudCliTransport(project=project)
 
 
 class GcsCasClient:

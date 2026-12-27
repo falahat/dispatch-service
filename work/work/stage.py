@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import tempfile
 import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -347,10 +348,30 @@ def _slot_key(prefix: str) -> str:
 
 
 def _persist_handle(
-    val: File[Any] | Dir[Any], store: Store, *, include_mt: bool = False
+    val: File[Any] | Dir[Any],
+    store: Store,
+    *,
+    include_mt: bool = False,
+    consume_src: bool = False,
+    ref_override: ArtifactRef | None = None,
 ) -> dict[str, Any]:
     is_file = isinstance(val, File)
-    ref = val.ref or (store.put_file(val.path) if is_file else store.put_dir(val.path))
+    if ref_override is not None:
+        ref = ref_override
+    elif val.ref is not None:
+        ref = val.ref
+    elif is_file:
+        ref = (
+            store.put_file(val.path, consume_src=True)
+            if consume_src
+            else store.put_file(val.path)
+        )
+    else:
+        ref = (
+            store.put_dir(val.path, consume_src=True)
+            if consume_src
+            else store.put_dir(val.path)
+        )
     desc: dict[str, Any] = {
         "address": ref.digest, "kind": "blob" if is_file else "manifest",
         "size": ref.size_bytes, "filename": val.filename,
@@ -952,17 +973,140 @@ def _coerce_value(tp: Any, raw: Any, *, strict: bool = False) -> Any:
     return raw
 
 
+def _owned_local_path(path: Path, owned_root: Path, *, allow_equal: bool) -> Path | None:
+    """Return resolved `path` iff it lies under `owned_root` with zero symlink hops."""
+    try:
+        if path.is_symlink():
+            return None
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved == owned_root:
+        if not allow_equal:
+            return None
+    elif not resolved.is_relative_to(owned_root):
+        return None
+    anc = Path(os.path.abspath(path))
+    while True:
+        if anc.is_symlink():
+            return None
+        try:
+            if os.path.samefile(anc, owned_root):
+                return resolved
+        except OSError:
+            return None
+        if anc.parent == anc:
+            return None
+        anc = anc.parent
+
+
+def has_unpersisted_handle_under(result: Any, root: Path) -> bool:
+    """Return True if any unpersisted (`ref is None`) handle in `result` overlaps `root`."""
+    if not root.exists():
+        return False
+    resolved_root = root.resolve()
+    abs_root = Path(os.path.abspath(root))
+    for _, h in extract_handles_with_paths(result):
+        if h.ref is not None or h._local_path is None:
+            continue
+        p = h._local_path
+        is_dir = isinstance(h, Dir)
+        try:
+            rp = p.resolve()
+            if rp.is_relative_to(resolved_root) or (is_dir and resolved_root.is_relative_to(rp)):
+                return True
+        except OSError:
+            pass
+        try:
+            ap = Path(os.path.abspath(p))
+            if ap.is_relative_to(abs_root) or (is_dir and abs_root.is_relative_to(ap)):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def serialize_stage_output(
-    result: Any, store: Store
+    result: Any,
+    store: Store,
+    *,
+    owned_output_dir: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     outputs: dict[str, dict[str, Any]] = {}
+    owned_root: Path | None = (
+        owned_output_dir.resolve()
+        if (owned_output_dir is not None and owned_output_dir.exists())
+        else None
+    )
+    consumable: set[tuple[Path, bool]] = set()
+    pre_owned: dict[tuple[Path, bool], tuple[Path, bool]] = {}
+    if owned_root is not None:
+        owned_entries: list[tuple[Path, bool]] = []
+        all_resolved: list[tuple[Path, bool]] = []
+        blocked_paths: set[Path] = set()
+        for _, h in extract_handles_with_paths(result):
+            if h.ref is not None or h._local_path is None:
+                continue
+            is_dir = isinstance(h, Dir)
+            abs_key = (Path(os.path.abspath(h._local_path)), is_dir)
+            owned_p = _owned_local_path(h._local_path, owned_root, allow_equal=is_dir)
+            if owned_p is not None:
+                pre_owned[abs_key] = (owned_p, is_dir)
+                owned_entries.append((owned_p, is_dir))
+                all_resolved.append((owned_p, is_dir))
+            else:
+                try:
+                    ext_p = h._local_path.resolve(strict=True)
+                except OSError:
+                    continue
+                all_resolved.append((ext_p, is_dir))
+                if ext_p == owned_root or ext_p.is_relative_to(owned_root):
+                    blocked_paths.add(ext_p)
+        unique_all = list(dict.fromkeys(all_resolved))
+        for rp, is_dir in dict.fromkeys(owned_entries):
+            if rp in blocked_paths:
+                continue
+            overlaps = any(
+                (other_p != rp or other_is_dir != is_dir)
+                and (rp.is_relative_to(other_p) or other_p.is_relative_to(rp))
+                for other_p, other_is_dir in unique_all
+            )
+            if not overlaps:
+                consumable.add((rp, is_dir))
+    persisted_cache: dict[tuple[Path, bool], ArtifactRef] = {}
 
     def _enc(prefix: str, val: Any) -> Any:
         if val is None:
             return {"__none__": True}
         if isinstance(val, (File, Dir)):
             slot = _slot_key(prefix)
-            outputs[slot] = _persist_handle(val, store, include_mt=True)
+            is_dir = isinstance(val, Dir)
+            cache_key: tuple[Path, bool] | None = None
+            can_consume = False
+            if owned_root is not None and val.ref is None and val._local_path is not None:
+                cache_key = pre_owned.get((Path(os.path.abspath(val._local_path)), is_dir))
+                if cache_key is not None:
+                    can_consume = cache_key in consumable
+            cached_ref = persisted_cache.get(cache_key) if cache_key is not None else None
+            desc = _persist_handle(
+                val,
+                store,
+                include_mt=True,
+                consume_src=can_consume and cached_ref is None,
+                ref_override=cached_ref,
+            )
+            if cache_key is not None and cached_ref is None:
+                persisted_cache[cache_key] = ArtifactRef(
+                    str(desc["address"]),
+                    int(desc["size"]),
+                    "manifest" if is_dir else "blob",
+                    str(desc.get("media_type", "application/octet-stream")),
+                    payload_bytes=(
+                        int(desc["payload_bytes"]) if "payload_bytes" in desc else None
+                    ),
+                    file_count=int(desc["file_count"]) if "file_count" in desc else None,
+                )
+            outputs[slot] = desc
             return {
                 "__slot__": slot, "filename": val.filename,
                 "meta": canonicalize_param(val.meta) if val.meta is not None else None,

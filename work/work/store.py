@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -97,10 +97,32 @@ def _unlink_force(path: Path) -> None:
     if not path.exists() and not path.is_symlink():
         return
     try:
+        path.unlink(missing_ok=True)
+        return
+    except PermissionError:
+        if path.is_symlink():
+            raise
+    try:
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
     except OSError:
         pass
     path.unlink(missing_ok=True)
+
+
+def _unlink_consumed(src_p: Path, target: Path) -> None:
+    """Unlink consumed regular `src_p` (skipping symlinks, multi-links, or `target`)."""
+    try:
+        st = src_p.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return
+    try:
+        if target.exists() and os.path.samefile(src_p, target):
+            return
+    except OSError:
+        pass
+    _unlink_force(src_p)
 
 
 def safe_link_or_copy(src: Path, dst: Path) -> bool:
@@ -179,6 +201,16 @@ def _write_atomic_bytes(target: Path, data: bytes) -> None:
         raise
 
 
+def _sha256_file_with_size(path: Path) -> tuple[str, int]:
+    """Compute `("sha256:<hex>", byte_size)` in a single streaming read pass."""
+    h, size = hashlib.sha256(), 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return "sha256:" + h.hexdigest(), size
+
+
 def _copy_verified(src: Path, dst: Path, expected_digest: str) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.export.{os.getpid()}.{uuid.uuid4().hex}")
@@ -224,8 +256,10 @@ def manifest_payload_stats(raw_manifest: bytes) -> tuple[int, int]:
 
 class Store(Protocol):
     def put_bytes(self, data: bytes, *, media_type: str = _OCTET) -> ArtifactRef: ...
-    def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef: ...
-    def put_dir(self, src: Path) -> ArtifactRef: ...
+    def put_file(
+        self, src: Path, *, media_type: str = _OCTET, consume_src: bool = False
+    ) -> ArtifactRef: ...
+    def put_dir(self, src: Path, *, consume_src: bool = False) -> ArtifactRef: ...
     def put_manifest(self, entries: Sequence[dict[str, Any]]) -> ArtifactRef: ...
     def has_blob(self, digest: str) -> bool: ...
     def blob_size(self, digest: str) -> int: ...
@@ -731,8 +765,6 @@ class LocalStore(_IndexedStoreMixin):
         total = sum(entry.size_bytes for entry in blobs)
         if total + self._reserved_bytes + incoming_bytes <= self.max_local_bytes:
             return total, False
-        with self._backing_lock:
-            pending = set(self._pending_mirror_counts)
         cur_tid = threading.get_ident()
         blocked_by_other_reader = False
         blobs.sort(
@@ -741,7 +773,7 @@ class LocalStore(_IndexedStoreMixin):
         for entry in blobs:
             if total + self._reserved_bytes + incoming_bytes <= self.max_local_bytes:
                 break
-            if entry.digest in protect_digests or entry.digest in pending:
+            if entry.digest in protect_digests or self._is_mirror_pending(entry.digest):
                 continue
             pin_map = self._reader_pins.get(entry.digest)
             if pin_map:
@@ -752,7 +784,7 @@ class LocalStore(_IndexedStoreMixin):
                 ):
                     blocked_by_other_reader = True
                 continue
-            if not self._is_verified_mirrored(entry):
+            if not self._is_verified_mirrored(entry) or self._is_mirror_pending(entry.digest):
                 continue
             try:
                 _unlink_force(entry.path)
@@ -823,10 +855,23 @@ class LocalStore(_IndexedStoreMixin):
                     self._reserved_bytes -= reserved_here
                     self._evict_cond.notify_all()
 
+    def _release_reader_pin(self, digest: str, tid: int) -> None:
+        with self._evict_cond:
+            cur_map = self._reader_pins.get(digest)
+            if cur_map is not None:
+                rem = cur_map.get(tid, 0) - 1
+                if rem <= 0:
+                    cur_map.pop(tid, None)
+                else:
+                    cur_map[tid] = rem
+                if not cur_map:
+                    self._reader_pins.pop(digest, None)
+            self._evict_cond.notify_all()
+
     @contextmanager
     def pin_blob(self, digest: str) -> Iterator[Path]:
-        """Refcount-pin `digest` so LRU eviction cannot unlink it while a reader is active."""
-        if not self._eviction_active:
+        """Refcount-pin `digest` so eviction cannot unlink it while a reader is active."""
+        if self.backing_dir is None:
             yield self._require_blob(digest)
             return
         tid = threading.get_ident()
@@ -836,17 +881,75 @@ class LocalStore(_IndexedStoreMixin):
         try:
             yield self._require_blob(digest)
         finally:
+            self._release_reader_pin(digest, tid)
+
+    def read_local_bytes_if_present(self, digest: str) -> bytes | None:
+        """Read & verify locally cached bytes for `digest` while pinned (never hydrates)."""
+        local = self.blob_path(digest)
+        data: bytes
+        if self.backing_dir is None:
+            try:
+                data = local.read_bytes()
+            except FileNotFoundError:
+                return None
+        else:
+            tid = threading.get_ident()
             with self._evict_cond:
-                cur_map = self._reader_pins.get(digest)
-                if cur_map is not None:
-                    rem = cur_map.get(tid, 0) - 1
-                    if rem <= 0:
-                        cur_map.pop(tid, None)
-                    else:
-                        cur_map[tid] = rem
-                    if not cur_map:
-                        self._reader_pins.pop(digest, None)
+                if not local.is_file():
+                    return None
+                tmap = self._reader_pins.setdefault(digest, {})
+                tmap[tid] = tmap.get(tid, 0) + 1
+            try:
+                try:
+                    data = local.read_bytes()
+                except FileNotFoundError:
+                    return None
+            finally:
+                self._release_reader_pin(digest, tid)
+        if sha256_bytes(data) != digest:
+            raise IntegrityError(f"Local CAS blob corrupted for {digest}")
+        return data
+
+    def release_mirrored_blobs(self, digests: Iterable[str]) -> int:
+        """Unlink local copies of `digests` verified-mirrored on `backing_dir`.
+
+        Never unlinks local-only blobs (`backing_dir is None`), un-mirrored blobs,
+        pending-mirror blobs, or reader-pinned blobs. Returns local bytes freed.
+        """
+        if self.backing_dir is None:
+            return 0
+        targets = set(digests)
+        if not targets:
+            return 0
+        freed = 0
+        with self._evict_cond:
+            for digest in targets:
+                local = self.blob_path(digest)
+                if self._reader_pins.get(digest) or self._is_mirror_pending(digest):
+                    continue
+                try:
+                    st = local.stat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                entry = _LocalBlobEntry(
+                    digest=digest,
+                    path=local,
+                    size_bytes=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                )
+                if not self._is_verified_mirrored(entry) or self._is_mirror_pending(digest):
+                    continue
+                try:
+                    _unlink_force(local)
+                except FileNotFoundError:
+                    continue
+                self._lru_access.pop(digest, None)
+                freed += entry.size_bytes
+            if freed > 0:
                 self._evict_cond.notify_all()
+        return freed
 
     def _enqueue_backing(self, fn: Callable[..., Any], *args: Any) -> None:
         """Run a backing-store write either inline or on the single-worker FIFO pool.
@@ -944,9 +1047,18 @@ class LocalStore(_IndexedStoreMixin):
                     _unlink_force(tmp)
         raise CasMissError(digest)
 
+    def _is_mirror_pending(self, digest: str) -> bool:
+        with self._backing_lock:
+            return digest in self._pending_mirror_counts
+
     def _inc_pending_mirror_locked(self, digest: str) -> None:
         with self._backing_lock:
             self._pending_mirror_counts[digest] = self._pending_mirror_counts.get(digest, 0) + 1
+
+    def _inc_pending_mirror(self, digest: str) -> None:
+        """Register an in-flight mirror under `_evict_cond -> _backing_lock` lock order."""
+        with self._evict_cond:
+            self._inc_pending_mirror_locked(digest)
 
     def _dec_pending_mirror_locked(self, digest: str) -> None:
         with self._backing_lock:
@@ -957,8 +1069,8 @@ class LocalStore(_IndexedStoreMixin):
                 self._pending_mirror_counts[digest] = rem
 
     def _dec_pending_mirror(self, digest: str) -> None:
-        self._dec_pending_mirror_locked(digest)
         with self._evict_cond:
+            self._dec_pending_mirror_locked(digest)
             self._evict_cond.notify_all()
 
     def _mirror_sync_once(self, digest: str, *, pre_registered: bool = False) -> None:
@@ -1000,7 +1112,7 @@ class LocalStore(_IndexedStoreMixin):
             self._mirror_sync_once(digest, pre_registered=pre_registered)
             return
         if not pre_registered:
-            self._inc_pending_mirror_locked(digest)
+            self._inc_pending_mirror(digest)
 
         def _mirror_and_release() -> None:
             try:
@@ -1032,21 +1144,77 @@ class LocalStore(_IndexedStoreMixin):
                 pass
         raise CasMissError(digest)
 
-    def _commit_blob(self, tmp: Path, target: Path, digest: str) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(tmp, 0o444)
+    def _verify_pinned_target(
+        self, digest: str, target: Path, pin_tid: int | None
+    ) -> bool | None:
+        """Verify `target` SHA-256, releasing optional `pin_tid` in `finally:`."""
         try:
-            os.rename(tmp, target) if os.name == "nt" else os.replace(tmp, target)
-        except (FileExistsError, PermissionError):
             for attempt in range(5):
                 try:
-                    if target.is_file() and sha256_file(target) == digest:
-                        return
+                    return sha256_file(target) == digest
+                except FileNotFoundError:
+                    return None
                 except PermissionError:
                     if attempt == 4:
                         raise
                     time.sleep(0.005 * (attempt + 1))
-            raise
+            return None
+        finally:
+            if pin_tid is not None:
+                self._release_reader_pin(digest, pin_tid)
+
+    def _verify_local_blob_digest(self, digest: str, target: Path) -> bool | None:
+        """Reader-pin `digest` and check `target` SHA-256 (`True`=ok, `False`=bad, `None`=gone)."""
+        pin_tid: int | None = None
+        if self.backing_dir is not None:
+            tid = threading.get_ident()
+            with self._evict_cond:
+                if not target.is_file():
+                    return None
+                tmap = self._reader_pins.setdefault(digest, {})
+                tmap[tid] = tmap.get(tid, 0) + 1
+                pin_tid = tid
+        elif not target.is_file():
+            return None
+        return self._verify_pinned_target(digest, target, pin_tid)
+
+    def _commit_blob(self, tmp: Path, target: Path, digest: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp, 0o444)
+        for attempt in range(3):
+            if self.backing_dir is None:
+                try:
+                    os.rename(tmp, target) if os.name == "nt" else os.replace(tmp, target)
+                    return
+                except (FileExistsError, PermissionError):
+                    verified = self._verify_local_blob_digest(digest, target)
+                    if verified is True:
+                        return
+                    if verified is False or attempt == 2:
+                        raise
+                    continue
+            tid = threading.get_ident()
+            pin_tid: int | None = None
+            caught: BaseException | None = None
+            with self._evict_cond:
+                try:
+                    os.rename(tmp, target) if os.name == "nt" else os.replace(tmp, target)
+                    return
+                except (FileExistsError, PermissionError) as exc:
+                    if target.is_file():
+                        tmap = self._reader_pins.setdefault(digest, {})
+                        tmap[tid] = tmap.get(tid, 0) + 1
+                        pin_tid = tid
+                        caught = exc
+                    elif attempt == 2:
+                        raise
+            if pin_tid is not None:
+                verified = self._verify_pinned_target(digest, target, pin_tid)
+                if verified is True:
+                    return
+                if verified is False or attempt == 2:
+                    assert caught is not None
+                    raise caught
 
     def _ensure_already_present_mirrored(self, digest: str) -> None:
         """Ensure an already-present blob is durable/queued on `backing_dir` before return."""
@@ -1095,7 +1263,7 @@ class LocalStore(_IndexedStoreMixin):
                     if self._backing_pool is not None:
                         self._mirror_blob_to_backing(target, digest)
                     elif self.backing_dir is not None:
-                        self._inc_pending_mirror_locked(digest)
+                        self._inc_pending_mirror(digest)
                         sync_pending = True
             if was_already_present:
                 self._ensure_already_present_mirrored(digest)
@@ -1103,53 +1271,104 @@ class LocalStore(_IndexedStoreMixin):
                 self._mirror_sync_once(digest, pre_registered=True)
         return ArtifactRef(digest, len(data), "blob", media_type)
 
-    def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef:
-        src_p = Path(src)
-        if self._eviction_active:
-            digest = sha256_file(src_p)
-            size = src_p.stat().st_size
-            target = self.blob_path(digest)
-            if target.is_file():
-                self._touch_lru(digest)
-                self._ensure_already_present_mirrored(digest)
-            else:
-                sync_pending = False
-                was_already_present = False
-                with self._reserve_local_capacity(
-                    size, protect_digests=frozenset({digest}), target_digest=digest
-                ) as already_present:
-                    was_already_present = already_present
-                    if already_present:
-                        if target.is_file():
-                            self._touch_lru(digest)
-                    else:
-                        if not target.is_file():
-                            tmp = self.blobs_dir / f".put.{os.getpid()}.{uuid.uuid4().hex}"
-                            h, copied = hashlib.sha256(), 0
-                            try:
-                                with src_p.open("rb") as rfh, tmp.open("wb") as wfh:
-                                    for chunk in iter(lambda: rfh.read(1 << 20), b""):
-                                        h.update(chunk)
-                                        wfh.write(chunk)
-                                        copied += len(chunk)
-                                digest = "sha256:" + h.hexdigest()
-                                size = copied
-                                target = self.blob_path(digest)
-                                if not target.is_file():
-                                    self._commit_blob(tmp, target, digest)
-                            finally:
-                                _unlink_force(tmp)
-                        self._touch_lru(digest)
-                        if self._backing_pool is not None:
-                            self._mirror_blob_to_backing(target, digest)
-                        elif self.backing_dir is not None:
-                            self._inc_pending_mirror_locked(digest)
-                            sync_pending = True
-                if was_already_present:
-                    self._ensure_already_present_mirrored(digest)
-                elif sync_pending:
-                    self._mirror_sync_once(digest, pre_registered=True)
-            return ArtifactRef(digest, size, "blob", media_type)
+    def _can_consume_same_fs(self, src_p: Path) -> bool:
+        """Return True iff `src_p` is a single-link regular file on the same device as blobs_dir."""
+        try:
+            st_src = src_p.lstat()
+            st_blobs = self.blobs_dir.stat()
+        except OSError:
+            return False
+        return (
+            stat.S_ISREG(st_src.st_mode)
+            and st_src.st_nlink == 1
+            and st_src.st_dev == st_blobs.st_dev
+        )
+
+    def _try_commit_consumed(
+        self, src_p: Path, target: Path, digest: str, expected_size: int
+    ) -> bool:
+        """Zero-copy rename `src_p` into `target` (`0o444`); return False for copy fallback."""
+        try:
+            st_src = src_p.lstat()
+            st_blobs = self.blobs_dir.stat()
+        except OSError:
+            return False
+        if (
+            not stat.S_ISREG(st_src.st_mode)
+            or st_src.st_nlink != 1
+            or st_src.st_dev != st_blobs.st_dev
+            or st_src.st_size != expected_size
+        ):
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        orig_mode = stat.S_IMODE(st_src.st_mode)
+        try:
+            os.chmod(src_p, 0o444)
+        except PermissionError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return False
+            raise
+        consumed = False
+        try:
+            if self.backing_dir is None:
+                try:
+                    os.rename(src_p, target) if os.name == "nt" else os.replace(src_p, target)
+                    consumed = True
+                    return True
+                except (FileExistsError, PermissionError) as exc:
+                    caught_local: BaseException = exc
+                except OSError as exc:
+                    if exc.errno in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        return False
+                    raise
+                verified = self._verify_local_blob_digest(digest, target)
+                if verified is True:
+                    _unlink_consumed(src_p, target)
+                    consumed = True
+                    return True
+                if verified is None:
+                    return False
+                raise caught_local
+
+            tid = threading.get_ident()
+            pin_tid: int | None = None
+            caught: BaseException | None = None
+            with self._evict_cond:
+                try:
+                    os.rename(src_p, target) if os.name == "nt" else os.replace(src_p, target)
+                    consumed = True
+                    return True
+                except (FileExistsError, PermissionError) as exc:
+                    if not target.is_file():
+                        return False
+                    tmap = self._reader_pins.setdefault(digest, {})
+                    tmap[tid] = tmap.get(tid, 0) + 1
+                    pin_tid = tid
+                    caught = exc
+                except OSError as exc:
+                    if exc.errno in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        return False
+                    raise
+            verified = self._verify_pinned_target(digest, target, pin_tid)
+            if verified is True:
+                _unlink_consumed(src_p, target)
+                consumed = True
+                return True
+            if verified is None:
+                return False
+            assert caught is not None
+            raise caught
+        finally:
+            if not consumed:
+                try:
+                    os.chmod(src_p, orig_mode)
+                except OSError:
+                    pass
+
+    def _copy_file_to_blob(self, src_p: Path) -> tuple[str, int, Path]:
+        """Stream-copy `src_p` into a temp file under `blobs_dir` and commit atomically."""
         tmp = self.blobs_dir / f".put.{os.getpid()}.{uuid.uuid4().hex}"
         h, size = hashlib.sha256(), 0
         try:
@@ -1164,14 +1383,89 @@ class LocalStore(_IndexedStoreMixin):
                 self._commit_blob(tmp, target, digest)
         finally:
             _unlink_force(tmp)
+        return digest, size, target
+
+    def put_file(
+        self, src: Path, *, media_type: str = _OCTET, consume_src: bool = False
+    ) -> ArtifactRef:
+        src_p = Path(src)
+        if self._eviction_active:
+            digest, size = _sha256_file_with_size(src_p)
+            target = self.blob_path(digest)
+            if target.is_file():
+                self._touch_lru(digest)
+                self._ensure_already_present_mirrored(digest)
+                if consume_src:
+                    _unlink_consumed(src_p, target)
+            else:
+                sync_pending = False
+                was_already_present = False
+                unlink_src_after = False
+                with self._reserve_local_capacity(
+                    size, protect_digests=frozenset({digest}), target_digest=digest
+                ) as already_present:
+                    was_already_present = already_present
+                    if already_present:
+                        if target.is_file():
+                            self._touch_lru(digest)
+                    else:
+                        if not target.is_file():
+                            committed = consume_src and self._try_commit_consumed(
+                                src_p, target, digest, size
+                            )
+                            if not committed:
+                                digest, size, target = self._copy_file_to_blob(src_p)
+                                unlink_src_after = consume_src
+                        else:
+                            unlink_src_after = consume_src
+                        self._touch_lru(digest)
+                        if self._backing_pool is not None:
+                            self._mirror_blob_to_backing(target, digest)
+                        elif self.backing_dir is not None:
+                            self._inc_pending_mirror(digest)
+                            sync_pending = True
+                if was_already_present:
+                    self._ensure_already_present_mirrored(digest)
+                    if consume_src:
+                        _unlink_consumed(src_p, target)
+                elif sync_pending:
+                    self._mirror_sync_once(digest, pre_registered=True)
+                if unlink_src_after:
+                    _unlink_consumed(src_p, target)
+            return ArtifactRef(digest, size, "blob", media_type)
+
+        if consume_src and self._can_consume_same_fs(src_p):
+            digest, size = _sha256_file_with_size(src_p)
+            target = self.blob_path(digest)
+            if target.is_file():
+                self._ensure_already_present_mirrored(digest)
+                _unlink_consumed(src_p, target)
+                return ArtifactRef(digest, size, "blob", media_type)
+            if self._try_commit_consumed(src_p, target, digest, size):
+                self._mirror_blob_to_backing(target, digest)
+                return ArtifactRef(digest, size, "blob", media_type)
+
+        digest, size, target = self._copy_file_to_blob(src_p)
         self._mirror_blob_to_backing(target, digest)
+        if consume_src:
+            _unlink_consumed(src_p, target)
         return ArtifactRef(digest, size, "blob", media_type)
 
-    def put_dir(self, src: Path) -> ArtifactRef:
+    def put_dir(self, src: Path, *, consume_src: bool = False) -> ArtifactRef:
         if not Path(src).is_dir():
             raise NotADirectoryError(f"put_dir requires a directory: {src}")
         return self.put_manifest([
-            {"path": rel, "address": (r := self.put_file(fp)).digest, "size": r.size_bytes}
+            {
+                "path": rel,
+                "address": (
+                    r := (
+                        self.put_file(fp, consume_src=True)
+                        if consume_src
+                        else self.put_file(fp)
+                    )
+                ).digest,
+                "size": r.size_bytes,
+            }
             for rel, fp in walk_regular_files(Path(src))
         ])
 

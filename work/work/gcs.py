@@ -472,7 +472,7 @@ class GcsCasClient:
 
                 def _fetch_and_store(idx: int, child_ref: ArtifactRef) -> None:
                     dl = self.download_blob(child_ref, staging / f"blob_{idx}")
-                    put_ref = local_store.put_file(dl)
+                    put_ref = local_store.put_file(dl, consume_src=True)
                     if put_ref.digest != child_ref.digest:
                         raise IntegrityError(
                             f"Hydrated blob digest mismatch: expected {child_ref.digest}, "
@@ -517,7 +517,7 @@ class GcsCasClient:
             staging = Path(tempfile.mkdtemp(prefix=".gcs_hyd_", dir=local_store.blobs_dir))
             try:
                 dl = self.download_blob(ref, staging / "blob")
-                put_ref = local_store.put_file(dl, media_type=ref.media_type)
+                put_ref = local_store.put_file(dl, media_type=ref.media_type, consume_src=True)
                 if put_ref.digest != ref.digest:
                     raise IntegrityError(
                         f"Hydrated blob digest mismatch: expected {ref.digest}, "

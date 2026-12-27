@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import json
 import math
 import os
 import pdb
@@ -41,16 +42,18 @@ from .stage import (
     Stage,
     compute_handle_stats_map,
     compute_output_stats,
+    extract_handles_with_paths,
     extract_input_meta,
     extract_output_meta,
     extract_stage_inputs,
+    has_unpersisted_handle_under,
     materialize_stage_inputs,
     reconstruct_stage_output,
     serialize_stage_output,
     transform_models_in_args,
     use_output_dir,
 )
-from .store import LocalStore, Store, safe_rmtree
+from .store import LocalStore, Store, _validate_manifest, safe_rmtree
 from .types import (
     ActionRecord,
     ArtifactRef,
@@ -795,11 +798,19 @@ def validate_clean_env(
 class _DigestOnlyStore:
     """Stateless hashing adapter reusing `extract_stage_inputs` without disk copies."""
 
-    def put_file(self, src: Path, *, media_type: str = "application/octet-stream") -> ArtifactRef:
+    def put_file(
+        self,
+        src: Path,
+        *,
+        media_type: str = "application/octet-stream",
+        consume_src: bool = False,
+    ) -> ArtifactRef:
+        del consume_src
         p = Path(src)
         return ArtifactRef(sha256_file(p), p.stat().st_size, "blob", media_type)
 
-    def put_dir(self, src: Path) -> ArtifactRef:
+    def put_dir(self, src: Path, *, consume_src: bool = False) -> ArtifactRef:
+        del consume_src
         return ArtifactRef(
             hash_manifest_dir(Path(src)), 0, "manifest", "application/vnd.dispatch.manifest+json"
         )
@@ -1003,6 +1014,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         run_id_prefix: str | None = None,
         git_sha: str | None = None,
         cost_usd_per_hour: Decimal = _ZERO,
+        release_backed_inputs: bool = False,
         stderr: TextIO | None = None,
     ) -> None:
         if clean and dirty is True:
@@ -1029,6 +1041,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.run_id_prefix = run_id_prefix
         self.git_sha = git_sha
         self.cost_usd_per_hour = cost_usd_per_hour
+        self.release_backed_inputs = release_backed_inputs
         self.gpu_lock_path: Path = (
             Path(gpu_lock_path)
             if gpu_lock_path is not None
@@ -1121,6 +1134,33 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             head_sha=head_sha, project_roots=self.project_roots, models_root=self.models_root,
             digest_only=digest_only,
         )
+
+    def _expand_local_manifest_digests(self, manifest_digest: str) -> set[str]:
+        raw = self.store.read_local_bytes_if_present(manifest_digest)
+        if raw is None:
+            return set()
+        entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+        return {str(item["address"]) for item in entries}
+
+    def _collect_local_input_digests(
+        self, cas_inputs: Mapping[str, Mapping[str, Any]], *, exclude_from: Any
+    ) -> set[str]:
+        digests: set[str] = set()
+        for desc in cas_inputs.values():
+            addr = desc.get("address")
+            if not isinstance(addr, str):
+                continue
+            digests.add(addr)
+            if desc.get("kind") == "manifest":
+                digests.update(self._expand_local_manifest_digests(addr))
+        protected: set[str] = set()
+        for _, h in extract_handles_with_paths(exclude_from):
+            if h.ref is None:
+                continue
+            protected.add(h.ref.digest)
+            if h.ref.kind == "manifest":
+                protected.update(self._expand_local_manifest_digests(h.ref.digest))
+        return digests - protected
 
     def _check_hit(self, prep: _PreparedCall) -> ActionRecord | None:
         rec = self.store.ac_get(prep.action_key, dirty=self.dirty)
@@ -1251,7 +1291,21 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             gpu_model, driver_ver = probe_local_gpu_info()
             with self._state_lock:
                 self.run_count_by_op[stage.op] = self.run_count_by_op.get(stage.op, 0) + 1
-            outputs, meta = serialize_stage_output(raw, self.store)
+            inputs_dir = work_dir / "inputs"
+            outputs_dir = work_dir / "outputs"
+            if not has_unpersisted_handle_under(raw, inputs_dir):
+                safe_rmtree(inputs_dir)
+                if (
+                    self.release_backed_inputs
+                    and self.store.backing_dir is not None
+                    and not has_unpersisted_handle_under(raw, self.store.blobs_dir)
+                ):
+                    self.store.release_mirrored_blobs(
+                        self._collect_local_input_digests(prep.cas_inputs, exclude_from=raw)
+                    )
+            outputs, meta = serialize_stage_output(
+                raw, self.store, owned_output_dir=outputs_dir
+            )
             val: R = reconstruct_stage_output(stage.return_type, outputs, meta, store=self.store)
             out_meta = extract_output_meta(val)
             out_stats = compute_output_stats(val, reader=self.store)

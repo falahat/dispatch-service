@@ -1253,6 +1253,7 @@ def execute_run_spec(
                 run_id_prefix=spec.run_id,
                 git_sha=spec.git_sha or None,
                 cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
+                release_backed_inputs=True,
                 stderr=stderr or sys.stderr,
             )
             with use_executor(ex):

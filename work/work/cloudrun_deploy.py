@@ -519,10 +519,12 @@ def build_cloudrun_job_spec(
             )
 
     image = resolve_pinned_image_ref(platform, env_lock, env_name=env_name)
+    max_local_cas_gb = max(1, (target.scratch_gb * 3) // 4)
     env_vars: dict[str, str] = {
         "MODELS_ROOT": DEFAULT_CONTAINER_MODELS_ROOT,
         "WORK_ROOT": "/scratch/work",
         "CAS_CACHE_DIR": DEFAULT_CONTAINER_CAS_DIR,
+        "WORK_MAX_LOCAL_CAS_GB": str(max_local_cas_gb),
         "WORK_BACKING_CAS_DIR": target.gcs_cas_mount,
         "WORK_BACKING_GCS_BUCKET": target.bucket,
         "WORK_BACKING_GCS_PREFIX": target.cas_prefix,

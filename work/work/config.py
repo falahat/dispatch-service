@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 import time
@@ -139,6 +140,8 @@ class CloudRunTargetSpec:
     cost_usd_per_hour: Decimal = Decimal("0.00")
     max_timeout_s: int = 10800
     gcs_cas_mount: str = "/gcs/cas"
+    gcs_bandwidth_mb_s: float | None = None
+    cold_start_s: float | None = None
 
     def __post_init__(self) -> None:
         if not _TARGET_NAME_RE.match(self.name) or self.name in ("auto", "local"):
@@ -190,6 +193,29 @@ class CloudRunTargetSpec:
             raise ValueError(f"Negative cost_usd_per_hour in CloudRunTargetSpec: {self}")
         if self.max_timeout_s < 60:
             raise ValueError(f"max_timeout_s must be >= 60, got {self.max_timeout_s}")
+        if self.gcs_bandwidth_mb_s is not None:
+            if (
+                isinstance(self.gcs_bandwidth_mb_s, bool)
+                or not isinstance(self.gcs_bandwidth_mb_s, int | float)
+                or not math.isfinite(float(self.gcs_bandwidth_mb_s))
+                or float(self.gcs_bandwidth_mb_s) <= 0.0
+            ):
+                raise ValueError(
+                    "gcs_bandwidth_mb_s must be a finite number > 0 or None, "
+                    f"got {self.gcs_bandwidth_mb_s!r}"
+                )
+            object.__setattr__(self, "gcs_bandwidth_mb_s", float(self.gcs_bandwidth_mb_s))
+        if self.cold_start_s is not None:
+            if (
+                isinstance(self.cold_start_s, bool)
+                or not isinstance(self.cold_start_s, int | float)
+                or not math.isfinite(float(self.cold_start_s))
+                or float(self.cold_start_s) < 0.0
+            ):
+                raise ValueError(
+                    f"cold_start_s must be a finite number >= 0 or None, got {self.cold_start_s!r}"
+                )
+            object.__setattr__(self, "cold_start_s", float(self.cold_start_s))
 
 
 @dataclass(frozen=True)
@@ -331,6 +357,20 @@ def load_platform_config(path: Path) -> PlatformConfig:
             raise ValueError(
                 f"[targets.{name}] weights_prefix must be a string, got {raw_weights!r}"
             )
+        raw_gcs_bw = t.get("gcs_bandwidth_mb_s")
+        if raw_gcs_bw is not None and (
+            isinstance(raw_gcs_bw, bool) or not isinstance(raw_gcs_bw, int | float)
+        ):
+            raise ValueError(
+                f"[targets.{name}] gcs_bandwidth_mb_s must be a number, got {raw_gcs_bw!r}"
+            )
+        raw_cold_s = t.get("cold_start_s")
+        if raw_cold_s is not None and (
+            isinstance(raw_cold_s, bool) or not isinstance(raw_cold_s, int | float)
+        ):
+            raise ValueError(
+                f"[targets.{name}] cold_start_s must be a number, got {raw_cold_s!r}"
+            )
         targets[name] = CloudRunTargetSpec(
             name=name,
             kind="cloudrun",
@@ -350,6 +390,8 @@ def load_platform_config(path: Path) -> PlatformConfig:
             cost_usd_per_hour=Decimal(str(t.get("cost_usd_per_hour", "0.00"))),
             max_timeout_s=int(t.get("max_timeout_s", 10800)),
             gcs_cas_mount=str(t.get("gcs_cas_mount", "/gcs/cas")),
+            gcs_bandwidth_mb_s=float(raw_gcs_bw) if raw_gcs_bw is not None else None,
+            cold_start_s=float(raw_cold_s) if raw_cold_s is not None else None,
         )
     raw_policy = proj.get("default_policy", "cheapest")
     if not isinstance(raw_policy, str) or raw_policy not in ("cheapest", "fastest"):

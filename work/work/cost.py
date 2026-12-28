@@ -5,13 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from math import isfinite
+from statistics import median
+from typing import Literal, Protocol
 
-from .types import ActionRecord
+from .types import ActionRecord, ContainerIoStats
 
 CostAction = Literal["fetch", "recompute", "upload", "skip", "stay", "move"]
 _ZERO = Decimal("0.00")
 _GB = Decimal("1000000000")
+DEFAULT_CONTAINER_IO_MB_S = 60.0
+_MIN_IO_TELEMETRY_SAMPLES = 2
+_MIN_IO_BYTES_FOR_RATE = 10 * 1024 * 1024  # Ignore tiny blobs dominated by per-request latency.
 
 
 @dataclass(frozen=True)
@@ -236,3 +241,157 @@ def decide_stay_vs_move(
     ):
         return CostDecision("move", move_s, compute_here_s, move_usd, compute_here_usd, reason)
     return CostDecision("stay", compute_here_s, move_s, compute_here_usd, move_usd, reason)
+
+
+class ContainerIoReader(Protocol):
+    """Minimal read-only telemetry lookup interface for per-target container I/O calibration."""
+
+    def query_container_io(
+        self, *, runner_node: str | None = None, limit: int = 32
+    ) -> list[ContainerIoStats]: ...
+
+
+@dataclass(frozen=True)
+class ContainerIoProfile:
+    """Per-target container GCS hydration/mirror throughput (MB/s) and boot cold-start (s)."""
+
+    read_mb_s: float = DEFAULT_CONTAINER_IO_MB_S
+    write_mb_s: float = DEFAULT_CONTAINER_IO_MB_S
+    cold_start_s: float = 0.0
+    n_samples: int = 0
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.read_mb_s) or self.read_mb_s <= 0.0:
+            raise ValueError(f"read_mb_s must be finite > 0, got {self.read_mb_s!r}")
+        if not isfinite(self.write_mb_s) or self.write_mb_s <= 0.0:
+            raise ValueError(f"write_mb_s must be finite > 0, got {self.write_mb_s!r}")
+        if not isfinite(self.cold_start_s) or self.cold_start_s < 0.0:
+            raise ValueError(f"cold_start_s must be finite >= 0, got {self.cold_start_s!r}")
+        if isinstance(self.n_samples, bool) or self.n_samples < 0:
+            raise ValueError(f"n_samples must be >= 0, got {self.n_samples!r}")
+
+
+@dataclass(frozen=True)
+class ContainerOverheadEstimate:
+    """Honest container-boundary cold-start, GCS hydration, and un-overlapped mirror cost."""
+
+    cold_start_s: float
+    hydrate_bytes: int
+    hydrate_s: float
+    mirror_bytes: int
+    unoverlapped_mirror_s: float
+    total_overhead_s: float
+    overhead_usd: Decimal
+
+
+def resolve_container_io_profile(
+    store: ContainerIoReader | None,
+    *,
+    runner_node: str,
+    configured_bandwidth_mb_s: float | None = None,
+    configured_cold_start_s: float | None = None,
+) -> ContainerIoProfile:
+    """Resolve per-target GCS NIC throughput & cold start from telemetry, config, or defaults.
+
+    Never fabricates a static `cold_start_s` when neither declared in `platform.toml` nor
+    observed in durable container telemetry. Uses `DEFAULT_CONTAINER_IO_MB_S` (60 MB/s) for
+    same-bucket container-to-GCS I/O until >= 2 large-transfer observations calibrate the link.
+    """
+    read_mb_s = (
+        float(configured_bandwidth_mb_s)
+        if configured_bandwidth_mb_s is not None
+        else DEFAULT_CONTAINER_IO_MB_S
+    )
+    write_mb_s = read_mb_s
+    cold_start_s = float(configured_cold_start_s) if configured_cold_start_s is not None else 0.0
+    if store is None:
+        return ContainerIoProfile(read_mb_s, write_mb_s, cold_start_s, n_samples=0)
+
+    rows = store.query_container_io(runner_node=runner_node, limit=32)
+    if not rows:
+        return ContainerIoProfile(read_mb_s, write_mb_s, cold_start_s, n_samples=0)
+
+    read_rates = [
+        (r.hydrated_bytes / 1e6) / r.hydrate_s
+        for r in rows
+        if r.hydrated_bytes >= _MIN_IO_BYTES_FOR_RATE and r.hydrate_s > 0.0
+    ]
+    write_rates = [
+        (r.mirrored_bytes / 1e6) / r.mirror_s
+        for r in rows
+        if r.mirrored_bytes >= _MIN_IO_BYTES_FOR_RATE and r.mirror_s > 0.0
+    ]
+    cold_obs = [r.cold_start_s for r in rows if r.cold_start_s > 0.0]
+
+    if configured_bandwidth_mb_s is None:
+        if len(read_rates) >= _MIN_IO_TELEMETRY_SAMPLES:
+            read_mb_s = max(1.0, float(median(read_rates)))
+        if len(write_rates) >= _MIN_IO_TELEMETRY_SAMPLES:
+            write_mb_s = max(1.0, float(median(write_rates)))
+        elif len(read_rates) >= _MIN_IO_TELEMETRY_SAMPLES:
+            write_mb_s = read_mb_s
+    if configured_cold_start_s is None and len(cold_obs) >= _MIN_IO_TELEMETRY_SAMPLES:
+        cold_start_s = max(0.0, float(median(cold_obs)))
+    return ContainerIoProfile(
+        read_mb_s=round(read_mb_s, 3),
+        write_mb_s=round(write_mb_s, 3),
+        cold_start_s=round(cold_start_s, 3),
+        n_samples=len(rows),
+    )
+
+
+def estimate_container_overhead(
+    *,
+    hydrate_bytes: int,
+    stage_compute_s: Sequence[float],
+    stage_output_bytes: Sequence[int],
+    cost_usd_per_hour: Decimal,
+    profile: ContainerIoProfile,
+) -> ContainerOverheadEstimate:
+    """Compute container cold-start, GCS hydration, and async-overlapped mirror flush overhead.
+
+    Each stage's async GCS mirror overlaps concurrently with subsequent stages' compute inside
+    the same container; only the un-overlapped backlog blocks container exit. All container
+    overhead wall seconds are billed at `cost_usd_per_hour`.
+    """
+    if len(stage_compute_s) != len(stage_output_bytes):
+        raise ValueError(
+            "stage_compute_s and stage_output_bytes must have identical length "
+            f"({len(stage_compute_s)} != {len(stage_output_bytes)})"
+        )
+    if hydrate_bytes < 0:
+        raise ValueError(f"hydrate_bytes must be >= 0, got {hydrate_bytes}")
+    if cost_usd_per_hour.is_nan() or cost_usd_per_hour.is_infinite() or cost_usd_per_hour < _ZERO:
+        raise ValueError(f"cost_usd_per_hour must be finite >= 0, got {cost_usd_per_hour!r}")
+
+    read_bps = profile.read_mb_s * 1e6
+    write_bps = profile.write_mb_s * 1e6
+    hydrate_s = hydrate_bytes / read_bps if hydrate_bytes > 0 else 0.0
+
+    backlog_s = 0.0
+    total_mirror_bytes = 0
+    for comp_s, out_b in zip(stage_compute_s, stage_output_bytes, strict=True):
+        if out_b < 0:
+            raise ValueError(f"stage_output_bytes entry must be >= 0, got {out_b}")
+        if not isfinite(comp_s) or comp_s < 0.0:
+            raise ValueError(f"stage_compute_s entry must be finite >= 0, got {comp_s!r}")
+        backlog_s = max(0.0, backlog_s - comp_s)
+        if out_b > 0:
+            total_mirror_bytes += out_b
+            backlog_s += out_b / write_bps
+
+    total_s = profile.cold_start_s + hydrate_s + backlog_s
+    overhead_usd = (
+        cost_usd_per_hour * Decimal(str(total_s)) / Decimal(3600)
+        if cost_usd_per_hour > _ZERO and total_s > 0.0
+        else _ZERO
+    )
+    return ContainerOverheadEstimate(
+        cold_start_s=profile.cold_start_s,
+        hydrate_bytes=hydrate_bytes,
+        hydrate_s=hydrate_s,
+        mirror_bytes=total_mirror_bytes,
+        unoverlapped_mirror_s=backlog_s,
+        total_overhead_s=total_s,
+        overhead_usd=overhead_usd,
+    )

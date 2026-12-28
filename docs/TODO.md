@@ -54,10 +54,14 @@ Each contract change below bumps the contract version and cites its rows in
 - Declare a CPU-only Cloud Run target (`vram_mb = 0`) sharing the same regional bucket
   (e.g. `pose-bw-c1`) with `cloudrun-blackwell` so `gpu="none"` stages (such as
   `room_sfm_ba` CPU `pycolmap`) run off-GPU with free same-region GCS handoff once
-  split out of GPU stages.
+  split out of GPU stages. The unified workflow DAG optimizer (`work.graph_plan`) now
+  automatically coalesces contiguous same-target Cloud Run stages into one container
+  (`RunSpec.steps`) when hydration/cold-start overhead outweighs splitting, and splits
+  long CPU stages onto `cloudrun-cpu` when compute savings exceed container overhead.
 
-### Empirical peak-VRAM & duration calibration on production workloads (tracked for later)
-- Validate and calibrate empirical peak-VRAM / duration predictions and static stage
+### Empirical peak-VRAM, duration & container I/O calibration on production workloads (tracked for later)
+- Validate and calibrate empirical peak-VRAM / duration predictions (`stage_runs`),
+  per-target GCS NIC throughput / cold-start latency (`container_io`), and static stage
   `min_vram_mb` floors against real production telemetry in `telemetry/runs/` (e.g.
   high-view-count inputs such as 642-view `da3_window=64` peaking at `23.68 GiB`) as
   cold-run history accumulates.

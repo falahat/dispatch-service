@@ -21,7 +21,7 @@ from .cloudrun_deploy import (
     GcloudRunDeployTransport,
     reconcile_cloudrun_job,
 )
-from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
+from .config import CloudRunTargetSpec, EnvLock, EnvSpec, PlatformConfig
 from .executor import TargetSpec, compute_cost_usd, quantize_usd, select_target
 from .gcs import GcsCasClient, resolve_gcloud_command, validate_run_id
 from .models import ModelLockEntry
@@ -43,6 +43,7 @@ from .store import LocalStore, Store
 from .types import (
     BudgetExceededError,
     CacheHit,
+    ContainerIoStats,
     IntegrityError,
     NoQualifiedTargetError,
     Provenance,
@@ -52,11 +53,14 @@ from .types import (
     validate_filename,
 )
 from .wire import (
+    SUBGRAPH_TARGET_REF,
     GcsReadMaterializer,
     OutputArtifact,
     PullSpec,
     RunResult,
     RunSpec,
+    StepRefLookup,
+    SubgraphStepSpec,
     build_run_manifest_record,
     encode_call_kwargs,
     enrich_output_artifact,
@@ -72,6 +76,8 @@ __all__ = [
     "CloudRunRunOutcome",
     "ExecutionStatus",
     "GcloudRunJobTransport",
+    "SubgraphStepInput",
+    "parse_telemetry_container_io",
     "parse_telemetry_run",
     "sync_telemetry_from_target",
 ]
@@ -208,6 +214,16 @@ class GcloudRunJobTransport:
 
 
 @dataclass(frozen=True)
+class SubgraphStepInput:
+    """Client-side descriptor of one stage inside a coalesced Cloud Run subgraph batch."""
+
+    step_id: str
+    stage: Stage[Any, Any]
+    bound_args: Mapping[str, Any]
+    return_output: bool = True
+
+
+@dataclass(frozen=True)
 class CloudRunRunOutcome:
     run_id: str
     target_name: str
@@ -296,6 +312,20 @@ def parse_telemetry_run(
     return tuple(records)
 
 
+def parse_telemetry_container_io(
+    raw: Any, *, expected_run_id: str | None = None
+) -> ContainerIoStats | None:
+    """Parse optional `container_io` from a durable `work_telemetry_run/v0` payload."""
+    if not isinstance(raw, Mapping) or "container_io" not in raw or raw["container_io"] is None:
+        return None
+    stats = ContainerIoStats.from_dict(raw["container_io"])
+    if expected_run_id is not None and stats.run_id != expected_run_id:
+        raise IntegrityError(
+            f"ContainerIoStats.run_id {stats.run_id!r} != telemetry run_id {expected_run_id!r}"
+        )
+    return stats
+
+
 def sync_telemetry_from_target(cas_client: GcsCasClient, store: Store) -> int:
     """Download & ingest unseen durable GCS telemetry runs into `store` (fail-loud on corrupt)."""
     known = store.known_stage_run_ids()
@@ -308,6 +338,8 @@ def sync_telemetry_from_target(cas_client: GcsCasClient, store: Store) -> int:
             continue
         records = parse_telemetry_run(raw, expected_run_id=rid)
         inserted += store.record_stage_runs(records)
+        if (c_io := parse_telemetry_container_io(raw, expected_run_id=rid)) is not None:
+            store.record_container_io(c_io)
     return inserted
 
 
@@ -451,16 +483,23 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         run_id: str,
         exec_name: str,
         status: Literal["succeeded", "failed", "cancelled"],
-        target_obj: Stage[Any, Any] | Workflow[Any, Any],
+        target_obj: Stage[Any, Any] | Workflow[Any, Any] | str,
         wall_s: float,
         is_dirty: bool,
         head_sha: str,
         error: str = "",
         stage_runs: Sequence[StageRunRecord] = (),
+        container_io: ContainerIoStats | None = None,
+        container_wall_s: float = 0.0,
     ) -> None:
         ts_ms = int(time.time() * 1000)
         eff_wall = max(0.0, float(wall_s))
-        op_label = target_obj.op if isinstance(target_obj, Stage) else target_obj.name
+        if isinstance(target_obj, Stage):
+            op_label = target_obj.op
+        elif isinstance(target_obj, Workflow):
+            op_label = target_obj.name
+        else:
+            op_label = str(target_obj)
         records = list(stage_runs)
         if status != "succeeded" and not any(r.status == "error" for r in records):
             err_cost = float(compute_cost_usd(self.target.cost_usd_per_hour, eff_wall))
@@ -511,6 +550,14 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                     git_sha=head_sha,
                 )
             ]
+        eff_cio: ContainerIoStats | None = None
+        if container_io is not None:
+            cold_s = (
+                max(0.0, round(eff_wall - container_wall_s, 4))
+                if container_wall_s > 0.0 and eff_wall > container_wall_s
+                else container_io.cold_start_s
+            )
+            eff_cio = dataclasses.replace(container_io, cold_start_s=cold_s)
         payload: dict[str, Any] = {
             "kind": "work_telemetry_run/v0",
             "run_id": run_id,
@@ -523,10 +570,14 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             "error": error,
             "stage_runs": [r.to_dict() for r in records],
         }
+        if eff_cio is not None:
+            payload["container_io"] = eff_cio.to_dict()
         validated = parse_telemetry_run(payload, expected_run_id=run_id)
         self.cas_client.write_telemetry(run_id, payload)
         if self.local_store is not None:
             self.local_store.record_stage_runs(validated)
+            if eff_cio is not None:
+                self.local_store.record_container_io(eff_cio)
 
     def _silent_plan_clone(self, *, is_dirty: bool) -> CloudRunPushExecutor:
         """Non-interactive view reusing resolved dirty state to avoid duplicate stderr warnings."""
@@ -634,6 +685,287 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         min_charge = max(est_cost or _ZERO, cost_estimate_usd or _ZERO)
         return timeout_s, min_charge
 
+    def _run_remote_spec(
+        self,
+        *,
+        env_info: ResolvedEnv,
+        resolved_env_spec: EnvSpec,
+        target_ref: str,
+        target_obj_or_op: Stage[Any, Any] | Workflow[Any, Any] | str,
+        build_payload: Callable[
+            [], tuple[dict[str, Any], dict[str, Any], tuple[SubgraphStepSpec, ...]]
+        ],
+        eff_budget: Decimal,
+        task_timeout_s: int,
+        min_charge: Decimal,
+        pull_slots: PullSpec = None,
+        cancel_event: threading.Event | None = None,
+        on_execution_started: Callable[[str], None] | None = None,
+    ) -> CloudRunRunOutcome:
+        """Shared reconcile -> RunSpec upload -> execute -> poll -> telemetry -> settle loop."""
+        ledger = self._budget_ledger
+        is_dirty = env_info.is_dirty
+        head_sha = env_info.head_sha
+        started = False
+        confirmed_terminal = False
+        telemetry_published = False
+        run_id = ""
+        exec_name = ""
+        t0 = time.monotonic()
+        try:
+            if self.auto_reconcile and self.target.cpu is not None:
+                if self.deploy_transport is None:
+                    raise RuntimeError(
+                        f"Cloud Run target {self.target.name!r} declares cpu={self.target.cpu} "
+                        "with auto_reconcile=True, but deploy_transport is None; pass "
+                        "deploy_transport or set auto_reconcile=False"
+                    )
+                reconcile_cloudrun_job(
+                    self.target,
+                    self.platform,
+                    self.env_lock,
+                    env_name=resolved_env_spec.name,
+                    transport=self.deploy_transport,
+                    apply_lifecycle=self.apply_lifecycle,
+                    use_cache=True,
+                    stderr=self.stderr,
+                )
+
+            spec_inputs, spec_params, wire_steps = build_payload()
+
+            dirty_bundle_ref, dirty_deleted = (
+                pack_git_dirty_bundle(
+                    self.repo_root,
+                    cas_client=self.cas_client,
+                    code_roots=env_info.code_roots,
+                    respect_gitignore=self.platform.dirty.respect_gitignore,
+                    max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
+                    base_revision=env_info.image_rev,
+                )
+                if is_dirty
+                else (None, ())
+            )
+
+            run_id = uuid.uuid4().hex
+            spec_relpath = f"runs/{run_id}/request.json"
+            result_relpath = f"runs/{run_id}/result.json"
+            spec_obj = self.cas_client.run_object(run_id, "request.json")
+            result_obj = self.cas_client.run_object(run_id, "result.json")
+            spec = RunSpec(
+                run_id=run_id,
+                target_ref=target_ref,
+                inputs=spec_inputs,
+                params=spec_params,
+                dirty=is_dirty,
+                dirty_bundle_ref=dirty_bundle_ref,
+                dirty_deleted_paths=dirty_deleted,
+                env_compat_key=env_info.env_compat,
+                identity_hex=self.identity_hex,
+                result_relpath=result_relpath,
+                target_name=self.target.name,
+                env_name=resolved_env_spec.name,
+                default_env_name=self.platform.default_env,
+                cost_usd_per_hour=str(self.target.cost_usd_per_hour),
+                git_sha=head_sha,
+                steps=wire_steps,
+            )
+            self.cas_client.write_json(spec_obj, spec.to_dict())
+
+            container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
+            t0 = time.monotonic()
+            exec_name = self.job_transport.start_execution(
+                self.target,
+                env_vars={
+                    "WORK_RUN_SPEC": container_spec,
+                    "WORK_BACKING_GCS_BUCKET": self.target.bucket,
+                    "WORK_BACKING_GCS_PREFIX": self.target.cas_prefix,
+                },
+                task_timeout_s=task_timeout_s,
+            )
+            started = True
+            if on_execution_started is not None:
+                on_execution_started(exec_name)
+
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.job_transport.cancel_execution(self.target, exec_name)
+                    confirmed_terminal = True
+                    self._publish_telemetry(
+                        run_id=run_id,
+                        exec_name=exec_name,
+                        status="cancelled",
+                        target_obj=target_obj_or_op,
+                        wall_s=round(time.monotonic() - t0, 4),
+                        is_dirty=is_dirty,
+                        head_sha=head_sha,
+                        error="cancelled",
+                    )
+                    telemetry_published = True
+                    raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
+                status = self.job_transport.poll_execution(self.target, exec_name)
+                if status.state == "succeeded":
+                    confirmed_terminal = True
+                    break
+                if status.state == "cancelled":
+                    confirmed_terminal = True
+                    self._publish_telemetry(
+                        run_id=run_id,
+                        exec_name=exec_name,
+                        status="cancelled",
+                        target_obj=target_obj_or_op,
+                        wall_s=round(time.monotonic() - t0, 4),
+                        is_dirty=is_dirty,
+                        head_sha=head_sha,
+                        error=status.message or "cancelled",
+                    )
+                    telemetry_published = True
+                    raise RuntimeError(
+                        f"Cloud Run execution {exec_name} cancelled: {status.message}"
+                    )
+                if status.state == "failed":
+                    confirmed_terminal = True
+                    err_detail = status.message
+                    parsed_fail: RunResult | None = None
+                    if (raw_r := self.cas_client.read_json(result_obj)) is not None:
+                        parsed_fail = RunResult.from_dict(raw_r)
+                        if parsed_fail.run_id != run_id:
+                            raise IntegrityError(
+                                f"Result run_id mismatch: expected {run_id}, "
+                                f"got {parsed_fail.run_id}"
+                            )
+                        if parsed_fail.error:
+                            err_detail = parsed_fail.error
+                    self._publish_telemetry(
+                        run_id=run_id,
+                        exec_name=exec_name,
+                        status="failed",
+                        target_obj=target_obj_or_op,
+                        wall_s=round(time.monotonic() - t0, 4),
+                        is_dirty=is_dirty,
+                        head_sha=head_sha,
+                        error=err_detail,
+                        stage_runs=(parsed_fail.stage_runs if parsed_fail is not None else ()),
+                    )
+                    telemetry_published = True
+                    raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
+                if self.poll_interval_s > 0.0:
+                    if cancel_event is not None:
+                        cancel_event.wait(self.poll_interval_s)
+                    else:
+                        time.sleep(self.poll_interval_s)
+
+            wall_s = round(time.monotonic() - t0, 4)
+            raw_result = self.cas_client.read_json(result_obj)
+            if raw_result is None:
+                err_missing = (
+                    f"Cloud Run execution {exec_name} succeeded but missing result "
+                    f"at {result_relpath}"
+                )
+                self._publish_telemetry(
+                    run_id=run_id,
+                    exec_name=exec_name,
+                    status="failed",
+                    target_obj=target_obj_or_op,
+                    wall_s=wall_s,
+                    is_dirty=is_dirty,
+                    head_sha=head_sha,
+                    error=err_missing,
+                )
+                telemetry_published = True
+                raise RuntimeError(err_missing)
+            run_res = RunResult.from_dict(raw_result)
+            if run_res.run_id != run_id:
+                raise IntegrityError(
+                    f"Result run_id mismatch: expected {run_id}, got {run_res.run_id}"
+                )
+            if run_res.status != "succeeded":
+                self._publish_telemetry(
+                    run_id=run_id,
+                    exec_name=exec_name,
+                    status="failed",
+                    target_obj=target_obj_or_op,
+                    wall_s=wall_s,
+                    is_dirty=is_dirty,
+                    head_sha=head_sha,
+                    error=run_res.error,
+                    stage_runs=run_res.stage_runs,
+                )
+                telemetry_published = True
+                raise RuntimeError(
+                    f"Cloud Run execution {exec_name} reported failure: {run_res.error}"
+                )
+            self._publish_telemetry(
+                run_id=run_id,
+                exec_name=exec_name,
+                status="succeeded",
+                target_obj=target_obj_or_op,
+                wall_s=wall_s,
+                is_dirty=is_dirty,
+                head_sha=head_sha,
+                stage_runs=run_res.stage_runs,
+                container_io=run_res.container_io,
+                container_wall_s=run_res.container_wall_s,
+            )
+            telemetry_published = True
+            if run_res.provenance:
+                self.last_provenance = Provenance.from_dict(run_res.provenance)
+            self._record_local_run(run_res, result_object=result_obj, cached=False)
+            views = self._hydrate_selected_outputs(run_res, pull_slots=pull_slots)
+            return CloudRunRunOutcome(
+                run_id,
+                self.target.name,
+                exec_name,
+                False,
+                task_timeout_s,
+                run_res,
+                wall_s,
+                views,
+            )
+        finally:
+            if started and not confirmed_terminal:
+                cancel_msg = "cancelled during client interruption"
+                try:
+                    self.job_transport.cancel_execution(self.target, exec_name)
+                    confirmed_terminal = True
+                except Exception as cancel_exc:
+                    cancel_msg = f"cancel failed: {cancel_exc}"
+                    self.stderr.write(
+                        f"WARNING: failed to cancel Cloud Run execution {exec_name}: "
+                        f"{cancel_exc}\n"
+                    )
+                    self.stderr.flush()
+                if not telemetry_published and run_id:
+                    try:
+                        self._publish_telemetry(
+                            run_id=run_id,
+                            exec_name=exec_name,
+                            status="cancelled",
+                            target_obj=target_obj_or_op,
+                            wall_s=max(0.0, round(time.monotonic() - t0, 4)),
+                            is_dirty=is_dirty,
+                            head_sha=head_sha,
+                            error=cancel_msg,
+                        )
+                        telemetry_published = True
+                    except Exception as tel_exc:
+                        self.stderr.write(
+                            f"WARNING: failed to publish cancellation telemetry for "
+                            f"{run_id}: {tel_exc}\n"
+                        )
+                        self.stderr.flush()
+            elapsed = max(0.0, time.monotonic() - t0)
+            actual = quantize_usd(
+                self.target.cost_usd_per_hour * Decimal(str(elapsed)) / Decimal(3600)
+            )
+            if not started:
+                spent = _ZERO
+            elif confirmed_terminal:
+                spent = min(eff_budget, max(actual, min_charge))
+            else:
+                # Fail closed: execution termination unconfirmed, charge full reserved cap.
+                spent = eff_budget
+            ledger.settle(eff_budget, spent)
+
     def execute_target(
         self,
         target_ref: str,
@@ -667,8 +999,6 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         env_compat = env_info.env_compat
         is_dirty = env_info.is_dirty
         head_sha = env_info.head_sha
-        code_roots = env_info.code_roots
-        image_rev = env_info.image_rev
 
         if isinstance(target_obj, Stage) and not skip_cache_check:
             ak, _, _ = self.compute_stage_action_key(
@@ -725,219 +1055,120 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             ),
         )
 
-        started = False
-        confirmed_terminal = False
-        telemetry_published = False
-        run_id = ""
-        exec_name = ""
-        t0 = time.monotonic()
-        try:
-            if self.auto_reconcile and self.target.cpu is not None:
-                if self.deploy_transport is None:
-                    raise RuntimeError(
-                        f"Cloud Run target {self.target.name!r} declares cpu={self.target.cpu} "
-                        "with auto_reconcile=True, but deploy_transport is None; pass "
-                        "deploy_transport or set auto_reconcile=False"
-                    )
-                reconcile_cloudrun_job(
-                    self.target,
-                    self.platform,
-                    self.env_lock,
-                    env_name=env_name,
-                    transport=self.deploy_transport,
-                    apply_lifecycle=self.apply_lifecycle,
-                    use_cache=True,
-                    stderr=self.stderr,
-                )
-
+        def _build_single_payload() -> (
+            tuple[dict[str, Any], dict[str, Any], tuple[SubgraphStepSpec, ...]]
+        ):
             spec_inputs, spec_params = encode_call_kwargs(
                 target_obj.fn, call_kwargs, self.cas_client, local_store=self.local_store
             )
+            return spec_inputs, spec_params, ()
 
-            dirty_bundle_ref, dirty_deleted = (
-                pack_git_dirty_bundle(
-                    self.repo_root, cas_client=self.cas_client, code_roots=code_roots,
-                    respect_gitignore=self.platform.dirty.respect_gitignore,
-                    max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
-                    base_revision=image_rev,
-                )
-                if is_dirty else (None, ())
-            )
+        return self._run_remote_spec(
+            env_info=env_info,
+            resolved_env_spec=resolved_env_spec,
+            target_ref=target_ref,
+            target_obj_or_op=target_obj,
+            build_payload=_build_single_payload,
+            eff_budget=eff_budget,
+            task_timeout_s=task_timeout_s,
+            min_charge=min_charge,
+            pull_slots=pull_slots,
+            cancel_event=cancel_event,
+            on_execution_started=on_execution_started,
+        )
 
-            run_id = uuid.uuid4().hex
-            spec_relpath = f"runs/{run_id}/request.json"
-            result_relpath = f"runs/{run_id}/result.json"
-            spec_obj = self.cas_client.run_object(run_id, "request.json")
-            result_obj = self.cas_client.run_object(run_id, "result.json")
-            spec = RunSpec(
-                run_id=run_id, target_ref=target_ref, inputs=spec_inputs, params=spec_params,
-                dirty=is_dirty, dirty_bundle_ref=dirty_bundle_ref,
-                dirty_deleted_paths=dirty_deleted, env_compat_key=env_compat,
-                identity_hex=self.identity_hex, result_relpath=result_relpath,
-                target_name=self.target.name, env_name=resolved_env_spec.name,
-                default_env_name=self.platform.default_env,
-                cost_usd_per_hour=str(self.target.cost_usd_per_hour),
-                git_sha=head_sha,
+    def execute_subgraph(
+        self,
+        steps: Sequence[SubgraphStepInput],
+        *,
+        env_name: str | None = None,
+        step_ref_lookup: StepRefLookup | None = None,
+        budget_usd: Decimal | None = None,
+        estimated_cost_usd: Decimal | None = None,
+        cost_estimate_usd: Decimal | None = None,
+        cancel_event: threading.Event | None = None,
+        on_execution_started: Callable[[str], None] | None = None,
+        resolved_env: ResolvedEnv | None = None,
+    ) -> CloudRunRunOutcome:
+        """Execute a coalesced multi-stage subgraph inside a single Cloud Run container."""
+        if not steps:
+            raise ValueError("execute_subgraph requires at least one SubgraphStepInput")
+        if budget_usd is not None and (
+            budget_usd.is_nan() or budget_usd.is_infinite() or budget_usd < _ZERO
+        ):
+            raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
+        if cost_estimate_usd is not None and (
+            cost_estimate_usd.is_nan()
+            or cost_estimate_usd.is_infinite()
+            or cost_estimate_usd < _ZERO
+        ):
+            raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
+        first_env = env_name if env_name is not None else steps[0].stage.env
+        resolved_env_spec = self.platform.env_for(first_env)
+        for st_in in steps:
+            st_env = self.platform.env_for(st_in.stage.env)
+            if st_env.name != resolved_env_spec.name:
+                raise NoQualifiedTargetError(
+                    f"Cannot coalesce multi-env stages into {self.target.name!r}: "
+                    f"{st_in.stage.op!r} requires env {st_env.name!r} != {resolved_env_spec.name!r}"
+                )
+        if self.target.egress != resolved_env_spec.egress:
+            raise NoQualifiedTargetError(
+                f"Target {self.target.name!r} egress={self.target.egress!r} "
+                f"does not match env {resolved_env_spec.name!r} egress={resolved_env_spec.egress!r}"
             )
-            self.cas_client.write_json(spec_obj, spec.to_dict())
+        env_info = (
+            resolved_env
+            if resolved_env is not None
+            else self.resolve_env_and_dirty(resolved_env_spec.name)
+        )
 
-            container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
-            t0 = time.monotonic()
-            exec_name = self.job_transport.start_execution(
-                self.target,
-                env_vars={
-                    "WORK_RUN_SPEC": container_spec,
-                    "WORK_BACKING_GCS_BUCKET": self.target.bucket,
-                    "WORK_BACKING_GCS_PREFIX": self.target.cas_prefix,
-                },
-                task_timeout_s=task_timeout_s,
-            )
-            started = True
-            if on_execution_started is not None:
-                on_execution_started(exec_name)
+        t_spec = TargetSpec.from_cloudrun_target(self.target)
+        eff_budget, task_timeout_s, min_charge = self._budget_ledger.reserve(
+            budget_usd,
+            lambda eff: self._check_budget_locked(
+                None, (t_spec,), estimated_cost_usd, eff, cost_estimate_usd
+            ),
+        )
 
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    self.job_transport.cancel_execution(self.target, exec_name)
-                    confirmed_terminal = True
-                    self._publish_telemetry(
-                        run_id=run_id, exec_name=exec_name, status="cancelled",
-                        target_obj=target_obj, wall_s=round(time.monotonic() - t0, 4),
-                        is_dirty=is_dirty, head_sha=head_sha, error="cancelled",
+        def _build_subgraph_payload() -> (
+            tuple[dict[str, Any], dict[str, Any], tuple[SubgraphStepSpec, ...]]
+        ):
+            wire_steps: list[SubgraphStepSpec] = []
+            for idx, st_in in enumerate(steps):
+                st_ref = f"{st_in.stage.fn.__module__}:{st_in.stage.fn.__qualname__}"
+                st_inputs, st_params = encode_call_kwargs(
+                    st_in.stage.fn,
+                    st_in.bound_args,
+                    self.cas_client,
+                    local_store=self.local_store,
+                    step_ref_lookup=step_ref_lookup,
+                    step_index=idx,
+                )
+                wire_steps.append(
+                    SubgraphStepSpec(
+                        step_id=st_in.step_id,
+                        target_ref=st_ref,
+                        inputs=st_inputs,
+                        params=st_params,
+                        return_output=st_in.return_output,
                     )
-                    telemetry_published = True
-                    raise RuntimeError(f"Cloud Run execution {exec_name} cancelled")
-                status = self.job_transport.poll_execution(self.target, exec_name)
-                if status.state == "succeeded":
-                    confirmed_terminal = True
-                    break
-                if status.state == "cancelled":
-                    confirmed_terminal = True
-                    self._publish_telemetry(
-                        run_id=run_id, exec_name=exec_name, status="cancelled",
-                        target_obj=target_obj, wall_s=round(time.monotonic() - t0, 4),
-                        is_dirty=is_dirty, head_sha=head_sha, error=status.message or "cancelled",
-                    )
-                    telemetry_published = True
-                    raise RuntimeError(
-                        f"Cloud Run execution {exec_name} cancelled: {status.message}"
-                    )
-                if status.state == "failed":
-                    confirmed_terminal = True
-                    err_detail = status.message
-                    parsed_fail: RunResult | None = None
-                    if (raw_r := self.cas_client.read_json(result_obj)) is not None:
-                        parsed_fail = RunResult.from_dict(raw_r)
-                        if parsed_fail.run_id != run_id:
-                            raise IntegrityError(
-                                f"Result run_id mismatch: expected {run_id}, "
-                                f"got {parsed_fail.run_id}"
-                            )
-                        if parsed_fail.error:
-                            err_detail = parsed_fail.error
-                    self._publish_telemetry(
-                        run_id=run_id, exec_name=exec_name, status="failed",
-                        target_obj=target_obj, wall_s=round(time.monotonic() - t0, 4),
-                        is_dirty=is_dirty, head_sha=head_sha, error=err_detail,
-                        stage_runs=(parsed_fail.stage_runs if parsed_fail is not None else ()),
-                    )
-                    telemetry_published = True
-                    raise RuntimeError(f"Cloud Run execution {exec_name} failed: {err_detail}")
-                if self.poll_interval_s > 0.0:
-                    if cancel_event is not None:
-                        cancel_event.wait(self.poll_interval_s)
-                    else:
-                        time.sleep(self.poll_interval_s)
+                )
+            return {}, {}, tuple(wire_steps)
 
-            wall_s = round(time.monotonic() - t0, 4)
-            raw_result = self.cas_client.read_json(result_obj)
-            if raw_result is None:
-                err_missing = (
-                    f"Cloud Run execution {exec_name} succeeded but missing result "
-                    f"at {result_relpath}"
-                )
-                self._publish_telemetry(
-                    run_id=run_id, exec_name=exec_name, status="failed",
-                    target_obj=target_obj, wall_s=wall_s,
-                    is_dirty=is_dirty, head_sha=head_sha, error=err_missing,
-                )
-                telemetry_published = True
-                raise RuntimeError(err_missing)
-            run_res = RunResult.from_dict(raw_result)
-            if run_res.run_id != run_id:
-                raise IntegrityError(
-                    f"Result run_id mismatch: expected {run_id}, got {run_res.run_id}"
-                )
-            if run_res.status != "succeeded":
-                self._publish_telemetry(
-                    run_id=run_id, exec_name=exec_name, status="failed",
-                    target_obj=target_obj, wall_s=wall_s,
-                    is_dirty=is_dirty, head_sha=head_sha, error=run_res.error,
-                    stage_runs=run_res.stage_runs,
-                )
-                telemetry_published = True
-                raise RuntimeError(
-                    f"Cloud Run execution {exec_name} reported failure: {run_res.error}"
-                )
-            self._publish_telemetry(
-                run_id=run_id, exec_name=exec_name, status="succeeded",
-                target_obj=target_obj, wall_s=wall_s,
-                is_dirty=is_dirty, head_sha=head_sha,
-                stage_runs=run_res.stage_runs,
-            )
-            telemetry_published = True
-            if run_res.provenance:
-                self.last_provenance = Provenance.from_dict(run_res.provenance)
-            self._record_local_run(run_res, result_object=result_obj, cached=False)
-            views = self._hydrate_selected_outputs(run_res, pull_slots=pull_slots)
-            return CloudRunRunOutcome(
-                run_id, self.target.name, exec_name, False,
-                task_timeout_s, run_res, wall_s, views,
-            )
-        finally:
-            if started and not confirmed_terminal:
-                cancel_msg = "cancelled during client interruption"
-                try:
-                    self.job_transport.cancel_execution(self.target, exec_name)
-                    confirmed_terminal = True
-                except Exception as cancel_exc:
-                    cancel_msg = f"cancel failed: {cancel_exc}"
-                    self.stderr.write(
-                        f"WARNING: failed to cancel Cloud Run execution {exec_name}: "
-                        f"{cancel_exc}\n"
-                    )
-                    self.stderr.flush()
-                if not telemetry_published and run_id:
-                    try:
-                        self._publish_telemetry(
-                            run_id=run_id,
-                            exec_name=exec_name,
-                            status="cancelled",
-                            target_obj=target_obj,
-                            wall_s=max(0.0, round(time.monotonic() - t0, 4)),
-                            is_dirty=is_dirty,
-                            head_sha=head_sha,
-                            error=cancel_msg,
-                        )
-                        telemetry_published = True
-                    except Exception as tel_exc:
-                        self.stderr.write(
-                            f"WARNING: failed to publish cancellation telemetry for "
-                            f"{run_id}: {tel_exc}\n"
-                        )
-                        self.stderr.flush()
-            elapsed = max(0.0, time.monotonic() - t0)
-            actual = quantize_usd(
-                self.target.cost_usd_per_hour * Decimal(str(elapsed)) / Decimal(3600)
-            )
-            if not started:
-                spent = _ZERO
-            elif confirmed_terminal:
-                spent = min(eff_budget, max(actual, min_charge))
-            else:
-                # Fail closed: execution termination unconfirmed, charge full reserved cap.
-                spent = eff_budget
-            ledger.settle(eff_budget, spent)
+        return self._run_remote_spec(
+            env_info=env_info,
+            resolved_env_spec=resolved_env_spec,
+            target_ref=SUBGRAPH_TARGET_REF,
+            target_obj_or_op="+".join(s.stage.op for s in steps),
+            build_payload=_build_subgraph_payload,
+            eff_budget=eff_budget,
+            task_timeout_s=task_timeout_s,
+            min_charge=min_charge,
+            pull_slots=None,
+            cancel_event=cancel_event,
+            on_execution_started=on_execution_started,
+        )
 
     def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
         bound = stage.bind_arguments(*args, **kwargs)

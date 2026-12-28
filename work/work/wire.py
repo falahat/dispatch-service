@@ -58,6 +58,7 @@ from .store import (
 from .types import (
     ArtifactRef,
     CasMissError,
+    ContainerIoStats,
     Dir,
     File,
     IntegrityError,
@@ -73,6 +74,8 @@ __all__ = [
     "PullSpec",
     "RunResult",
     "RunSpec",
+    "StepRunResult",
+    "SubgraphStepSpec",
     "build_run_manifest_record",
     "decode_spec_value",
     "encode_call_kwargs",
@@ -92,6 +95,9 @@ _T = TypeVar("_T")
 PullSpec = tuple[str, ...] | Literal["all"] | None
 _ZERO = Decimal("0.00")
 _WIRE_TYPE_KEY = "__work_type__"
+SUBGRAPH_TARGET_REF = "work.wire:subgraph"
+StepRefResolver = Callable[[int, Sequence[str | int]], Any]
+StepRefLookup = Callable[[Any], tuple[int, Sequence[str | int]] | None]
 _TARGET_REF_RE = re.compile(
     r"\A(?P<mod>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
     r":(?P<attr>[A-Za-z_][A-Za-z0-9_]*)\Z"
@@ -292,8 +298,15 @@ def encode_spec_value(
     *,
     local_store: LocalStore | None = None,
     allow_handles: bool = True,
+    step_ref_lookup: StepRefLookup | None = None,
 ) -> Any:
     """Recursively encode stage/workflow args into a collision-free self-describing wire JSON."""
+    if step_ref_lookup is not None and (ref_target := step_ref_lookup(val)) is not None:
+        return {
+            _WIRE_TYPE_KEY: "step_ref",
+            "step": int(ref_target[0]),
+            "path": list(ref_target[1]),
+        }
     if val is None or isinstance(val, bool):
         return val
     if isinstance(val, Enum):
@@ -352,14 +365,24 @@ def encode_spec_value(
             _WIRE_TYPE_KEY: "tuple",
             "items": [
                 encode_spec_value(
-                    x, cas_client, local_store=local_store, allow_handles=allow_handles
+                    x,
+                    cas_client,
+                    local_store=local_store,
+                    allow_handles=allow_handles,
+                    step_ref_lookup=step_ref_lookup,
                 )
                 for x in val
             ],
         }
     if isinstance(val, list):
         return [
-            encode_spec_value(x, cas_client, local_store=local_store, allow_handles=allow_handles)
+            encode_spec_value(
+                x,
+                cas_client,
+                local_store=local_store,
+                allow_handles=allow_handles,
+                step_ref_lookup=step_ref_lookup,
+            )
             for x in val
         ]
     if isinstance(val, Mapping):
@@ -367,7 +390,11 @@ def encode_spec_value(
             [
                 encode_spec_value(k, cas_client, local_store=local_store, allow_handles=False),
                 encode_spec_value(
-                    v, cas_client, local_store=local_store, allow_handles=allow_handles
+                    v,
+                    cas_client,
+                    local_store=local_store,
+                    allow_handles=allow_handles,
+                    step_ref_lookup=step_ref_lookup,
                 ),
             ]
             for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
@@ -378,7 +405,7 @@ def encode_spec_value(
         all_fields = sorted(dataclasses.fields(val), key=lambda x: x.name)
         init_fields = [f for f in all_fields if f.init]
         non_init_fields = [f for f in all_fields if not f.init]
-        if non_init_fields:
+        if non_init_fields and not _contains_step_ref(val, step_ref_lookup):
             rebuilt = type(val)(**{f.name: getattr(val, f.name) for f in init_fields})
             for f in non_init_fields:
                 cur_v, exp_v = getattr(val, f.name), getattr(rebuilt, f.name)
@@ -397,6 +424,7 @@ def encode_spec_value(
                     cas_client,
                     local_store=local_store,
                     allow_handles=allow_handles,
+                    step_ref_lookup=step_ref_lookup,
                 )
                 for f in init_fields
             },
@@ -447,10 +475,51 @@ def _decode_handle_node(node: Mapping[str, Any], tp: Any) -> File[Any] | Dir[Any
     )
 
 
-def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any:
+def _decode_tagged_node(
+    node: Mapping[str, Any],
+    inner: Any,
+    origin: Any,
+    *,
+    step_resolver: StepRefResolver | None = None,
+) -> Any:
     wtype = node.get(_WIRE_TYPE_KEY)
     if not isinstance(wtype, str):
         raise IntegrityError("RunSpec JSON object missing string '__work_type__' tag")
+
+    if wtype == "step_ref":
+        if step_resolver is None:
+            raise IntegrityError("RunSpec step_ref is only valid inside subgraph steps")
+        step_idx = node.get("step")
+        raw_path = node.get("path", [])
+        if isinstance(step_idx, bool) or not isinstance(step_idx, int) or step_idx < 0:
+            raise IntegrityError(f"Invalid RunSpec step_ref step index: {step_idx!r}")
+        if not isinstance(raw_path, list):
+            raise IntegrityError(
+                f"RunSpec step_ref path must be a list, got {type(raw_path).__name__}"
+            )
+        clean_path: list[str | int] = []
+        for elem in raw_path:
+            if isinstance(elem, bool):
+                raise IntegrityError(f"RunSpec step_ref path element cannot be bool: {elem!r}")
+            if isinstance(elem, int):
+                if elem < 0:
+                    raise IntegrityError(f"Negative step_ref path index not allowed: {elem!r}")
+                clean_path.append(elem)
+            elif isinstance(elem, str):
+                if not elem or elem.startswith("__"):
+                    raise IntegrityError(f"Invalid step_ref path segment: {elem!r}")
+                clean_path.append(elem)
+            else:
+                raise IntegrityError(
+                    f"Unsupported step_ref path element type: {type(elem).__name__}"
+                )
+        resolved = step_resolver(step_idx, clean_path)
+        if inner not in (Any, object):
+            if origin is File and not isinstance(resolved, File):
+                raise TypeError(f"Expected File from step_ref, got {type(resolved).__name__}")
+            if origin is Dir and not isinstance(resolved, Dir):
+                raise TypeError(f"Expected Dir from step_ref, got {type(resolved).__name__}")
+        return resolved
 
     if wtype == "handle":
         return _decode_handle_node(node, inner)
@@ -536,12 +605,21 @@ def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any
                 f"RunSpec tuple items must be list, got {type(raw_items).__name__}"
             )
         if inner in (Any, object, tuple):
-            return tuple(decode_spec_value(x, Any) for x in raw_items)
+            return tuple(
+                decode_spec_value(x, Any, step_resolver=step_resolver) for x in raw_items
+            )
         if origin is tuple:
-            return _decode_seq(inner, raw_items, lambda t, x: decode_spec_value(x, t), strict=True)
+            return _decode_seq(
+                inner,
+                raw_items,
+                lambda t, x: decode_spec_value(x, t, step_resolver=step_resolver),
+                strict=True,
+            )
         if origin is Sequence:
             elem_t = get_args(inner)[0] if get_args(inner) else Any
-            return tuple(decode_spec_value(x, elem_t) for x in raw_items)
+            return tuple(
+                decode_spec_value(x, elem_t, step_resolver=step_resolver) for x in raw_items
+            )
         raise TypeError(f"Expected {inner!r}, got RunSpec tuple")
 
     if wtype == "mapping":
@@ -562,10 +640,10 @@ def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any
         for pair in raw_entries:
             if not isinstance(pair, list) or len(pair) != 2:
                 raise IntegrityError("RunSpec mapping entry must be a 2-element [key, value] list")
-            dk = decode_spec_value(pair[0], k_t)
+            dk = decode_spec_value(pair[0], k_t, step_resolver=step_resolver)
             if dk in out:
                 raise ValueError(f"Duplicate decoded mapping key in RunSpec: {dk!r}")
-            out[dk] = decode_spec_value(pair[1], v_t)
+            out[dk] = decode_spec_value(pair[1], v_t, step_resolver=step_resolver)
         return out
 
     if wtype == "dataclass":
@@ -590,12 +668,19 @@ def _decode_tagged_node(node: Mapping[str, Any], inner: Any, origin: Any) -> Any
                 raise TypeError(f"Expected dataclass {_cls_ref(inner)!r}, got {raw_cls!r}")
         else:
             raise TypeError(f"Expected {inner!r}, got RunSpec dataclass {raw_cls!r}")
-        return _decode_dc(dc_cls, raw_fields, lambda t, x: decode_spec_value(x, t), strict=True)
+        return _decode_dc(
+            dc_cls,
+            raw_fields,
+            lambda t, x: decode_spec_value(x, t, step_resolver=step_resolver),
+            strict=True,
+        )
 
     raise IntegrityError(f"Unknown RunSpec wire type: {wtype!r}")
 
 
-def decode_spec_value(node: Any, tp: Any = Any) -> Any:
+def decode_spec_value(
+    node: Any, tp: Any = Any, *, step_resolver: StepRefResolver | None = None
+) -> Any:
     """Strictly decode self-describing RunSpec JSON values into exact annotated Python types."""
     inner = _strip_annotated(tp)
     origin = get_origin(inner)
@@ -614,7 +699,7 @@ def decode_spec_value(node: Any, tp: Any = Any) -> Any:
             if arm is type(None):
                 continue
             try:
-                return decode_spec_value(node, arm)
+                return decode_spec_value(node, arm, step_resolver=step_resolver)
             except (TypeError, ValueError):
                 continue
         raise TypeError(f"Cannot decode RunSpec value {node!r} as {inner!r}")
@@ -629,13 +714,18 @@ def decode_spec_value(node: Any, tp: Any = Any) -> Any:
         raise TypeError(f"Expected {inner!r}, got None")
 
     if isinstance(node, Mapping):
-        return _decode_tagged_node(node, inner, origin)
+        return _decode_tagged_node(node, inner, origin, step_resolver=step_resolver)
 
     if isinstance(node, list):
         if inner in (Any, object, list, Sequence):
-            return [decode_spec_value(x, Any) for x in node]
+            return [decode_spec_value(x, Any, step_resolver=step_resolver) for x in node]
         if origin in (list, Sequence):
-            return _decode_seq(inner, node, lambda t, x: decode_spec_value(x, t), strict=True)
+            return _decode_seq(
+                inner,
+                node,
+                lambda t, x: decode_spec_value(x, t, step_resolver=step_resolver),
+                strict=True,
+            )
         raise TypeError(f"Expected {inner!r}, got list")
 
     if origin is Literal:
@@ -675,23 +765,58 @@ def decode_spec_value(node: Any, tp: Any = Any) -> Any:
     raise TypeError(f"Cannot decode RunSpec value {node!r} ({type(node).__name__}) as {inner!r}")
 
 
+def _contains_step_ref(val: Any, step_ref_lookup: StepRefLookup | None) -> bool:
+    if step_ref_lookup is None:
+        return False
+    if step_ref_lookup(val) is not None:
+        return True
+    if isinstance(val, list | tuple):
+        return any(_contains_step_ref(x, step_ref_lookup) for x in val)
+    if isinstance(val, Mapping):
+        return any(_contains_step_ref(v, step_ref_lookup) for v in val.values())
+    if (
+        dataclasses.is_dataclass(val)
+        and not isinstance(val, type)
+        and not isinstance(val, File | Dir | ModelRef)
+    ):
+        return any(
+            _contains_step_ref(getattr(val, f.name), step_ref_lookup)
+            for f in dataclasses.fields(val)
+            if f.init
+        )
+    return False
+
+
 def encode_call_kwargs(
     fn: Callable[..., Any],
     call_kwargs: Mapping[str, Any],
     cas_client: GcsCasClient,
     *,
     local_store: LocalStore | None = None,
+    step_ref_lookup: StepRefLookup | None = None,
+    step_index: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Encode stage/workflow kwargs into `(spec_inputs, spec_params)` with round-trip checks."""
     hints = _safe_hints(fn)
     spec_inputs: dict[str, Any] = {}
     spec_params: dict[str, Any] = {}
     for k, v in call_kwargs.items():
+        has_ref = _contains_step_ref(v, step_ref_lookup)
         has_handle = _contains_handle(v)
         encoded = encode_spec_value(
-            v, cas_client, local_store=local_store, allow_handles=has_handle
+            v,
+            cas_client,
+            local_store=local_store,
+            allow_handles=(has_handle or has_ref),
+            step_ref_lookup=step_ref_lookup,
         )
         wire = json.loads(json.dumps(encoded))
+        if has_ref:
+            if step_index is None:
+                raise IntegrityError("step_ref encoding requires step_index")
+            _validate_step_refs_in_node(wire, step_index=step_index)
+            spec_inputs[k] = encoded
+            continue
         decoded = decode_spec_value(wire, hints.get(k, Any))
         if not spec_roundtrip_matches(v, decoded):
             raise IntegrityError(
@@ -710,6 +835,212 @@ def encode_call_kwargs(
         else:
             spec_params[k] = encoded
     return spec_inputs, spec_params
+
+
+def _validate_step_refs_in_node(node: Any, *, step_index: int) -> None:
+    """Fail-closed static validation of `step_ref` DAG acyclicity and path safety."""
+    if isinstance(node, Mapping):
+        wtype = node.get(_WIRE_TYPE_KEY)
+        if wtype == "step_ref":
+            ref_idx = node.get("step")
+            raw_path = node.get("path", [])
+            if (
+                isinstance(ref_idx, bool)
+                or not isinstance(ref_idx, int)
+                or not (0 <= ref_idx < step_index)
+            ):
+                raise IntegrityError(
+                    f"Subgraph step {step_index} references invalid step index {ref_idx!r} "
+                    f"(must be int in 0..{step_index - 1})"
+                )
+            if not isinstance(raw_path, list):
+                raise IntegrityError(
+                    f"Subgraph step_ref path must be a list, got {type(raw_path).__name__}"
+                )
+            for elem in raw_path:
+                if isinstance(elem, bool):
+                    raise IntegrityError(f"step_ref path element cannot be bool: {elem!r}")
+                if isinstance(elem, int):
+                    if elem < 0:
+                        raise IntegrityError(f"Negative step_ref path index: {elem!r}")
+                elif isinstance(elem, str):
+                    if not elem or elem.startswith("__"):
+                        raise IntegrityError(f"Invalid step_ref path segment: {elem!r}")
+                else:
+                    raise IntegrityError(
+                        f"Unsupported step_ref path element: {type(elem).__name__}"
+                    )
+            return
+        for v in node.values():
+            _validate_step_refs_in_node(v, step_index=step_index)
+    elif isinstance(node, list):
+        for item in node:
+            _validate_step_refs_in_node(item, step_index=step_index)
+
+
+def _collect_wire_handle_digests(node: Any, out: set[str]) -> None:
+    if isinstance(node, Mapping):
+        if node.get(_WIRE_TYPE_KEY) == "handle":
+            ref = node.get("ref")
+            if isinstance(ref, Mapping) and isinstance(ref.get("digest"), str):
+                out.add(str(ref["digest"]))
+            return
+        for v in node.values():
+            _collect_wire_handle_digests(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_wire_handle_digests(item, out)
+
+
+def _collect_wire_step_refs(node: Any, out: set[int]) -> None:
+    if isinstance(node, Mapping):
+        if node.get(_WIRE_TYPE_KEY) == "step_ref":
+            idx = node.get("step")
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                out.add(idx)
+            return
+        for v in node.values():
+            _collect_wire_step_refs(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_wire_step_refs(item, out)
+
+
+def _traverse_step_output(val: Any, path: Sequence[str | int]) -> Any:
+    """Safely extract a nested field/element from a prior step's concrete output."""
+    cur = val
+    for seg in path:
+        if isinstance(seg, int):
+            if not isinstance(cur, tuple | list):
+                raise IntegrityError(
+                    f"Cannot index {type(cur).__name__} with int step_ref segment {seg}"
+                )
+            if not (0 <= seg < len(cur)):
+                raise IntegrityError(
+                    f"step_ref index {seg} out of range for length {len(cur)}"
+                )
+            cur = cur[seg]
+        else:
+            if not seg or seg.startswith("__"):
+                raise IntegrityError(f"Invalid step_ref attribute segment: {seg!r}")
+            if isinstance(cur, Mapping):
+                if seg not in cur:
+                    raise IntegrityError(f"step_ref key {seg!r} missing from mapping output")
+                cur = cur[seg]
+            elif dataclasses.is_dataclass(cur) and not isinstance(cur, type):
+                valid = {f.name for f in dataclasses.fields(cur)}
+                if seg not in valid:
+                    raise IntegrityError(
+                        f"step_ref field {seg!r} missing from {type(cur).__name__}"
+                    )
+                cur = getattr(cur, seg)
+            else:
+                raise IntegrityError(
+                    f"Cannot access field {seg!r} on step_ref output of type "
+                    f"{type(cur).__name__}"
+                )
+    return cur
+
+
+@dataclass(frozen=True)
+class SubgraphStepSpec:
+    """One `@stage` invocation inside a coalesced single-container `RunSpec`."""
+
+    step_id: str
+    target_ref: str
+    inputs: dict[str, Any]
+    params: dict[str, Any]
+    return_output: bool = True
+
+    def __post_init__(self) -> None:
+        validate_slot(self.step_id)
+        validate_target_ref(self.target_ref)
+        if not isinstance(self.return_output, bool):
+            raise ValueError(
+                f"SubgraphStepSpec.return_output must be bool, got {self.return_output!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "target_ref": self.target_ref,
+            "inputs": self.inputs,
+            "params": self.params,
+            "return_output": self.return_output,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SubgraphStepSpec:
+        if not isinstance(data, Mapping):
+            raise IntegrityError(
+                f"SubgraphStepSpec must be a mapping, got {type(data).__name__}"
+            )
+        sid, tref = data.get("step_id"), data.get("target_ref")
+        inp, par = data.get("inputs", {}), data.get("params", {})
+        ret_out = data.get("return_output", True)
+        if not isinstance(sid, str) or not isinstance(tref, str):
+            raise IntegrityError("SubgraphStepSpec.step_id and target_ref must be str")
+        if not isinstance(inp, Mapping) or not isinstance(par, Mapping):
+            raise IntegrityError("SubgraphStepSpec.inputs and params must be mappings")
+        if not isinstance(ret_out, bool):
+            raise IntegrityError("SubgraphStepSpec.return_output must be bool")
+        try:
+            return cls(
+                step_id=sid,
+                target_ref=tref,
+                inputs=dict(inp),
+                params=dict(par),
+                return_output=ret_out,
+            )
+        except ValueError as exc:
+            raise IntegrityError(f"Invalid SubgraphStepSpec: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class StepRunResult:
+    """Per-step serialized output & provenance returned by a coalesced subgraph run."""
+
+    step_id: str
+    stage_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    stage_meta: dict[str, Any] = field(default_factory=dict)
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        validate_slot(self.step_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "stage_outputs": self.stage_outputs,
+            "stage_meta": self.stage_meta,
+            "provenance": self.provenance,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StepRunResult:
+        if not isinstance(data, Mapping):
+            raise IntegrityError(f"StepRunResult must be a mapping, got {type(data).__name__}")
+        sid = data.get("step_id")
+        so = data.get("stage_outputs", {})
+        sm = data.get("stage_meta", {})
+        pr = data.get("provenance", {})
+        if not isinstance(sid, str):
+            raise IntegrityError("StepRunResult.step_id must be str")
+        if (
+            not isinstance(so, Mapping)
+            or not isinstance(sm, Mapping)
+            or not isinstance(pr, Mapping)
+        ):
+            raise IntegrityError("StepRunResult outputs/meta/provenance must be mappings")
+        try:
+            return cls(
+                step_id=sid,
+                stage_outputs={str(k): dict(v) for k, v in so.items()},
+                stage_meta=dict(sm),
+                provenance=dict(pr),
+            )
+        except ValueError as exc:
+            raise IntegrityError(f"Invalid StepRunResult: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -731,6 +1062,7 @@ class RunSpec:
     default_env_name: str = ""
     cost_usd_per_hour: str = "0.00"
     git_sha: str = ""
+    steps: tuple[SubgraphStepSpec, ...] = ()
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
@@ -749,9 +1081,17 @@ class RunSpec:
         check_manifest_relpath(self.result_relpath)
         if not self.dirty and (self.dirty_bundle_ref is not None or self.dirty_deleted_paths):
             raise ValueError("Clean RunSpec cannot carry dirty_bundle_ref or dirty_deleted_paths")
+        if self.steps:
+            seen_ids: set[str] = set()
+            for idx, step in enumerate(self.steps):
+                if step.step_id in seen_ids:
+                    raise IntegrityError(f"Duplicate SubgraphStepSpec.step_id: {step.step_id!r}")
+                seen_ids.add(step.step_id)
+                _validate_step_refs_in_node(step.inputs, step_index=idx)
+                _validate_step_refs_in_node(step.params, step_index=idx)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "kind": "work_run_spec/v0",
             "run_id": self.run_id,
             "target_ref": self.target_ref,
@@ -771,6 +1111,9 @@ class RunSpec:
             "cost_usd_per_hour": self.cost_usd_per_hour,
             "git_sha": self.git_sha,
         }
+        if self.steps:
+            d["steps"] = [s.to_dict() for s in self.steps]
+        return d
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunSpec:
@@ -808,6 +1151,12 @@ class RunSpec:
                     f"RunSpec.dirty_deleted_paths entries must be str, got {item!r}"
                 )
             deleted_paths.append(item)
+        steps_raw = data.get("steps", ())
+        if isinstance(steps_raw, str | bytes) or not isinstance(steps_raw, Sequence):
+            raise IntegrityError(
+                f"RunSpec.steps must be a sequence, got {type(steps_raw).__name__}"
+            )
+        steps = tuple(SubgraphStepSpec.from_dict(item) for item in steps_raw)
         run_id_raw, target_ref_raw = data.get("run_id"), data.get("target_ref")
         if not isinstance(run_id_raw, str) or not isinstance(target_ref_raw, str):
             raise IntegrityError("RunSpec.run_id and target_ref must be str")
@@ -849,6 +1198,7 @@ class RunSpec:
             default_env_name=def_env_raw,
             cost_usd_per_hour=rate_raw,
             git_sha=sha_raw,
+            steps=steps,
         )
 
 
@@ -899,9 +1249,12 @@ class RunResult:
     provenance: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     stage_runs: tuple[StageRunRecord, ...] = ()
+    step_results: tuple[StepRunResult, ...] = ()
+    container_io: ContainerIoStats | None = None
+    container_wall_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "kind": "work_run_result/v0",
             "run_id": self.run_id,
             "status": self.status,
@@ -912,6 +1265,13 @@ class RunResult:
             "error": self.error,
             "stage_runs": [r.to_dict() for r in self.stage_runs],
         }
+        if self.step_results:
+            d["step_results"] = [sr.to_dict() for sr in self.step_results]
+        if self.container_io is not None:
+            d["container_io"] = self.container_io.to_dict()
+        if self.container_wall_s > 0.0:
+            d["container_wall_s"] = self.container_wall_s
+        return d
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunResult:
@@ -933,6 +1293,9 @@ class RunResult:
         sm_raw = data.get("stage_meta", {})
         prov_raw = data.get("provenance", {})
         sr_raw = data.get("stage_runs", ())
+        steps_raw = data.get("step_results", ())
+        cio_raw = data.get("container_io")
+        cwall_raw = data.get("container_wall_s", 0.0)
         if (
             not isinstance(so_raw, Mapping)
             or not isinstance(sm_raw, Mapping)
@@ -943,6 +1306,15 @@ class RunResult:
             raise IntegrityError(
                 f"RunResult.stage_runs must be a sequence, got {type(sr_raw).__name__}"
             )
+        if isinstance(steps_raw, str | bytes) or not isinstance(steps_raw, Sequence):
+            raise IntegrityError(
+                f"RunResult.step_results must be a sequence, got {type(steps_raw).__name__}"
+            )
+        if isinstance(cwall_raw, bool) or not isinstance(cwall_raw, int | float):
+            raise IntegrityError(f"Invalid RunResult.container_wall_s: {cwall_raw!r}")
+        cwall_f = float(cwall_raw)
+        if not math.isfinite(cwall_f) or cwall_f < 0.0:
+            raise IntegrityError(f"Invalid RunResult.container_wall_s: {cwall_raw!r}")
         return cls(
             run_id=str(data["run_id"]),
             status=status,
@@ -952,6 +1324,11 @@ class RunResult:
             provenance=dict(prov_raw),
             error=str(data.get("error", "")),
             stage_runs=tuple(StageRunRecord.from_dict(r) for r in sr_raw),
+            step_results=tuple(StepRunResult.from_dict(s) for s in steps_raw),
+            container_io=(
+                ContainerIoStats.from_dict(cio_raw) if cio_raw is not None else None
+            ),
+            container_wall_s=cwall_f,
         )
 
 
@@ -1182,6 +1559,7 @@ def execute_run_spec(
     eff_backing_gcs: BackingBlobBackend | None = (
         backing_gcs if backing_gcs is not None else backing_gcs_from_env()
     )
+    container_t0 = time.monotonic()
     with LocalStore(
         Path(cas_dir),
         backing_dir=eff_backing,
@@ -1215,8 +1593,14 @@ def execute_run_spec(
                     str(eff_src),
                     *[p for p in old_sys_path if Path(p or ".").resolve() != base_src],
                 ]
-                root_pkg = validate_target_ref(spec.target_ref)[0].split(".", 1)[0]
-                _evict_modules_under(base_src, root_pkg)
+                root_pkgs: set[str] = set()
+                if spec.steps:
+                    for st_spec in spec.steps:
+                        root_pkgs.add(validate_target_ref(st_spec.target_ref)[0].split(".", 1)[0])
+                else:
+                    root_pkgs.add(validate_target_ref(spec.target_ref)[0].split(".", 1)[0])
+                for r_pkg in sorted(root_pkgs):
+                    _evict_modules_under(base_src, r_pkg)
                 pp_parts = [
                     p
                     for p in (old_pythonpath.split(os.pathsep) if old_pythonpath else [])
@@ -1232,14 +1616,6 @@ def execute_run_spec(
                     os.environ["PYTHONPATH"] = os.pathsep.join([str(eff_src), *pp_parts])
             os.chdir(eff_src)
 
-            target_obj = _load_target_from_ref(spec.target_ref)
-            hints = _safe_hints(target_obj.fn)
-            call_kwargs: dict[str, Any] = {
-                k: decode_spec_value(n, hints.get(k, Any)) for k, n in spec.inputs.items()
-            }
-            for k, v in spec.params.items():
-                call_kwargs[k] = decode_spec_value(v, hints.get(k, Any))
-
             if models_lock_path is not None:
                 ml_p = Path(models_lock_path)
                 if not ml_p.is_file():
@@ -1249,49 +1625,179 @@ def execute_run_spec(
                 default_ml = eff_src / "models.lock.json"
                 models_lock = load_models_lock(default_ml) if default_ml.is_file() else {}
 
-            ex = LocalInProcExecutor(
-                store,
-                env_compat_key=spec.env_compat_key,
-                project_roots=[eff_src],
-                models_lock=models_lock,
-                models_root=models_root,
-                dirty=spec.dirty,
-                pinned_env=spec.env_name or None,
-                pinned_default_env=spec.default_env_name or None,
-                runner_node=spec.target_name,
-                run_id_prefix=spec.run_id,
-                git_sha=spec.git_sha or None,
-                cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
-                release_backed_inputs=True,
-                stderr=stderr or sys.stderr,
-            )
-            with use_executor(ex):
-                raw_out = (
-                    target_obj.run(**call_kwargs)
-                    if isinstance(target_obj, Stage)
-                    else target_obj(**call_kwargs)
+            if spec.steps:
+                ex = LocalInProcExecutor(
+                    store,
+                    env_compat_key=spec.env_compat_key,
+                    project_roots=[eff_src],
+                    models_lock=models_lock,
+                    models_root=models_root,
+                    dirty=spec.dirty,
+                    pinned_env=spec.env_name or None,
+                    pinned_default_env=spec.default_env_name or None,
+                    runner_node=spec.target_name,
+                    run_id_prefix=spec.run_id,
+                    git_sha=spec.git_sha or None,
+                    cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
+                    release_backed_inputs=True,
+                    stderr=stderr or sys.stderr,
                 )
+                step_ext_digests: list[set[str]] = []
+                last_consumer: dict[int, int] = {}
+                for idx, st_spec in enumerate(spec.steps):
+                    dset: set[str] = set()
+                    _collect_wire_handle_digests(st_spec.inputs, dset)
+                    _collect_wire_handle_digests(st_spec.params, dset)
+                    step_ext_digests.append(dset)
+                    refs_here: set[int] = set()
+                    _collect_wire_step_refs(st_spec.inputs, refs_here)
+                    _collect_wire_step_refs(st_spec.params, refs_here)
+                    for ref_i in refs_here:
+                        last_consumer[ref_i] = max(last_consumer.get(ref_i, -1), idx)
 
-            out_artifacts = tuple(
-                enrich_output_artifact(
-                    OutputArtifact(
-                        slot=slot,
-                        filename=h.filename,
-                        ref=(
-                            h.ref
-                            or (
-                                store.put_file(h.path)
-                                if isinstance(h, File)
-                                else store.put_dir(h.path)
+                step_values: list[Any] = []
+                step_out_digests: list[set[str]] = []
+                step_results: list[StepRunResult] = []
+                all_out_artifacts: list[OutputArtifact] = []
+                last_stage_outputs: dict[str, dict[str, Any]] = {}
+                last_stage_meta: dict[str, Any] = {}
+
+                with use_executor(ex):
+                    for idx, st_spec in enumerate(spec.steps):
+                        st_obj = _load_target_from_ref(st_spec.target_ref)
+                        if not isinstance(st_obj, Stage):
+                            raise TypeError(
+                                f"Subgraph step {st_spec.step_id!r} ({st_spec.target_ref!r}) "
+                                "must resolve to a @stage"
                             )
-                        ),
-                    ),
-                    store.get_bytes,
+                        live_future: set[str] = set()
+                        for fut_i in range(idx + 1, len(spec.steps)):
+                            live_future.update(step_ext_digests[fut_i])
+                        for prev_i in range(idx):
+                            if last_consumer.get(prev_i, -1) > idx:
+                                live_future.update(step_out_digests[prev_i])
+                        ex.set_keep_backed_digests(live_future)
+
+                        def _resolve_ref(
+                            ref_idx: int,
+                            path: Sequence[str | int],
+                            _cur_idx: int = idx,
+                        ) -> Any:
+                            if not (0 <= ref_idx < _cur_idx):
+                                raise IntegrityError(
+                                    f"Step {_cur_idx} cannot reference step {ref_idx}"
+                                )
+                            return _traverse_step_output(step_values[ref_idx], path)
+
+                        st_hints = _safe_hints(st_obj.fn)
+                        st_kwargs: dict[str, Any] = {
+                            k: decode_spec_value(
+                                n, st_hints.get(k, Any), step_resolver=_resolve_ref
+                            )
+                            for k, n in st_spec.inputs.items()
+                        }
+                        for k, v in st_spec.params.items():
+                            st_kwargs[k] = decode_spec_value(
+                                v, st_hints.get(k, Any), step_resolver=_resolve_ref
+                            )
+                        val = st_obj.run(**st_kwargs)
+                        step_values.append(val)
+                        out_d = {
+                            h.ref.digest
+                            for _, h in collect_output_handles(val)
+                            if h.ref is not None
+                        }
+                        step_out_digests.append(out_d)
+                        st_outputs, st_meta = serialize_stage_output(val, store)
+                        st_prov = (
+                            ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+                        )
+                        if st_spec.return_output:
+                            step_results.append(
+                                StepRunResult(
+                                    step_id=st_spec.step_id,
+                                    stage_outputs=st_outputs,
+                                    stage_meta=st_meta,
+                                    provenance=st_prov,
+                                )
+                            )
+                        last_stage_outputs, last_stage_meta = st_outputs, st_meta
+                        if idx == len(spec.steps) - 1:
+                            all_out_artifacts = [
+                                enrich_output_artifact(
+                                    OutputArtifact(
+                                        slot=slot,
+                                        filename=h.filename,
+                                        ref=(
+                                            h.ref
+                                            or (
+                                                store.put_file(h.path)
+                                                if isinstance(h, File)
+                                                else store.put_dir(h.path)
+                                            )
+                                        ),
+                                    ),
+                                    store.get_bytes,
+                                )
+                                for slot, h in collect_output_handles(val)
+                            ]
+                out_artifacts = tuple(all_out_artifacts)
+                stage_outputs, stage_meta = last_stage_outputs, last_stage_meta
+                prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+                final_step_results = tuple(step_results)
+            else:
+                target_obj = _load_target_from_ref(spec.target_ref)
+                hints = _safe_hints(target_obj.fn)
+                call_kwargs: dict[str, Any] = {
+                    k: decode_spec_value(n, hints.get(k, Any)) for k, n in spec.inputs.items()
+                }
+                for k, v in spec.params.items():
+                    call_kwargs[k] = decode_spec_value(v, hints.get(k, Any))
+
+                ex = LocalInProcExecutor(
+                    store,
+                    env_compat_key=spec.env_compat_key,
+                    project_roots=[eff_src],
+                    models_lock=models_lock,
+                    models_root=models_root,
+                    dirty=spec.dirty,
+                    pinned_env=spec.env_name or None,
+                    pinned_default_env=spec.default_env_name or None,
+                    runner_node=spec.target_name,
+                    run_id_prefix=spec.run_id,
+                    git_sha=spec.git_sha or None,
+                    cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
+                    release_backed_inputs=isinstance(target_obj, Stage),
+                    stderr=stderr or sys.stderr,
                 )
-                for slot, h in collect_output_handles(raw_out)
-            )
-            stage_outputs, stage_meta = serialize_stage_output(raw_out, store)
-            prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+                with use_executor(ex):
+                    raw_out = (
+                        target_obj.run(**call_kwargs)
+                        if isinstance(target_obj, Stage)
+                        else target_obj(**call_kwargs)
+                    )
+
+                out_artifacts = tuple(
+                    enrich_output_artifact(
+                        OutputArtifact(
+                            slot=slot,
+                            filename=h.filename,
+                            ref=(
+                                h.ref
+                                or (
+                                    store.put_file(h.path)
+                                    if isinstance(h, File)
+                                    else store.put_dir(h.path)
+                                )
+                            ),
+                        ),
+                        store.get_bytes,
+                    )
+                    for slot, h in collect_output_handles(raw_out)
+                )
+                stage_outputs, stage_meta = serialize_stage_output(raw_out, store)
+                prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+                final_step_results = ()
 
             # Flush ALL async backing uploads (blobs before AC) BEFORE publishing result.json!
             flush_t0 = time.monotonic()
@@ -1309,10 +1815,26 @@ def execute_run_spec(
                     f"flush {flush_s:.1f}s, via={b_stats.transport})\n"
                 )
                 eff_stderr.flush()
+            container_wall_s = max(0.0, round(time.monotonic() - container_t0, 4))
+            c_io = ContainerIoStats(
+                run_id=spec.run_id,
+                ts_ms=int(time.time() * 1000),
+                runner_node=spec.target_name,
+                hydrated_bytes=b_stats.hydrated_bytes,
+                hydrate_s=round(b_stats.hydrate_wall_s, 4),
+                mirrored_bytes=b_stats.mirrored_bytes,
+                mirror_s=round(max(b_stats.mirror_wall_s, flush_s), 4),
+                flush_s=round(flush_s, 4),
+                cold_start_s=0.0,
+                transport=b_stats.transport,
+            )
             res = RunResult(
                 run_id=spec.run_id, status="succeeded", outputs=out_artifacts,
                 stage_outputs=stage_outputs, stage_meta=stage_meta, provenance=prov_dict,
                 stage_runs=tuple(ex.recorded_stage_runs),
+                step_results=final_step_results,
+                container_io=c_io,
+                container_wall_s=container_wall_s,
             )
             _write_atomic_bytes(
                 result_dest, (json.dumps(res.to_dict(), indent=2, sort_keys=True) + "\n").encode()

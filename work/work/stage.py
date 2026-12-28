@@ -64,6 +64,18 @@ PathKey = tuple[str | int, ...]
 
 _out_var: contextvars.ContextVar[Path | None] = contextvars.ContextVar("work_out", default=None)
 _exec_var: contextvars.ContextVar[Executor | None] = contextvars.ContextVar("work_ex", default=None)
+_parallel_depth_var: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "work_par_depth", default=0
+)
+_parallel_path_var: contextvars.ContextVar[tuple[tuple[int, int], ...]] = contextvars.ContextVar(
+    "work_par_path", default=()
+)
+_parallel_wave_counter_var: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "work_par_wave_counter", default=None
+)
+_workflow_dispatch_ids_var: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "work_wf_dispatch_ids", default=frozenset()
+)
 _registered_stages: dict[str, list[str]] = {}
 _registered_workflows: dict[str, list[str]] = {}
 
@@ -108,6 +120,27 @@ def use_executor(executor: Executor) -> Iterator[Executor]:
 
 def active_executor() -> Executor | None:
     return _exec_var.get()
+
+
+def in_parallel_context() -> bool:
+    """Return True when executing inside a multi-branch `run_parallel(...)` worker."""
+    return _parallel_depth_var.get() > 0
+
+
+def current_parallel_branch() -> tuple[tuple[int, int], ...] | None:
+    """Return the active nested `(wave_id, branch_idx)` path, or `None` outside `run_parallel`."""
+    path = _parallel_path_var.get()
+    return path if path else None
+
+
+@contextmanager
+def reset_parallel_wave_counter() -> Iterator[None]:
+    """Scope deterministic `run_parallel` wave IDs to a single workflow trace/replay pass."""
+    tok = _parallel_wave_counter_var.set([0])
+    try:
+        yield
+    finally:
+        _parallel_wave_counter_var.reset(tok)
 
 
 @overload
@@ -165,10 +198,31 @@ def run_parallel(
     if len(thunks) == 1:
         return (thunks[0](),)
     eff_workers = len(thunks) if max_workers is None else min(len(thunks), max_workers)
+    cur_depth = _parallel_depth_var.get()
+    cur_path = _parallel_path_var.get()
+    counter = _parallel_wave_counter_var.get()
+    if counter is not None:
+        wave_id = counter[0]
+        counter[0] += 1
+    else:
+        wave_id = 0
+
+    def _run_branch(branch_idx: int, fn: Callable[[], Any]) -> Any:
+        d_tok = _parallel_depth_var.set(cur_depth + 1)
+        p_tok = _parallel_path_var.set((*cur_path, (wave_id, branch_idx)))
+        try:
+            return fn()
+        finally:
+            _parallel_path_var.reset(p_tok)
+            _parallel_depth_var.reset(d_tok)
+
     with ThreadPoolExecutor(
         max_workers=eff_workers, thread_name_prefix="work-parallel"
     ) as pool:
-        futures = [pool.submit(contextvars.copy_context().run, thunk) for thunk in thunks]
+        futures = [
+            pool.submit(contextvars.copy_context().run, _run_branch, idx, thunk)
+            for idx, thunk in enumerate(thunks)
+        ]
         wait(futures)
     return tuple(fut.result() for fut in futures)
 
@@ -264,6 +318,16 @@ class Stage(Generic[P, R]):
         return self._resources_spec(**{k: v for k, v in bound_args.items() if k in params})
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        ex = _exec_var.get()
+        if ex is not None and not in_parallel_context():
+            wf_runner = getattr(ex, "run_workflow", None)
+            active_ids = _workflow_dispatch_ids_var.get()
+            if callable(wf_runner) and id(self) not in active_ids:
+                tok = _workflow_dispatch_ids_var.set(active_ids | {id(self)})
+                try:
+                    return wf_runner(self, args, kwargs)  # type: ignore[no-any-return]
+                finally:
+                    _workflow_dispatch_ids_var.reset(tok)
         return self.fn(*args, **kwargs)
 
     def _require_executor(self, method: str) -> Executor:
@@ -324,6 +388,16 @@ class Workflow(Generic[P, R]):
         _record_symbol(_registered_workflows, fn)
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        ex = _exec_var.get()
+        if ex is not None and not in_parallel_context():
+            wf_runner = getattr(ex, "run_workflow", None)
+            active_ids = _workflow_dispatch_ids_var.get()
+            if callable(wf_runner) and id(self) not in active_ids:
+                tok = _workflow_dispatch_ids_var.set(active_ids | {id(self)})
+                try:
+                    return wf_runner(self, args, kwargs)  # type: ignore[no-any-return]
+                finally:
+                    _workflow_dispatch_ids_var.reset(tok)
         return self.fn(*args, **kwargs)
 
 

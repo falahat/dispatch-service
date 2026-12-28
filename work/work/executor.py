@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -1073,6 +1074,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.git_sha = git_sha
         self.cost_usd_per_hour = cost_usd_per_hour
         self.release_backed_inputs = release_backed_inputs
+        self._keep_backed_digests: frozenset[str] = frozenset()
         self.gpu_lock_path: Path = (
             Path(gpu_lock_path)
             if gpu_lock_path is not None
@@ -1173,6 +1175,11 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         entries = _validate_manifest(json.loads(raw.decode("utf-8")))
         return {str(item["address"]) for item in entries}
 
+    def set_keep_backed_digests(self, digests: AbstractSet[str]) -> None:
+        """Protect `digests` (and their manifest children) from post-stage backed release."""
+        with self._state_lock:
+            self._keep_backed_digests = frozenset(digests)
+
     def _collect_local_input_digests(
         self, cas_inputs: Mapping[str, Mapping[str, Any]], *, exclude_from: Any
     ) -> set[str]:
@@ -1184,7 +1191,18 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             digests.add(addr)
             if desc.get("kind") == "manifest":
                 digests.update(self._expand_local_manifest_digests(addr))
+        with self._state_lock:
+            keep = self._keep_backed_digests
         protected: set[str] = set()
+        for d in keep:
+            protected.add(d)
+            if (raw := self.store.read_local_bytes_if_present(d)) is not None:
+                if raw.startswith(b"{") and b'"manifest/v0"' in raw[:128]:
+                    try:
+                        entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+                        protected.update(str(item["address"]) for item in entries)
+                    except (ValueError, UnicodeDecodeError):
+                        pass
         for _, h in extract_handles_with_paths(exclude_from):
             if h.ref is None:
                 continue
@@ -1346,6 +1364,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                 if (
                     self.release_backed_inputs
                     and self.store.backing_dir is not None
+                    and self.store.max_local_bytes is None
                     and not has_unpersisted_handle_under(raw, self.store.blobs_dir)
                 ):
                     self.store.release_mirrored_blobs(

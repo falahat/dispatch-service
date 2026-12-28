@@ -29,6 +29,7 @@ from .types import (
     ActionRecord,
     ArtifactRef,
     CasMissError,
+    ContainerIoStats,
     IntegrityError,
     StageRunRecord,
     StageRunStatus,
@@ -61,6 +62,7 @@ class BackingTransferStats:
     mirrored_blobs: int
     mirror_wall_s: float
     transport: str = "fuse"
+    hydrate_wall_s: float = 0.0
 
 
 class BackingBlobBackend(Protocol):
@@ -489,6 +491,10 @@ class Store(Protocol):
         limit: int = 100,
     ) -> list[StageRunRecord]: ...
     def known_stage_run_ids(self) -> set[str]: ...
+    def record_container_io(self, stats: ContainerIoStats) -> bool: ...
+    def query_container_io(
+        self, *, runner_node: str | None = None, limit: int = 32
+    ) -> list[ContainerIoStats]: ...
 
 
 _SCHEMA = (
@@ -522,6 +528,14 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_stage_runs_op_gpu_ts "
     "ON stage_runs (op, gpu_model, status, ts_ms DESC);"
     "CREATE INDEX IF NOT EXISTS idx_stage_runs_ts ON stage_runs (ts_ms DESC);"
+    "CREATE TABLE IF NOT EXISTS container_io ("
+    "run_id TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL, runner_node TEXT NOT NULL,"
+    "hydrated_bytes INTEGER NOT NULL DEFAULT 0, hydrate_s REAL NOT NULL DEFAULT 0.0,"
+    "mirrored_bytes INTEGER NOT NULL DEFAULT 0, mirror_s REAL NOT NULL DEFAULT 0.0,"
+    "flush_s REAL NOT NULL DEFAULT 0.0, cold_start_s REAL NOT NULL DEFAULT 0.0,"
+    "transport TEXT NOT NULL DEFAULT 'fuse');"
+    "CREATE INDEX IF NOT EXISTS idx_container_io_node_ts "
+    "ON container_io (runner_node, ts_ms DESC);"
 )
 
 _STAGE_RUN_INSERT_SQL = (
@@ -766,6 +780,59 @@ class _SqliteAcIndex:
     def known_stage_run_ids(self) -> set[str]:
         return {str(r[0]) for r in self._rows("SELECT DISTINCT run_id FROM stage_runs")}
 
+    def record_container_io(self, stats: ContainerIoStats) -> bool:
+        return (
+            self._run(
+                "INSERT OR IGNORE INTO container_io ("
+                "run_id, ts_ms, runner_node, hydrated_bytes, hydrate_s,"
+                "mirrored_bytes, mirror_s, flush_s, cold_start_s, transport"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    stats.run_id,
+                    stats.ts_ms,
+                    stats.runner_node,
+                    stats.hydrated_bytes,
+                    stats.hydrate_s,
+                    stats.mirrored_bytes,
+                    stats.mirror_s,
+                    stats.flush_s,
+                    stats.cold_start_s,
+                    stats.transport,
+                ),
+            )
+            > 0
+        )
+
+    def query_container_io(
+        self, *, runner_node: str | None = None, limit: int = 32
+    ) -> list[ContainerIoStats]:
+        if isinstance(limit, bool) or limit <= 0:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        if runner_node is not None:
+            sql = (
+                "SELECT * FROM container_io WHERE runner_node=? "
+                "ORDER BY ts_ms DESC LIMIT ?"
+            )
+            rows = self._rows(sql, (runner_node, int(limit)))
+        else:
+            sql = "SELECT * FROM container_io ORDER BY ts_ms DESC LIMIT ?"
+            rows = self._rows(sql, (int(limit),))
+        return [
+            ContainerIoStats(
+                run_id=str(r["run_id"]),
+                ts_ms=int(r["ts_ms"]),
+                runner_node=str(r["runner_node"]),
+                hydrated_bytes=int(r["hydrated_bytes"]),
+                hydrate_s=float(r["hydrate_s"]),
+                mirrored_bytes=int(r["mirrored_bytes"]),
+                mirror_s=float(r["mirror_s"]),
+                flush_s=float(r["flush_s"]),
+                cold_start_s=float(r["cold_start_s"]),
+                transport=str(r["transport"]),
+            )
+            for r in rows
+        ]
+
 
 class _IndexedStoreMixin:
     _index: _SqliteAcIndex
@@ -846,6 +913,14 @@ class _IndexedStoreMixin:
     def known_stage_run_ids(self) -> set[str]:
         return self._index.known_stage_run_ids()
 
+    def record_container_io(self, stats: ContainerIoStats) -> bool:
+        return self._index.record_container_io(stats)
+
+    def query_container_io(
+        self, *, runner_node: str | None = None, limit: int = 32
+    ) -> list[ContainerIoStats]:
+        return self._index.query_container_io(runner_node=runner_node, limit=limit)
+
 
 @dataclass(frozen=True, slots=True)
 class _LocalBlobEntry:
@@ -911,6 +986,9 @@ class LocalStore(_IndexedStoreMixin):
         self._sync_mirror_in_flight: set[str] = set()
         self._backing_hydrated_bytes: int = 0
         self._backing_hydrated_blobs: int = 0
+        self._backing_hydrate_wall_s: float = 0.0
+        self._hydrate_active_count: int = 0
+        self._hydrate_span_start: float | None = None
         self._backing_mirrored_bytes: int = 0
         self._backing_mirrored_blobs: int = 0
         self._backing_mirror_wall_s: float = 0.0
@@ -941,9 +1019,14 @@ class LocalStore(_IndexedStoreMixin):
     def backing_stats(self) -> BackingTransferStats:
         """Return cumulative backing-store hydration and mirror counters for this session."""
         with self._backing_lock:
-            extra_s = (
+            extra_m = (
                 max(0.0, time.monotonic() - self._mirror_span_start)
                 if self._mirror_span_start is not None
+                else 0.0
+            )
+            extra_h = (
+                max(0.0, time.monotonic() - self._hydrate_span_start)
+                if self._hydrate_span_start is not None
                 else 0.0
             )
             return BackingTransferStats(
@@ -951,12 +1034,13 @@ class LocalStore(_IndexedStoreMixin):
                 hydrated_blobs=self._backing_hydrated_blobs,
                 mirrored_bytes=self._backing_mirrored_bytes,
                 mirrored_blobs=self._backing_mirrored_blobs,
-                mirror_wall_s=self._backing_mirror_wall_s + extra_s,
+                mirror_wall_s=self._backing_mirror_wall_s + extra_m,
                 transport=(
                     self._backing_gcs.transport_label
                     if self._backing_gcs is not None
                     else "fuse"
                 ),
+                hydrate_wall_s=self._backing_hydrate_wall_s + extra_h,
             )
 
     def _mark_confirmed_mirrored(self, digest: str, size_bytes: int) -> None:
@@ -1001,6 +1085,21 @@ class LocalStore(_IndexedStoreMixin):
                 self._mark_confirmed_mirrored(d, sz)
                 confirmed_any = True
         return confirmed_any
+
+    def _begin_hydrate_span(self) -> None:
+        with self._backing_lock:
+            if self._hydrate_active_count == 0 and self._hydrate_span_start is None:
+                self._hydrate_span_start = time.monotonic()
+            self._hydrate_active_count += 1
+
+    def _end_hydrate_span(self) -> None:
+        with self._backing_lock:
+            self._hydrate_active_count = max(0, self._hydrate_active_count - 1)
+            if self._hydrate_active_count == 0 and self._hydrate_span_start is not None:
+                self._backing_hydrate_wall_s += max(
+                    0.0, time.monotonic() - self._hydrate_span_start
+                )
+                self._hydrate_span_start = None
 
     def _record_backing_hydrated(self, num_bytes: int) -> None:
         with self._backing_lock:
@@ -1465,6 +1564,7 @@ class LocalStore(_IndexedStoreMixin):
                     if already_present:
                         continue
                     tmp = self.blobs_dir / f".hyd.{os.getpid()}.{uuid.uuid4().hex}"
+                    self._begin_hydrate_span()
                     try:
                         if self._backing_gcs is not None:
                             actual_digest = self._backing_gcs.hydrate_blob_to_temp(
@@ -1482,6 +1582,7 @@ class LocalStore(_IndexedStoreMixin):
                         self._touch_lru(digest)
                         return local
                     finally:
+                        self._end_hydrate_span()
                         _unlink_force(tmp)
             except BaseException as exc:
                 my_flight.error = exc

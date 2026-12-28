@@ -54,6 +54,7 @@ from .executor import (
 )
 from .gcs import GcsCasClient, validate_run_id
 from .gcs_http import backing_gcs_from_env
+from .graph_plan import optimize_workflow_plan
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
 from .overlay import resolve_git_toplevel
@@ -1131,11 +1132,77 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         )
         planner.trace(target, plan_kw)
         if exec_target == "auto" and platform.targets:
-            cand_names = ", ".join(c.node for c in planner.candidates)
-            stdout.write(
-                f"  workflow {wf_name} (auto per-stage routing; candidates: {cand_names}):\n"
+            opt = optimize_workflow_plan(
+                planner.traced_nodes,
+                planner.entries,
+                platform=platform,
+                candidates=planner.candidates,
+                policy=policy,
+                budget_usd=budget,
+                traced_complete=planner.traced_complete,
+                io_reader=store,
             )
-        elif any(e.blocked_error is not None or e.target_tier is None for e in planner.entries):
+            cand_names = ", ".join(c.node for c in planner.candidates)
+            tot_parts: list[str] = []
+            if opt.total_wall_s is not None:
+                tot_parts.append(f"~{opt.total_wall_s:.1f}s")
+            if opt.total_cost_usd is not None:
+                tot_parts.append(f"~${opt.total_cost_usd:.2f}")
+            tot_s = f"; total {', '.join(tot_parts)}" if tot_parts else ""
+            stdout.write(
+                f"  workflow {wf_name} (auto per-stage routing; candidates: {cand_names}{tot_s}):\n"
+            )
+            batch_num = 0
+            for batch in opt.batches:
+                if batch.kind == "cloud_batch" and len(batch.node_indices) > 1:
+                    batch_num += 1
+                    ov = batch.container_overhead
+                    b_parts = [f"{len(batch.node_indices)} stages coalesced"]
+                    if (
+                        ov.hydrate_bytes > 0
+                        or ov.cold_start_s > 0.0
+                        or ov.unoverlapped_mirror_s > 0.0
+                    ):
+                        b_parts.append(
+                            f"io/cold ~{ov.total_overhead_s:.1f}s/${ov.overhead_usd:.2f} "
+                            f"(hydrate {format_bytes(ov.hydrate_bytes)})"
+                        )
+                    if batch.total_wall_s is not None and batch.total_cost_usd is not None:
+                        b_parts.append(
+                            f"est ~{batch.total_wall_s:.1f}s/${batch.total_cost_usd:.2f}"
+                        )
+                    if (
+                        batch.coalesced_saved_s >= 0.1
+                        or batch.coalesced_saved_usd >= Decimal("0.01")
+                    ):
+                        b_parts.append(
+                            f"saves ~{batch.coalesced_saved_s:.1f}s/"
+                            f"${batch.coalesced_saved_usd:.2f} vs split"
+                        )
+                    stdout.write(
+                        f"    [batch #{batch_num}: {batch.target_node} — {'; '.join(b_parts)}]\n"
+                    )
+                    for n_idx in batch.node_indices:
+                        _emit_planned_entry(
+                            opt.entries[n_idx],
+                            indent="      ",
+                            local_has_backing=(store.backing_dir is not None),
+                            stdout=stdout,
+                        )
+                else:
+                    for n_idx in batch.node_indices:
+                        _emit_planned_entry(
+                            opt.entries[n_idx],
+                            indent="    ",
+                            local_has_backing=(store.backing_dir is not None),
+                            stdout=stdout,
+                        )
+            if not planner.traced_complete:
+                stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
+            if opt.blocked_error is not None:
+                raise opt.blocked_error
+            return 0
+        if any(e.blocked_error is not None or e.target_tier is None for e in planner.entries):
             stdout.write(f"  workflow {wf_name} (dynamic DAG):\n")
         else:
             stdout.write(f"  workflow {wf_name} (dynamic DAG) -> local ($0.00)\n")

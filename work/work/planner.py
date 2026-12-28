@@ -76,10 +76,12 @@ from .stage import (
     _UnmaterializedProxy,
     _unwrap_opt,
     compute_handle_stats_map,
+    current_parallel_branch,
     extract_input_meta,
     extract_output_meta,
     extract_stage_inputs,
     reconstruct_stage_output,
+    reset_parallel_wave_counter,
     transform_models_in_args,
     use_executor,
 )
@@ -113,6 +115,10 @@ __all__ = [
     "PinnedWorkflowEstimate",
     "PlannedStageEntry",
     "ResolvedEnv",
+    "StepOutputOrigin",
+    "TracedExternalInput",
+    "TracedInternalDep",
+    "TracedStageCall",
     "annotate_candidates_with_input_transfers",
     "compute_max_cost_usd",
     "compute_task_timeout_s",
@@ -715,6 +721,7 @@ def unmaterialized_output(
     pred_meta: Any = None,
     pred_stats: Mapping[str, Mapping[str, int]] | None = None,
     slot_name: str = "",
+    allow_predicted_scalars: bool = True,
 ) -> Any:
     """Return an unmaterialized handle (with predicted meta/stats) or `_UnmaterializedProxy`."""
     inner = _unwrap_opt(tp)
@@ -722,7 +729,11 @@ def unmaterialized_output(
     if origin in (File, Dir):
         meta_t = get_args(inner)[0] if get_args(inner) else Any
         unwrapped = _unwrap_scalar_meta(meta_t, pred_meta)
-        coerced_ok, typed_meta = _try_coerce_predicted_meta(meta_t, pred_meta)
+        coerced_ok, typed_meta = (
+            _try_coerce_predicted_meta(meta_t, pred_meta)
+            if allow_predicted_scalars
+            else (False, None)
+        )
         eff_meta: Any = typed_meta if coerced_ok else _UnmaterializedProxy()
         eff_slot = _slot_key(slot_name or "out")
         slot_stats: Mapping[str, int] | None = None
@@ -765,6 +776,7 @@ def unmaterialized_output(
                 pred_meta=pred_meta,
                 pred_stats=pred_stats,
                 slot_name=slot_name,
+                allow_predicted_scalars=allow_predicted_scalars,
             )
         return _UnmaterializedProxy()
     if origin is tuple:
@@ -785,6 +797,7 @@ def unmaterialized_output(
                         pred_meta=elem_raw,
                         pred_stats=pred_stats,
                         slot_name=elem_key,
+                        allow_predicted_scalars=allow_predicted_scalars,
                     )
                 )
             return tuple(elems)
@@ -807,8 +820,9 @@ def unmaterialized_output(
                     pred_meta=f_pm,
                     pred_stats=pred_stats,
                     slot_name=child_slot,
+                    allow_predicted_scalars=allow_predicted_scalars,
                 )
-            elif pred_map is not None and f.name in pred_map:
+            elif allow_predicted_scalars and pred_map is not None and f.name in pred_map:
                 try:
                     dc_kw[f.name] = _coerce_value(f_tp, pred_map[f.name], strict=True)
                 except (TypeError, ValueError):
@@ -1357,6 +1371,68 @@ def probe_alt_cloud_cache(
 
 
 @dataclass(frozen=True)
+class StepOutputOrigin:
+    """Exact producer step index and traversal path for a symbolic output value."""
+
+    node_index: int
+    path: tuple[str | int, ...] = ()
+
+
+@dataclass(frozen=True)
+class TracedExternalInput:
+    """Unique concrete input entering a traced stage from outside the uncached workflow graph."""
+
+    key: str
+    size_bytes: int | None
+    present_local: bool
+    cloud_spec: CloudRunTargetSpec | None
+
+
+@dataclass(frozen=True)
+class TracedInternalDep:
+    """Dataflow edge from an earlier uncached traced stage output into a consumer stage."""
+
+    producer_index: int
+    path: tuple[str | int, ...]
+    size_bytes: int | None
+
+
+TraceCallKey = tuple[tuple[tuple[int, int], ...] | None, int]
+
+
+@dataclass(frozen=True)
+class TracedStageCall:
+    """Full graph node captured by `DryRunPlanExecutor` for exact DAG planning & coalescing."""
+
+    index: int
+    stage: Stage[Any, Any]
+    bound_args: dict[str, Any]
+    env_name: str
+    resources: Resources | None
+    cached: bool
+    call_key: TraceCallKey = (None, 0)
+    cached_value: Any = None
+    cache_record: ActionRecord | None = None
+    cache_target_node: str | None = None
+    cache_source: Literal["local", "gcs"] | None = None
+    candidates: tuple[TargetSpec, ...] = ()
+    predictions: Mapping[str, StagePrediction] = field(default_factory=dict)
+    predicted_output_bytes: int | None = None
+    external_inputs: tuple[TracedExternalInput, ...] = ()
+    internal_deps: tuple[TracedInternalDep, ...] = ()
+    parallel_branch: tuple[tuple[int, int], ...] | None = None
+    per_stage_budget_usd: Decimal | None = None
+    cost_estimate_usd: Decimal | None = None
+    blocked_error: BudgetExceededError | NoQualifiedTargetError | None = None
+    miss_reasons: tuple[str, ...] = ()
+    disqualified_reasons: tuple[str, ...] = ()
+    has_unpredicted_symbolic: bool = False
+    has_concrete_unknown_xfer: bool = False
+    suppressed_prediction: bool = False
+    symbolic_output: Any = None
+
+
+@dataclass(frozen=True)
 class PlannedStageEntry:
     op: str
     env_name: str
@@ -1459,6 +1535,12 @@ class DryRunPlanExecutor:
         explain_miss: bool = False,
         pinned_env: str | None = None,
         policy: RoutingPolicy | None = None,
+        allow_predicted_scalars: bool = True,
+        replay_results: Mapping[TraceCallKey, Any] | None = None,
+        replay_provs: Mapping[TraceCallKey, Provenance] | None = None,
+        pre_registered_refs: Mapping[str, tuple[ManifestBlobReader, CloudRunTargetSpec]] | None = (
+            None
+        ),
         cloudrun_executor_factory: (
             Callable[[CloudRunTargetSpec], CloudCacheClient] | None
         ) = None,
@@ -1491,6 +1573,9 @@ class DryRunPlanExecutor:
         self._explicit_dirty = dirty
         self.explain_miss = explain_miss
         self.pinned_env = pinned_env
+        self.allow_predicted_scalars = allow_predicted_scalars
+        self._replay_results: Mapping[TraceCallKey, Any] = replay_results or {}
+        self._replay_provs: Mapping[TraceCallKey, Provenance] = replay_provs or {}
         self.stderr = stderr or sys.stderr
         if exec_target == "local":
             self.candidates: tuple[TargetSpec, ...] = (local_target,)
@@ -1524,9 +1609,17 @@ class DryRunPlanExecutor:
         self._cloudrun_executors: dict[str, CloudCacheClient] = {}
         self._ref_readers: dict[str, ManifestBlobReader] = {}
         self._ref_target_specs: dict[str, CloudRunTargetSpec] = {}
+        if pre_registered_refs is not None:
+            for d, (rdr, tspec) in pre_registered_refs.items():
+                self._ref_readers[d] = rdr
+                self._ref_target_specs[d] = tspec
         self._symbolic_locations: dict[
             int, tuple[File[Any] | Dir[Any], CloudRunTargetSpec]
         ] = {}
+        self.symbolic_origins: dict[int, tuple[Any, StepOutputOrigin]] = {}
+        self.traced_nodes: list[TracedStageCall] = []
+        self._call_seq_by_branch: dict[tuple[tuple[int, int], ...] | None, int] = {}
+        self.last_trace_return: Any = None
         self._blob_reader = CompositeBlobReader(
             self.local_store,
             ref_readers=self._ref_readers,
@@ -1558,6 +1651,123 @@ class DryRunPlanExecutor:
         for handle in iter_handles(value):
             if handle.ref is None:
                 self._symbolic_locations[id(handle)] = (handle, target_spec)
+
+    def _register_symbolic_origins(
+        self, value: Any, node_index: int, path: tuple[str | int, ...] = ()
+    ) -> None:
+        if isinstance(value, _SymbolicFile | _SymbolicDir | _UnmaterializedProxy):
+            self.symbolic_origins[id(value)] = (value, StepOutputOrigin(node_index, path))
+            return
+        if isinstance(value, tuple):
+            if any(
+                isinstance(x, _SymbolicFile | _SymbolicDir | _UnmaterializedProxy)
+                for x in value
+            ):
+                self.symbolic_origins[id(value)] = (value, StepOutputOrigin(node_index, path))
+            for idx, item in enumerate(value):
+                self._register_symbolic_origins(item, node_index, (*path, idx))
+            return
+        if (
+            dataclasses.is_dataclass(value)
+            and not isinstance(value, type)
+            and not isinstance(value, File | Dir | ModelRef)
+        ):
+            if has_symbolic_value(value):
+                self.symbolic_origins[id(value)] = (value, StepOutputOrigin(node_index, path))
+            for f in dataclasses.fields(value):
+                if f.init:
+                    self._register_symbolic_origins(
+                        getattr(value, f.name), node_index, (*path, f.name)
+                    )
+
+    def _collect_node_io(
+        self, bound: Mapping[str, Any]
+    ) -> tuple[tuple[TracedExternalInput, ...], tuple[TracedInternalDep, ...]]:
+        ext_map: dict[str, TracedExternalInput] = {}
+        dep_map: dict[tuple[int, tuple[str | int, ...]], TracedInternalDep] = {}
+
+        def _visit(val: Any) -> None:
+            if (origin_entry := self.symbolic_origins.get(id(val))) is not None:
+                orig_obj, origin = origin_entry
+                if orig_obj is val:
+                    sz = (
+                        resolve_handle_transfer_bytes(val, self._blob_reader)
+                        if isinstance(val, File | Dir)
+                        else None
+                    )
+                    dep_key = (origin.node_index, origin.path)
+                    if dep_key not in dep_map:
+                        dep_map[dep_key] = TracedInternalDep(
+                            origin.node_index, origin.path, sz
+                        )
+                    return
+            if isinstance(val, File | Dir):
+                sz = resolve_handle_transfer_bytes(val, self._blob_reader)
+                key = (
+                    f"ref:{val.ref.digest}"
+                    if val.ref is not None
+                    else (
+                        f"path:{val._local_path.resolve()}"
+                        if val._local_path is not None
+                        else f"id:{id(val)}"
+                    )
+                )
+                if key in ext_map:
+                    return
+                cloud_spec = (
+                    self._ref_target_specs.get(val.ref.digest) if val.ref is not None else None
+                )
+                present_local = (
+                    val._local_path is not None
+                    or (
+                        val.ref is not None
+                        and is_ref_in_local_store(self.local_store, val.ref)
+                    )
+                    or (
+                        isinstance(val, _SymbolicFile | _SymbolicDir)
+                        and cloud_spec is None
+                    )
+                )
+                ext_map[key] = TracedExternalInput(
+                    key=key,
+                    size_bytes=sz,
+                    present_local=present_local,
+                    cloud_spec=cloud_spec,
+                )
+                return
+            if isinstance(val, list | tuple):
+                for item in val:
+                    _visit(item)
+                return
+            if isinstance(val, Mapping):
+                for item in val.values():
+                    _visit(item)
+                return
+            if (
+                dataclasses.is_dataclass(val)
+                and not isinstance(val, type)
+                and not isinstance(val, ModelRef)
+            ):
+                for f in dataclasses.fields(val):
+                    if f.init:
+                        _visit(getattr(val, f.name))
+
+        for v in bound.values():
+            _visit(v)
+        return tuple(ext_map.values()), tuple(dep_map.values())
+
+    @staticmethod
+    def _sum_predicted_output_bytes(
+        pred_stats: Mapping[str, Mapping[str, int]]
+    ) -> int | None:
+        if not pred_stats:
+            return None
+        totals = [
+            int(st["total_bytes"])
+            for st in pred_stats.values()
+            if isinstance(st, Mapping) and "total_bytes" in st
+        ]
+        return sum(totals) if totals else None
 
     def _get_cloudrun_executor(self, cr_target: CloudRunTargetSpec) -> CloudCacheClient:
         if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
@@ -1645,16 +1855,25 @@ class DryRunPlanExecutor:
         ):
             raise ValueError(f"cost_estimate_usd must be >= 0.00, got {cost_estimate_usd}")
         self._checked_stages += 1
+        par_branch = current_parallel_branch()
+        branch_seq = self._call_seq_by_branch.get(par_branch, 0)
+        self._call_seq_by_branch[par_branch] = branch_seq + 1
+        call_key: TraceCallKey = (par_branch, branch_seq)
+        if call_key in self._replay_results:
+            return cast(R, self._replay_results[call_key])
+        node_idx = len(self.traced_nodes)
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         has_sym = has_symbolic_value(bound)
         has_unpred_sym = has_sym and has_unpredicted_symbolic_handle(bound)
         req_locked = (self.exec_target != "local") and bool(self.platform.targets)
+        ext_inputs, internal_deps = self._collect_node_io(bound)
 
         cached_feats: tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, int]]] | None = (
             None
         )
         cached_est: tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]] | None = None
+        cached_base_est: tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]] | None = None
 
         def _get_feats() -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, int]]]:
             nonlocal cached_feats
@@ -1663,6 +1882,25 @@ class DryRunPlanExecutor:
                     stage, bound, reader=self._blob_reader
                 )
             return cached_feats
+
+        def _predict_base_candidates() -> (
+            tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]]
+        ):
+            nonlocal cached_base_est
+            if cached_base_est is None:
+                if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
+                    cached_base_est = (self.candidates, {})
+                else:
+                    params, in_meta, in_stats = _get_feats()
+                    cached_base_est = estimate_stage_candidates(
+                        self.local_store,
+                        stage,
+                        self.candidates,
+                        semantic_params=params,
+                        input_meta=in_meta,
+                        input_stats=in_stats,
+                    )
+            return cached_base_est
 
         def _predict_candidates() -> tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]]:
             nonlocal cached_est
@@ -1691,7 +1929,17 @@ class DryRunPlanExecutor:
 
         def _predict_outputs() -> tuple[dict[str, Any], dict[str, dict[str, int]], R]:
             if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
-                return {}, {}, cast(R, unmaterialized_output(stage.return_type))
+                return (
+                    {},
+                    {},
+                    cast(
+                        R,
+                        unmaterialized_output(
+                            stage.return_type,
+                            allow_predicted_scalars=self.allow_predicted_scalars,
+                        ),
+                    ),
+                )
             params, in_meta, in_stats = _get_feats()
             p_meta, p_stats = predict_stage_outputs(
                 self.local_store,
@@ -1706,9 +1954,63 @@ class DryRunPlanExecutor:
                     stage.return_type,
                     pred_meta=p_meta,
                     pred_stats=p_stats,
+                    allow_predicted_scalars=self.allow_predicted_scalars,
                 ),
             )
             return p_meta, p_stats, sym
+
+        def _record_node(
+            *,
+            cached: bool,
+            cached_value: Any = None,
+            cache_record: ActionRecord | None = None,
+            cache_target_node: str | None = None,
+            cache_source: Literal["local", "gcs"] | None = None,
+            node_res: Resources | None = None,
+            pred_stats: Mapping[str, Mapping[str, int]] = (),  # type: ignore[assignment]
+            blocked: BudgetExceededError | NoQualifiedTargetError | None = None,
+            m_reasons: tuple[str, ...] = (),
+            dq: tuple[str, ...] = (),
+            has_conc_unk: bool = False,
+            sym_val: Any = None,
+        ) -> None:
+            base_cands, base_preds = _predict_base_candidates() if not cached else ((), {})
+            if sym_val is not None:
+                self._register_symbolic_origins(sym_val, node_idx)
+            self.traced_nodes.append(
+                TracedStageCall(
+                    index=node_idx,
+                    stage=stage,
+                    bound_args=dict(bound),
+                    env_name=env_spec.name,
+                    resources=node_res,
+                    cached=cached,
+                    call_key=call_key,
+                    cached_value=cached_value,
+                    cache_record=cache_record,
+                    cache_target_node=cache_target_node,
+                    cache_source=cache_source,
+                    candidates=base_cands,
+                    predictions=base_preds,
+                    predicted_output_bytes=(
+                        self._sum_predicted_output_bytes(pred_stats) if pred_stats else None
+                    ),
+                    external_inputs=ext_inputs,
+                    internal_deps=internal_deps,
+                    parallel_branch=par_branch,
+                    per_stage_budget_usd=budget_usd,
+                    cost_estimate_usd=cost_estimate_usd,
+                    blocked_error=blocked,
+                    miss_reasons=m_reasons,
+                    disqualified_reasons=dq,
+                    has_unpredicted_symbolic=has_unpred_sym,
+                    has_concrete_unknown_xfer=has_conc_unk,
+                    suppressed_prediction=(
+                        has_unpred_sym and stage_has_min_history(self.local_store, stage.op)
+                    ),
+                    symbolic_output=sym_val,
+                )
+            )
 
         def _predict_miss() -> _MissPrediction[R]:
             est_cands, preds = _predict_candidates()
@@ -1751,6 +2053,7 @@ class DryRunPlanExecutor:
                     stderr=self.stderr,
                 )
             p_meta, p_stats, sym_out = _predict_outputs()
+            _record_node(cached=False, node_res=None, pred_stats=p_stats, sym_val=sym_out)
             self.entries.append(
                 PlannedStageEntry(
                     stage.op, env_spec.name, None, "auto", None, None, False, _ZERO, _ZERO, None,
@@ -1778,6 +2081,14 @@ class DryRunPlanExecutor:
                         stderr=self.stderr,
                     )
                 p_meta, p_stats, sym_out = _predict_outputs()
+                _record_node(
+                    cached=False,
+                    node_res=res,
+                    pred_stats=p_stats,
+                    blocked=exc,
+                    dq=dq_reasons,
+                    sym_val=sym_out,
+                )
                 self.entries.append(
                     PlannedStageEntry(
                         stage.op,
@@ -1831,6 +2142,15 @@ class DryRunPlanExecutor:
             loc_est = chosen_local.estimated_cost_usd()
             if loc_est is not None and loc_est > _ZERO:
                 self.remaining_budget_usd = max(_ZERO, self.remaining_budget_usd - loc_est)
+            _record_node(
+                cached=False,
+                node_res=res,
+                pred_stats=miss_pred.output_stats,
+                m_reasons=miss_reasons,
+                dq=dq_reasons,
+                has_conc_unk=has_concrete_unknown_xfer,
+                sym_val=miss_pred.symbolic_output,
+            )
             self.entries.append(
                 PlannedStageEntry(
                     stage.op,
@@ -1875,6 +2195,14 @@ class DryRunPlanExecutor:
                             stage.return_type, rec.outputs, rec.meta, store=self.local_store
                         ),
                     )
+                    _record_node(
+                        cached=True,
+                        cached_value=val,
+                        cache_record=rec,
+                        cache_target_node=(t_node if hw_chosen is not None else advisory_tgt),
+                        cache_source="local",
+                        node_res=res,
+                    )
                     self.entries.append(
                         PlannedStageEntry(
                             stage.op,
@@ -1896,6 +2224,15 @@ class DryRunPlanExecutor:
                 reasons = ()
             if hw_chosen is None:
                 miss_pred = _predict_miss()
+                _record_node(
+                    cached=False,
+                    node_res=res,
+                    pred_stats=miss_pred.output_stats,
+                    m_reasons=reasons,
+                    dq=dq_reasons,
+                    has_conc_unk=has_concrete_unknown_xfer,
+                    sym_val=miss_pred.symbolic_output,
+                )
                 self.entries.append(
                     PlannedStageEntry(
                         stage.op,
@@ -1926,6 +2263,16 @@ class DryRunPlanExecutor:
             except BudgetExceededError as exc:
                 if has_sym or not has_cloud:
                     miss_pred = _predict_miss()
+                    _record_node(
+                        cached=False,
+                        node_res=res,
+                        pred_stats=miss_pred.output_stats,
+                        blocked=exc,
+                        m_reasons=reasons,
+                        dq=dq_reasons,
+                        has_conc_unk=has_concrete_unknown_xfer,
+                        sym_val=miss_pred.symbolic_output,
+                    )
                     self.entries.append(
                         PlannedStageEntry(
                             stage.op,
@@ -1985,6 +2332,14 @@ class DryRunPlanExecutor:
                         hit.executor.cas_client,
                         self.platform.target_for(hit.target.node),
                     )
+                _record_node(
+                    cached=True,
+                    cached_value=hit.value,
+                    cache_record=hit.record,
+                    cache_target_node=hit.target.node,
+                    cache_source=hit.source,
+                    node_res=res,
+                )
                 self.entries.append(
                     PlannedStageEntry(
                         stage.op,
@@ -2028,6 +2383,15 @@ class DryRunPlanExecutor:
                         ),
                     )
             self._register_symbolic_location(miss_pred.symbolic_output, cr_t)
+            _record_node(
+                cached=False,
+                node_res=res,
+                pred_stats=miss_pred.output_stats,
+                m_reasons=reasons,
+                dq=dq_reasons,
+                has_conc_unk=has_concrete_unknown_xfer,
+                sym_val=miss_pred.symbolic_output,
+            )
             self.entries.append(
                 PlannedStageEntry(
                     stage.op,
@@ -2082,6 +2446,14 @@ class DryRunPlanExecutor:
                     self._register_plan_readers(
                         alt_val, alt_cr_ex.cas_client, self.platform.target_for(chosen.node)
                     )
+                    _record_node(
+                        cached=True,
+                        cached_value=alt_val,
+                        cache_record=alt_rec,
+                        cache_target_node=chosen.node,
+                        cache_source="gcs",
+                        node_res=res,
+                    )
                     self.entries.append(
                         PlannedStageEntry(
                             stage.op,
@@ -2115,6 +2487,16 @@ class DryRunPlanExecutor:
             cr_t = self.platform.target_for(chosen.node)
             timeout_s = compute_task_timeout_s(cr_t, compute_budget)
         except (BudgetExceededError, NoQualifiedTargetError) as exc:
+            _record_node(
+                cached=False,
+                node_res=res,
+                pred_stats=p_stats,
+                blocked=exc,
+                m_reasons=reasons,
+                dq=dq_reasons,
+                has_conc_unk=has_concrete_unknown_xfer,
+                sym_val=sym_out,
+            )
             self.entries.append(
                 PlannedStageEntry(
                     stage.op,
@@ -2159,6 +2541,15 @@ class DryRunPlanExecutor:
         if plan_deduct is not None:
             self.remaining_budget_usd = max(_ZERO, self.remaining_budget_usd - plan_deduct)
         self._register_symbolic_location(sym_out, cr_t)
+        _record_node(
+            cached=False,
+            node_res=res,
+            pred_stats=p_stats,
+            m_reasons=reasons,
+            dq=dq_reasons,
+            has_conc_unk=has_concrete_unknown_xfer,
+            sym_val=sym_out,
+        )
         self.entries.append(
             PlannedStageEntry(
                 stage.op,
@@ -2320,6 +2711,10 @@ class DryRunPlanExecutor:
         budget_usd: Decimal | None = None,
         cost_estimate_usd: Decimal | None = None,
     ) -> CacheHit[R] | SubmittedJob[R]:
+        par_branch = current_parallel_branch()
+        with self._plan_lock:
+            peek_seq = self._call_seq_by_branch.get(par_branch, 0)
+            peek_key: TraceCallKey = (par_branch, peek_seq)
         val, cached = self._plan_call_with_cached(
             stage,
             args,
@@ -2327,18 +2722,27 @@ class DryRunPlanExecutor:
             budget_usd=budget_usd,
             cost_estimate_usd=cost_estimate_usd,
         )
-        prov = Provenance("plan", stage.op, "plan", "", cached=cached)
+        prov = self._replay_provs.get(
+            peek_key, Provenance("plan", stage.op, "plan", "", cached=cached)
+        )
         return CacheHit(value=val, provenance=prov)
 
-    def trace(self, target: Any, call_kwargs: Mapping[str, Any]) -> None:
+    def trace(
+        self,
+        target: Any,
+        call_kwargs: Mapping[str, Any],
+        *,
+        call_args: tuple[Any, ...] = (),
+    ) -> None:
         start_checked = self._checked_stages
         req_locked = self.exec_target not in ("local", "auto")
         try:
-            with use_executor(self):
+            with reset_parallel_wave_counter(), use_executor(self):
                 if isinstance(target, Stage):
-                    target.run(**dict(call_kwargs))
+                    self.last_trace_return = target.run(*call_args, **dict(call_kwargs))
                 else:
-                    target(**dict(call_kwargs))
+                    raw_fn = target.fn if hasattr(target, "fn") and callable(target.fn) else target
+                    self.last_trace_return = raw_fn(*call_args, **dict(call_kwargs))
         except _SymbolicNotMaterializedError:
             if isinstance(target, Stage):
                 raise

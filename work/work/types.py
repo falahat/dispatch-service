@@ -623,3 +623,85 @@ class StageRunRecord:
             error_message=_strict_str(d, "error_message"),
             seq=seq,
         )
+
+
+@dataclass(frozen=True)
+class ContainerIoStats:
+    """Per-container hydration, mirror, and cold-start telemetry for I/O profile calibration."""
+
+    run_id: str
+    ts_ms: int
+    runner_node: str
+    hydrated_bytes: int = 0
+    hydrate_s: float = 0.0
+    mirrored_bytes: int = 0
+    mirror_s: float = 0.0
+    flush_s: float = 0.0
+    cold_start_s: float = 0.0
+    transport: str = "fuse"
+
+    def __post_init__(self) -> None:
+        for fname, sval in (
+            ("run_id", self.run_id),
+            ("runner_node", self.runner_node),
+            ("transport", self.transport),
+        ):
+            if not isinstance(sval, str) or not sval.strip():
+                raise ValueError(
+                    f"ContainerIoStats.{fname} must be a non-empty str, got {sval!r}"
+                )
+        for fname, ival in (
+            ("ts_ms", self.ts_ms),
+            ("hydrated_bytes", self.hydrated_bytes),
+            ("mirrored_bytes", self.mirrored_bytes),
+        ):
+            if isinstance(ival, bool) or not isinstance(ival, int) or ival < 0:
+                raise ValueError(
+                    f"ContainerIoStats.{fname} must be a non-negative int, got {ival!r}"
+                )
+        for fname, fval in (
+            ("hydrate_s", self.hydrate_s),
+            ("mirror_s", self.mirror_s),
+            ("flush_s", self.flush_s),
+            ("cold_start_s", self.cold_start_s),
+        ):
+            if isinstance(fval, bool) or not isinstance(fval, int | float):
+                raise ValueError(
+                    f"ContainerIoStats.{fname} must be finite >= 0.0, got {fval!r}"
+                )
+            fnum = float(fval)
+            if not math.isfinite(fnum) or fnum < 0.0:
+                raise ValueError(
+                    f"ContainerIoStats.{fname} must be finite >= 0.0, got {fval!r}"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> ContainerIoStats:
+        if not isinstance(d, Mapping):
+            raise IntegrityError(
+                f"ContainerIoStats must be a mapping, got {type(d).__name__}"
+            )
+        run_id = d.get("run_id")
+        runner_node = d.get("runner_node")
+        transport = d.get("transport", "fuse")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise IntegrityError("ContainerIoStats.run_id must be a non-empty str")
+        if not isinstance(runner_node, str) or not runner_node.strip():
+            raise IntegrityError("ContainerIoStats.runner_node must be a non-empty str")
+        if not isinstance(transport, str) or not transport.strip():
+            raise IntegrityError("ContainerIoStats.transport must be a non-empty str")
+        return cls(
+            run_id=run_id,
+            ts_ms=_strict_int(d, "ts_ms", owner="ContainerIoStats"),
+            runner_node=runner_node,
+            hydrated_bytes=_strict_int(d, "hydrated_bytes", owner="ContainerIoStats"),
+            hydrate_s=_strict_float(d, "hydrate_s", owner="ContainerIoStats"),
+            mirrored_bytes=_strict_int(d, "mirrored_bytes", owner="ContainerIoStats"),
+            mirror_s=_strict_float(d, "mirror_s", owner="ContainerIoStats"),
+            flush_s=_strict_float(d, "flush_s", owner="ContainerIoStats"),
+            cold_start_s=_strict_float(d, "cold_start_s", owner="ContainerIoStats"),
+            transport=transport,
+        )

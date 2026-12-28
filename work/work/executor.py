@@ -53,19 +53,23 @@ from .stage import (
     transform_models_in_args,
     use_output_dir,
 )
-from .store import LocalStore, Store, _validate_manifest, safe_rmtree
+from .store import LocalStore, Store, _validate_manifest, format_transfer_rate, safe_rmtree
 from .types import (
     ActionRecord,
     ArtifactRef,
     BudgetExceededError,
     CacheHit,
+    Dir,
     DirtyTreeError,
     EgressPolicy,
+    File,
+    ModelRef,
     NoQualifiedTargetError,
     Provenance,
     Resources,
     StageRunRecord,
     SubmittedJob,
+    format_bytes,
 )
 
 R = TypeVar("R")
@@ -993,6 +997,33 @@ def _acquire_local_gpu_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _collect_unmaterialized_refs(val: Any) -> list[ArtifactRef]:
+    """Collect CAS `ArtifactRef`s for input handles not already materialized on local disk."""
+    if isinstance(val, File | Dir):
+        if val.ref is None:
+            return []
+        if val._local_path is not None and (
+            val._local_path.is_dir() if isinstance(val, Dir) else val._local_path.is_file()
+        ):
+            return []
+        return [val.ref]
+    out: list[ArtifactRef] = []
+    if isinstance(val, list | tuple):
+        for item in val:
+            out.extend(_collect_unmaterialized_refs(item))
+    elif isinstance(val, Mapping):
+        for _, item in sorted(val.items(), key=lambda kv: str(kv[0])):
+            out.extend(_collect_unmaterialized_refs(item))
+    elif (
+        dataclasses.is_dataclass(val)
+        and not isinstance(val, type)
+        and not isinstance(val, ModelRef)
+    ):
+        for f in dataclasses.fields(val):
+            out.extend(_collect_unmaterialized_refs(getattr(val, f.name)))
+    return out
+
+
 class LocalInProcExecutor(_BaseExecutor[LocalStore]):
     """In-process local executor with `/ac/` caching, Early Cutoff, `--explain-miss`, `--pdb`."""
 
@@ -1232,7 +1263,23 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         )
         work_dir = Path(tempfile.mkdtemp(prefix=f"work_{stage.op[:24]}_"))
         try:
+            hyd_t0 = time.monotonic()
+            hyd_before = self.store.backing_stats()
+            if self.store.backing_dir is not None:
+                if unmat_refs := _collect_unmaterialized_refs(exec_args):
+                    self.store.prefetch_refs(unmat_refs)
             mat_args = materialize_stage_inputs(exec_args, self.store, work_dir / "inputs")
+            hyd_after = self.store.backing_stats()
+            dh_bytes = hyd_after.hydrated_bytes - hyd_before.hydrated_bytes
+            dh_blobs = hyd_after.hydrated_blobs - hyd_before.hydrated_blobs
+            if dh_bytes > 0:
+                hyd_s = max(1e-6, time.monotonic() - hyd_t0)
+                self.stderr.write(
+                    f"[work] hydrate {stage.op}: {format_bytes(dh_bytes)} "
+                    f"({dh_blobs} blob{'s' if dh_blobs != 1 else ''}) "
+                    f"in {hyd_s:.1f}s ({format_transfer_rate(dh_bytes, hyd_s)})\n"
+                )
+                self.stderr.flush()
             res = stage.resolve_resources(mat_args)
             uses_gpu = res.gpu == "required"
             gpu_lock: AbstractContextManager[None] = (

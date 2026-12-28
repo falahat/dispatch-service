@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ from .store import (
     LocalStore,
     _entry_target,
     _write_atomic_bytes,
+    format_transfer_rate,
     manifest_payload_stats,
     parse_max_local_cas_bytes,
     safe_rmtree,
@@ -1285,7 +1287,21 @@ def execute_run_spec(
             prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
 
             # Flush ALL async backing uploads (blobs before AC) BEFORE publishing result.json!
+            flush_t0 = time.monotonic()
             store.flush()
+            flush_s = time.monotonic() - flush_t0
+            b_stats = store.backing_stats()
+            if b_stats.mirrored_bytes > 0:
+                mirror_s = max(b_stats.mirror_wall_s, flush_s, 1e-6)
+                eff_stderr = stderr or sys.stderr
+                eff_stderr.write(
+                    f"[work] mirror: {format_bytes(b_stats.mirrored_bytes)} "
+                    f"({b_stats.mirrored_blobs} blob{'s' if b_stats.mirrored_blobs != 1 else ''}) "
+                    f"in {mirror_s:.1f}s "
+                    f"({format_transfer_rate(b_stats.mirrored_bytes, mirror_s)}, "
+                    f"flush {flush_s:.1f}s)\n"
+                )
+                eff_stderr.flush()
             res = RunResult(
                 run_id=spec.run_id, status="succeeded", outputs=out_artifacts,
                 stage_outputs=stage_outputs, stage_meta=stage_meta, provenance=prov_dict,

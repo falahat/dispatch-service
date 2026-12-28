@@ -1,0 +1,801 @@
+"""Tests for parallel backing hydration, verified-local fast path, and parallel mirror barrier."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from work import (
+    ActionRecord,
+    File,
+    IntegrityError,
+    LocalInProcExecutor,
+    LocalStore,
+    Provenance,
+    RunSpec,
+    execute_run_spec,
+    output_dir,
+    run_parallel,
+    stage,
+    use_executor,
+)
+from work import store as store_mod
+from work.hashing import sha256_bytes, sha256_file
+
+
+def _deterministic_bytes(size: int, seed: int = 0) -> bytes:
+    """Generate non-repeating deterministic bytes so out-of-order chunk writes fail SHA-256."""
+    if size == 0:
+        return b""
+    block = bytearray()
+    i = seed
+    while len(block) < size:
+        block.extend(f"{i:08x}".encode("ascii"))
+        i += 1
+    return bytes(block[:size])
+
+
+def _seed_backing_blob(backing: Path, data: bytes) -> str:
+    digest = sha256_bytes(data)
+    h = digest.split(":", 1)[1]
+    bp = backing / "blobs" / "sha256" / h[:2] / h
+    bp.parent.mkdir(parents=True, exist_ok=True)
+    bp.write_bytes(data)
+    os.chmod(bp, 0o444)
+    return digest
+
+
+def test_parallel_chunked_require_blob_sizes_parity_and_window_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk_sz = 64 * 1024  # 64 KiB test chunk for fast deterministic multi-chunk coverage.
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 4)
+    monkeypatch.setattr(store_mod, "_HYDRATE_MAX_INFLIGHT", 5)
+
+    backing = tmp_path / "backing"
+    cases = [
+        ("empty", 0),
+        ("small_under_chunk", chunk_sz // 2 + 13),
+        ("exact_one_chunk", chunk_sz),
+        ("exact_multiple", chunk_sz * 6),
+        ("non_multiple_large", chunk_sz * 9 + 137),
+    ]
+    digests = {
+        name: (_seed_backing_blob(backing, payload), payload)
+        for idx, (name, sz) in enumerate(cases)
+        for payload in [_deterministic_bytes(sz, seed=idx * 100000)]
+    }
+
+    # Spy on _read_file_chunk to prove multi-chunk files use parallel chunk reads & stay bounded!
+    orig_read_chunk = store_mod._read_file_chunk
+    active_chunks = 0
+    peak_active_chunks = 0
+    chunk_calls: list[tuple[int, int, bool]] = []
+    lock = threading.Lock()
+    parallel_barrier = threading.Barrier(2, timeout=5.0)
+    barrier_tripped = False
+
+    def _spy_read_chunk(
+        path: Path, offset: int, length: int, *, check_eof: bool = False
+    ) -> bytes:
+        nonlocal active_chunks, peak_active_chunks, barrier_tripped
+        with lock:
+            active_chunks += 1
+            peak_active_chunks = max(peak_active_chunks, active_chunks)
+            chunk_calls.append((offset, length, check_eof))
+            should_sync = not barrier_tripped and len(chunk_calls) <= 2
+        if should_sync:
+            try:
+                parallel_barrier.wait()
+                with lock:
+                    barrier_tripped = True
+            except threading.BrokenBarrierError:
+                pass
+        try:
+            return orig_read_chunk(path, offset, length, check_eof=check_eof)
+        finally:
+            with lock:
+                active_chunks -= 1
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _spy_read_chunk)
+
+    with LocalStore(tmp_path / "cas", backing_dir=backing) as st:
+        for name, (digest, payload) in digests.items():
+            calls_before = len(chunk_calls)
+            local_p = st._require_blob(digest)
+            assert local_p.is_file()
+            assert not (local_p.stat().st_mode & stat.S_IWRITE)
+            assert local_p.read_bytes() == payload
+            assert sha256_file(local_p) == digest
+            if len(payload) <= chunk_sz:
+                assert len(chunk_calls) == calls_before, f"{name} should stay single-stream"
+            else:
+                expected_chunks = (len(payload) + chunk_sz - 1) // chunk_sz
+                batch = chunk_calls[calls_before:]
+                assert len(batch) == expected_chunks
+                eof_chunks = [c for c in batch if c[2]]
+                assert len(eof_chunks) == 1
+                assert eof_chunks[0][0] == (expected_chunks - 1) * chunk_sz
+        assert barrier_tripped, "Multi-chunk hydration did not execute chunk reads concurrently"
+        assert peak_active_chunks <= 4
+        assert not list(st.blobs_dir.glob(".hyd.*"))
+        stats = st.backing_stats()
+        assert stats.hydrated_blobs == len(cases)
+        assert stats.hydrated_bytes == sum(len(p) for _, p in digests.values())
+
+
+def test_parallel_hydrate_corrupt_middle_chunk_truncation_and_concurrent_readers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk_sz = 32 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 4)
+    monkeypatch.setattr(store_mod, "_HYDRATE_MAX_INFLIGHT", 5)
+
+    backing = tmp_path / "backing"
+
+    # 1. Corrupted middle chunk -> IntegrityError, no local blob, no stray .hyd.* temp file!
+    good_data = _deterministic_bytes(chunk_sz * 5 + 99, seed=7)
+    expected_digest = sha256_bytes(good_data)
+    corrupt_buf = bytearray(good_data)
+    corrupt_buf[chunk_sz * 2 + 123] ^= 0xFF
+    h_hex = expected_digest.split(":", 1)[1]
+    bad_bp = backing / "blobs" / "sha256" / h_hex[:2] / h_hex
+    bad_bp.parent.mkdir(parents=True, exist_ok=True)
+    bad_bp.write_bytes(bytes(corrupt_buf))
+    os.chmod(bad_bp, 0o444)
+
+    with LocalStore(tmp_path / "cas_bad", backing_dir=backing) as st_bad:
+        with pytest.raises(IntegrityError, match="Backing CAS blob corrupted"):
+            st_bad._require_blob(expected_digest)
+        assert not st_bad.blob_path(expected_digest).exists()
+        assert not list(st_bad.blobs_dir.glob(".hyd.*"))
+
+    # 2. Truncated chunk read mid-hydration -> IntegrityError + cleanup!
+    trunc_data = _deterministic_bytes(chunk_sz * 4 + 17, seed=42)
+    trunc_digest = _seed_backing_blob(backing, trunc_data)
+    orig_read_chunk = store_mod._read_file_chunk
+
+    def _short_read_chunk(
+        path: Path, offset: int, length: int, *, check_eof: bool = False
+    ) -> bytes:
+        if offset == chunk_sz * 2:
+            raise IntegrityError("simulated short read")
+        return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _short_read_chunk)
+    with LocalStore(tmp_path / "cas_trunc", backing_dir=backing) as st_trunc:
+        with pytest.raises(IntegrityError, match="simulated short read"):
+            st_trunc._require_blob(trunc_digest)
+        assert not st_trunc.blob_path(trunc_digest).exists()
+        assert not list(st_trunc.blobs_dir.glob(".hyd.*"))
+    monkeypatch.setattr(store_mod, "_read_file_chunk", orig_read_chunk)
+
+    # 3. Direct EOF/size-change guard on _read_file_chunk (both truncation and trailing growth).
+    probe = tmp_path / "eof_probe.bin"
+    probe.write_bytes(b"0123456789")
+    assert orig_read_chunk(probe, 5, 5, check_eof=True) == b"56789"
+    with pytest.raises(IntegrityError, match="size changed"):
+        orig_read_chunk(probe, 5, 4, check_eof=True)  # Extra trailing byte detected!
+    with pytest.raises(IntegrityError, match="size changed"):
+        orig_read_chunk(probe, 5, 6, check_eof=False)  # Truncated file detected!
+
+    # 4. Concurrent readers requesting the SAME large backing digest -> single-flight dedup!
+    shared_data = _deterministic_bytes(chunk_sz * 6 + 55, seed=99)
+    shared_digest = _seed_backing_blob(backing, shared_data)
+    hydrate_calls = 0
+    hyd_lock = threading.Lock()
+    orig_hyd = store_mod._hydrate_backing_blob
+
+    def _spy_hyd(
+        bp: Path, tmp: Path, size: int, *, max_workers: int | None = None
+    ) -> str:
+        nonlocal hydrate_calls
+        with hyd_lock:
+            hydrate_calls += 1
+        time.sleep(0.05)  # Hold window open so all 8 concurrent readers coalesce onto 1 flight!
+        return orig_hyd(bp, tmp, size, max_workers=max_workers)
+
+    monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _spy_hyd)
+    with LocalStore(tmp_path / "cas_conc", backing_dir=backing) as st_conc:
+        n_readers = 8
+        start_bar = threading.Barrier(n_readers, timeout=5.0)
+
+        def _read_once() -> bytes:
+            start_bar.wait()
+            return st_conc.get_bytes(shared_digest)
+
+        results = run_parallel(*[_read_once for _ in range(n_readers)], max_workers=n_readers)
+        assert all(r == shared_data for r in results)
+        assert hydrate_calls == 1, f"Expected single-flight dedup (1), got {hydrate_calls}"
+        assert st_conc.backing_stats().hydrated_blobs == 1
+        assert not list(st_conc.blobs_dir.glob(".hyd.*"))
+
+
+def test_verified_local_fast_path_skips_double_sha256_and_catches_tampering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backing = tmp_path / "backing"
+    cas_dir = tmp_path / "cas"
+
+    # Seed backing store with a blob and a 2-file directory manifest.
+    with LocalStore(tmp_path / "seed_cas", backing_dir=backing) as seed_st:
+        b_payload = b"freshly-hydrated-blob-" * 256
+        b_ref = seed_st.put_bytes(b_payload)
+        src_d = tmp_path / "seed_dir"
+        src_d.mkdir()
+        (src_d / "alpha.bin").write_bytes(b"alpha-content-" * 128)
+        (src_d / "beta.bin").write_bytes(b"beta-content-" * 128)
+        d_ref = seed_st.put_dir(src_d)
+
+    sha_calls: list[Path] = []
+    orig_sha = sha256_file
+
+    def _spy_sha(p: Path) -> str:
+        sha_calls.append(p)
+        return orig_sha(p)
+
+    monkeypatch.setattr(store_mod, "sha256_file", _spy_sha)
+
+    with LocalStore(cas_dir, backing_dir=backing) as st:
+        # 1. Hydrating from backing + materialize_view (blob & dir) MUST call sha256_file 0 times!
+        view_b = st.materialize_view(b_ref)
+        assert view_b.read_bytes() == b_payload
+        view_d = st.materialize_view(d_ref)
+        assert (view_d / "alpha.bin").read_bytes() == b"alpha-content-" * 128
+        assert (view_d / "beta.bin").read_bytes() == b"beta-content-" * 128
+        assert sha_calls == [], f"Redundant double-SHA256 detected: {sha_calls}"
+
+        # 2. Freshly committed local blobs (put_bytes, put_file consume & copy) skip re-hash too!
+        p_copy = tmp_path / "copy_src.bin"
+        p_copy.write_bytes(b"copy-commit-bytes")
+        r_copy = st.put_file(p_copy, consume_src=False)
+        p_cons = tmp_path / "cons_src.bin"
+        p_cons.write_bytes(b"consume-commit-bytes")
+        r_cons = st.put_file(p_cons, consume_src=True)
+        r_mem = st.put_bytes(b"mem-commit-bytes")
+        assert st.materialize_view(r_copy).read_bytes() == b"copy-commit-bytes"
+        assert st.materialize_view(r_cons).read_bytes() == b"consume-commit-bytes"
+        assert st.materialize_view(r_mem).read_bytes() == b"mem-commit-bytes"
+        assert sha_calls == []
+
+        # 3. POSIX materialize_blob path also skips redundant sha256_file on freshly verified blob!
+        monkeypatch.setattr(sys, "platform", "linux")
+        mat_dst = tmp_path / "posix_mat" / "b.bin"
+        try:
+            st.materialize_blob(b_ref, mat_dst)
+            assert mat_dst.read_bytes() == b_payload
+            assert sha_calls == []
+        finally:
+            monkeypatch.undo()
+            monkeypatch.setattr(store_mod, "sha256_file", _spy_sha)
+            # Unlink hardlink directly so readonly CAS blob stays 0o444 on Windows!
+            if mat_dst.exists():
+                os.chmod(mat_dst, stat.S_IWRITE | stat.S_IREAD)
+                mat_dst.unlink()
+                os.chmod(st.blob_path(b_ref.digest), 0o444)
+
+        # 4. Releasing/evicting local blob invalidates verified cache entry cleanly!
+        assert b_ref.digest in st._verified_local
+        assert st.release_mirrored_blobs([b_ref.digest]) == len(b_payload)
+        assert b_ref.digest not in st._verified_local
+        # Re-hydrating re-verifies during hydration and re-populates cache (0 sha256_file calls!).
+        assert st.materialize_view(b_ref).read_bytes() == b_payload
+        assert sha_calls == []
+
+        # 5. Tampering in-session (same-length overwrite OR mtime/size change) MUST catch & fail!
+        target_p = st.blob_path(r_mem.digest)
+        os.chmod(target_p, stat.S_IWRITE | stat.S_IREAD)
+        target_p.write_bytes(b"TAMPERED-BYTES!!")  # Same length (16 bytes)!
+        with pytest.raises(IntegrityError, match="Local CAS blob corrupted"):
+            st.materialize_view(r_mem)
+        assert len(sha_calls) == 1
+        assert r_mem.digest not in st._verified_local
+
+        # Even if attacker restores 0o444 after mutating size or mtime, MUST still catch!
+        target_p2 = st.blob_path(r_copy.digest)
+        os.chmod(target_p2, stat.S_IWRITE | stat.S_IREAD)
+        target_p2.write_bytes(b"CORRUPTED-LONGER-CONTENT")
+        os.chmod(target_p2, 0o444)
+        with pytest.raises(IntegrityError, match="Local CAS blob corrupted"):
+            st.materialize_view(r_copy)
+        assert len(sha_calls) == 2
+
+        # Also test same-size + 0o444 restored + bumped mtime_ns (exact mtime change detection).
+        target_p3 = st.blob_path(r_cons.digest)
+        old_st = target_p3.stat()
+        os.chmod(target_p3, stat.S_IWRITE | stat.S_IREAD)
+        target_p3.write_bytes(b"X" * len(b"consume-commit-bytes"))
+        os.utime(target_p3, ns=(old_st.st_atime_ns, old_st.st_mtime_ns + 1_000_000_000))
+        os.chmod(target_p3, 0o444)
+        with pytest.raises(IntegrityError, match="Local CAS blob corrupted"):
+            st.materialize_view(r_cons)
+        assert len(sha_calls) == 3
+
+    # 6. Fresh LocalStore instance MUST verify pre-existing disk blob on first access!
+    sha_calls.clear()
+    with LocalStore(cas_dir, backing_dir=backing) as st_fresh:
+        assert st_fresh.materialize_view(b_ref).read_bytes() == b_payload
+        assert sha_calls == [st_fresh.blob_path(b_ref.digest)]
+        # Second access in the same fresh session now hits verified cache!
+        assert st_fresh.materialize_view(b_ref).read_bytes() == b_payload
+        assert len(sha_calls) == 1
+
+
+def test_parallel_backing_mirror_preserves_blobs_before_ac_and_aborts_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_mirror = store_mod._mirror_file_write_once
+    orig_write_once = store_mod._write_once_bytes
+
+    # 1. Prove 3 blobs mirror genuinely in parallel (Barrier(3) would deadlock on max_workers=1!)
+    #    AND subsequent ac_put waits until ALL 3 blobs exist on backing_dir!
+    backing = tmp_path / "par_mirror_back"
+    mirror_bar = threading.Barrier(3, timeout=5.0)
+    mirrored_digests: set[str] = set()
+    m_lock = threading.Lock()
+    ac_saw_all_blobs: list[bool] = []
+
+    p1, p2, p3 = b"M1-" * 4096, b"M2-" * 4096, b"M3-" * 4096
+    d1, d2, d3 = sha256_bytes(p1), sha256_bytes(p2), sha256_bytes(p3)
+    target_hexes = {d.split(":", 1)[1] for d in (d1, d2, d3)}
+
+    def _barrier_mirror(src: Path, target: Path) -> bool:
+        if target.name in target_hexes:
+            mirror_bar.wait()
+        ok = orig_mirror(src, target)
+        with m_lock:
+            mirrored_digests.add(target.name)
+        return ok
+
+    def _spy_ac_write(target: Path, data: bytes) -> bool:
+        if target.suffix == ".json":
+            with m_lock:
+                ac_saw_all_blobs.append(target_hexes.issubset(mirrored_digests))
+        return orig_write_once(target, data)
+
+    monkeypatch.setattr(store_mod, "_mirror_file_write_once", _barrier_mirror)
+    monkeypatch.setattr(store_mod, "_write_once_bytes", _spy_ac_write)
+
+    with LocalStore(tmp_path / "par_mirror_cas", backing_dir=backing, async_backing=True) as st:
+        r1 = st.put_bytes(p1)
+        r2 = st.put_bytes(p2)
+        r3 = st.put_bytes(p3)
+        ak = sha256_bytes(b"parallel-ac-key")
+        st.ac_put(
+            ActionRecord(
+                action_key=ak,
+                invocation_address=ak,
+                op="test.parallel_mirror",
+                env_compat_key="env",
+                stage_code_digest="c",
+                semantic_params={},
+                inputs={},
+                outputs={
+                    "o1": {"address": r1.digest, "size": r1.size_bytes, "kind": "blob"},
+                    "o2": {"address": r2.digest, "size": r2.size_bytes, "kind": "blob"},
+                    "o3": {"address": r3.digest, "size": r3.size_bytes, "kind": "blob"},
+                },
+                meta={},
+                provenance=Provenance(ak, "test.parallel_mirror", "env", "c"),
+            ),
+            dirty=False,
+        )
+        st.flush()
+        stats = st.backing_stats()
+        assert stats.mirrored_blobs == 3
+        assert stats.mirrored_bytes == len(p1) + len(p2) + len(p3)
+    assert ac_saw_all_blobs == [True]
+    monkeypatch.undo()
+
+    # 2. Failed blob mirror MUST abort subsequent ac_put (ZERO dangling AC on backing_dir!)
+    #    even if a later blob succeeds before ac_put / flush!
+    backing_err = tmp_path / "err_mirror_back"
+    bad_payload = b"FAIL-THIS-BLOB"
+    ok_payload = b"OK-AFTER-FAIL"
+    bad_hex = sha256_bytes(bad_payload).split(":", 1)[1]
+
+    def _failing_mirror(src: Path, target: Path) -> bool:
+        if target.name == bad_hex:
+            raise OSError("simulated GCS write failure")
+        return orig_mirror(src, target)
+
+    monkeypatch.setattr(store_mod, "_mirror_file_write_once", _failing_mirror)
+    ak_fail = sha256_bytes(b"must-not-publish-ac")
+    st_err = LocalStore(tmp_path / "err_mirror_cas", backing_dir=backing_err, async_backing=True)
+    try:
+        r_bad = st_err.put_bytes(bad_payload)
+        time.sleep(0.05)  # Allow bad future to finish BEFORE next blob & ac_put!
+        st_err.put_bytes(ok_payload)
+        st_err.ac_put(
+            ActionRecord(
+                action_key=ak_fail,
+                invocation_address=ak_fail,
+                op="test.abort_ac",
+                env_compat_key="env",
+                stage_code_digest="c",
+                semantic_params={},
+                inputs={},
+                outputs={
+                    "out": {"address": r_bad.digest, "size": r_bad.size_bytes, "kind": "blob"}
+                },
+                meta={},
+                provenance=Provenance(ak_fail, "test.abort_ac", "env", "c"),
+            ),
+            dirty=False,
+        )
+        with pytest.raises(OSError, match="simulated GCS write failure"):
+            st_err.flush()
+    finally:
+        # Pool cleanup without re-failing on already-drained error.
+        st_err.close()
+    monkeypatch.undo()
+    assert not (backing_err / "ac" / "clean" / f"{ak_fail[7:]}.json").exists()
+
+    # 3. Dirty AC operations (put v1 -> put v2 -> invalidate) remain strictly FIFO!
+    backing_fifo = tmp_path / "fifo_ac_back"
+    dk = sha256_bytes(b"fifo-dirty-key")
+    with LocalStore(
+        tmp_path / "fifo_ac_cas", backing_dir=backing_fifo, identity_hex="dev1", async_backing=True
+    ) as st_fifo:
+        for step in (1, 2):
+            st_fifo.ac_put(
+                ActionRecord(
+                    dk, dk, "test.fifo", "env", "c", {}, {}, {}, {"step": step},
+                    Provenance(dk, "test.fifo", "env", "c", dirty=True),
+                ),
+                dirty=True,
+            )
+        st_fifo.flush()
+        fresh_check = LocalStore(
+            tmp_path / "fifo_check1", backing_dir=backing_fifo, identity_hex="dev1"
+        )
+        got = fresh_check.ac_get(dk, dirty=True)
+        assert got is not None and got.meta == {"step": 2}
+        st_fifo.ac_invalidate(dk, dirty=True)
+        st_fifo.flush()
+    fresh_check2 = LocalStore(
+        tmp_path / "fifo_check2", backing_dir=backing_fifo, identity_hex="dev1"
+    )
+    assert fresh_check2.ac_get(dk, dirty=True) is None
+
+
+def test_multi_slot_prefetch_and_exec_spec_throughput_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk_sz = 32 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 4)
+
+    app_src = tmp_path / "app_src"
+    pkg = app_src / "telpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "ops.py").write_text(
+        "from work import Dir, File, output_dir, stage\n"
+        "@stage(register=False)\n"
+        "def merge_three(d1: Dir[None], d2: Dir[None], f3: File[None]) -> Dir[None]:\n"
+        "    out = output_dir()\n"
+        "    b1 = (d1 / 'a.bin').read_bytes() + (d1 / 'b.bin').read_bytes()\n"
+        "    b2 = (d2 / 'big.bin').read_bytes()\n"
+        "    b3 = f3.path.read_bytes()\n"
+        "    (out / 'part1.bin').write_bytes(b1 + b3)\n"
+        "    (out / 'part2.bin').write_bytes(b2)\n"
+        "    return Dir.from_path(out, filename='merged')\n",
+        encoding="utf-8",
+    )
+
+    backing = tmp_path / "tel_backing"
+    with LocalStore(tmp_path / "tel_seed", backing_dir=backing) as seed_st:
+        d1_src = tmp_path / "d1_src"
+        d1_src.mkdir()
+        (d1_src / "a.bin").write_bytes(_deterministic_bytes(16 * 1024, seed=1))
+        (d1_src / "b.bin").write_bytes(_deterministic_bytes(20 * 1024, seed=2))
+        d1_ref = seed_st.put_dir(d1_src)
+
+        d2_src = tmp_path / "d2_src"
+        d2_src.mkdir()
+        (d2_src / "big.bin").write_bytes(_deterministic_bytes(chunk_sz * 3 + 77, seed=3))
+        d2_ref = seed_st.put_dir(d2_src)
+
+        f3_ref = seed_st.put_bytes(_deterministic_bytes(12 * 1024, seed=4))
+
+    spec_path = backing / "runs" / "telrun01" / "request.json"
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec = RunSpec(
+        run_id="telrun01",
+        target_ref="telpkg.ops:merge_three",
+        inputs={
+            "d1": {
+                "__work_type__": "handle",
+                "kind": "dir",
+                "ref": d1_ref.to_dict(),
+                "filename": "d1",
+                "meta": None,
+            },
+            "d2": {
+                "__work_type__": "handle",
+                "kind": "dir",
+                "ref": d2_ref.to_dict(),
+                "filename": "d2",
+                "meta": None,
+            },
+            "f3": {
+                "__work_type__": "handle",
+                "kind": "file",
+                "ref": f3_ref.to_dict(),
+                "filename": "f3.bin",
+                "meta": None,
+            },
+        },
+        params={},
+        dirty=False,
+    )
+    spec_path.write_text(json.dumps(spec.to_dict()), encoding="utf-8")
+
+    err_buf = io.StringIO()
+    res = execute_run_spec(
+        spec_path,
+        cas_dir=tmp_path / "tel_cas",
+        backing_dir=backing,
+        app_src=app_src,
+        stderr=err_buf,
+    )
+    assert res.status == "succeeded"
+    err_text = err_buf.getvalue()
+    assert "[work] hydrate " in err_text and "MiB/s)" in err_text
+    assert "[work] mirror: " in err_text and "flush " in err_text and "MiB/s" in err_text
+
+    # Tight max_local_bytes > single blob but < sum of manifest blobs MUST still succeed cleanly!
+    tight_back = tmp_path / "tight_pref_back"
+    with LocalStore(tmp_path / "tight_pref_seed", backing_dir=tight_back) as ts:
+        td = tmp_path / "tight_dir"
+        td.mkdir()
+        (td / "x.bin").write_bytes(b"X" * 300)
+        (td / "y.bin").write_bytes(b"Y" * 300)
+        td_ref = ts.put_dir(td)
+    x_digest, y_digest = sha256_bytes(b"X" * 300), sha256_bytes(b"Y" * 300)
+    with LocalStore(
+        tmp_path / "tight_pref_cas", backing_dir=tight_back, max_local_bytes=450
+    ) as tight_st:
+        # Manifest (~240B <= 450) hydrates, but child blobs (600B > 450) skip bulk prefetch!
+        tight_st.prefetch_refs([td_ref])
+        assert not tight_st.blob_path(x_digest).exists()
+        assert not tight_st.blob_path(y_digest).exists()
+        # Serial materialize_dir still succeeds with LRU eviction between entries!
+        mat_d = tight_st.materialize_dir(td_ref, tmp_path / "tight_mat")
+        assert (mat_d / "x.bin").read_bytes() == b"X" * 300
+        assert (mat_d / "y.bin").read_bytes() == b"Y" * 300
+
+    # Verify already-materialized local handles are NOT redundantly prefetched!
+    @stage(register=False)
+    def echo_local(inp: File[None]) -> File[None]:
+        p = output_dir() / "out.bin"
+        p.write_bytes(inp.path.read_bytes())
+        return File.from_path(p)
+
+    local_f = tmp_path / "already_here.bin"
+    local_f.write_bytes(b"already-on-local-disk")
+    err_local = io.StringIO()
+    with LocalStore(tmp_path / "noop_cas", backing_dir=backing) as st_noop:
+        ex = LocalInProcExecutor(st_noop, dirty=False, stderr=err_local)
+        h_local: File[None] = File(f3_ref, "already_here.bin", None, local_f)
+        with use_executor(ex):
+            _ = echo_local.run(h_local)
+        assert not st_noop.blob_path(f3_ref.digest).exists()
+        assert "[work] hydrate " not in err_local.getvalue()
+
+
+def test_r1_persistent_blob_error_latch_blocks_ac_after_concurrent_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a concurrent flush() drains a failed blob future, subsequent ac_put MUST fail."""
+    orig_mirror = store_mod._mirror_file_write_once
+    backing = tmp_path / "latch_back"
+    bad_payload = b"LATCH-FAIL-BLOB"
+    bad_hex = sha256_bytes(bad_payload).split(":", 1)[1]
+
+    def _fail_bad(src: Path, target: Path) -> bool:
+        if target.name == bad_hex:
+            raise OSError("simulated transient backing failure")
+        return orig_mirror(src, target)
+
+    monkeypatch.setattr(store_mod, "_mirror_file_write_once", _fail_bad)
+    ak = sha256_bytes(b"post-flush-clean-ac-key")
+    st = LocalStore(tmp_path / "latch_cas", backing_dir=backing, async_backing=True)
+    try:
+        r_bad = st.put_bytes(bad_payload)
+        # First flush() observes and drains the failed blob future from _backing_blob_futures.
+        with pytest.raises(OSError, match="simulated transient backing failure"):
+            st.flush()
+        # A subsequent ac_put(..., dirty=False) MUST still fail closed & NEVER write clean AC!
+        st.ac_put(
+            ActionRecord(
+                action_key=ak,
+                invocation_address=ak,
+                op="test.post_flush_latch",
+                env_compat_key="env",
+                stage_code_digest="c",
+                semantic_params={},
+                inputs={},
+                outputs={
+                    "out": {"address": r_bad.digest, "size": r_bad.size_bytes, "kind": "blob"}
+                },
+                meta={},
+                provenance=Provenance(ak, "test.post_flush_latch", "env", "c"),
+            ),
+            dirty=False,
+        )
+        with pytest.raises(OSError, match="simulated transient backing failure"):
+            st.flush()
+    finally:
+        st.close()
+    assert not (backing / "ac" / "clean" / f"{ak[7:]}.json").exists()
+
+
+def test_r1_duplicate_async_mirror_coalesces_single_writer_and_gates_ac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent duplicate puts coalesce onto 1 mirror future; ac_put waits & aborts on fail."""
+    orig_mirror = store_mod._mirror_file_write_once
+    orig_write_once = store_mod._write_once_bytes
+
+    # 1. Success path: writer creates 0-byte bp mid-stream; second caller coalesces onto writer
+    #    (only 1 mirror invocation) and ac_put waits until full payload is written!
+    backing_ok = tmp_path / "coal_ok_back"
+    payload = b"COALESCE-PAYLOAD-" * 512
+    digest = sha256_bytes(payload)
+    target_hex = digest.split(":", 1)[1]
+    bp_started = threading.Event()
+    allow_finish = threading.Event()
+    mirror_calls = 0
+    call_lock = threading.Lock()
+    ac_saw_full_size: list[int] = []
+
+    def _gated_mirror(src: Path, target: Path) -> bool:
+        nonlocal mirror_calls
+        if target.name == target_hex:
+            with call_lock:
+                mirror_calls += 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(target), store_mod._O_WRITE_ONCE, 0o444)
+            try:
+                bp_started.set()
+                assert allow_finish.wait(timeout=5.0)
+                with os.fdopen(fd, "wb") as wfh, src.open("rb") as rfh:
+                    wfh.write(rfh.read())
+                return True
+            except BaseException:
+                store_mod._unlink_force(target)
+                raise
+        return orig_mirror(src, target)
+
+    def _spy_ac_ok(target: Path, data: bytes) -> bool:
+        if target.suffix == ".json":
+            bp = backing_ok / "blobs" / "sha256" / target_hex[:2] / target_hex
+            ac_saw_full_size.append(bp.stat().st_size if bp.is_file() else -1)
+        return orig_write_once(target, data)
+
+    monkeypatch.setattr(store_mod, "_mirror_file_write_once", _gated_mirror)
+    monkeypatch.setattr(store_mod, "_write_once_bytes", _spy_ac_ok)
+
+    ak_ok = sha256_bytes(b"coalesce-ok-ac")
+    with LocalStore(tmp_path / "coal_ok_cas", backing_dir=backing_ok, async_backing=True) as st:
+        r1 = st.put_bytes(payload)
+        assert bp_started.wait(timeout=5.0)
+        # bp now exists at 0 bytes mid-stream; duplicate put_bytes AND direct
+        # _mirror_blob_to_backing MUST both coalesce onto the single writer future!
+        r2 = st.put_bytes(payload)
+        assert r2 == r1
+        st._mirror_blob_to_backing(st.blob_path(digest), digest)
+        st.ac_put(
+            ActionRecord(
+                ak_ok, ak_ok, "test.coalesce_ok", "env", "c", {}, {},
+                {"out": {"address": r2.digest, "size": r2.size_bytes, "kind": "blob"}},
+                {}, Provenance(ak_ok, "test.coalesce_ok", "env", "c"),
+            ),
+            dirty=False,
+        )
+        time.sleep(0.05)
+        # AC MUST NOT have been written yet while writer is still mid-stream!
+        assert ac_saw_full_size == []
+        allow_finish.set()
+        st.flush()
+    assert mirror_calls == 1
+    assert ac_saw_full_size == [len(payload)]
+    monkeypatch.undo()
+
+    # 2. Failure path: coalesced second caller's ac_put MUST abort when real writer fails!
+    backing_fail = tmp_path / "coal_fail_back"
+    bp_started_f = threading.Event()
+    allow_fail = threading.Event()
+    fail_calls = 0
+
+    def _failing_gated_mirror(src: Path, target: Path) -> bool:
+        nonlocal fail_calls
+        if target.name == target_hex:
+            with call_lock:
+                fail_calls += 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(target), store_mod._O_WRITE_ONCE, 0o444)
+            try:
+                bp_started_f.set()
+                assert allow_fail.wait(timeout=5.0)
+                os.close(fd)
+                raise OSError("writer failed mid-stream")
+            except BaseException:
+                store_mod._unlink_force(target)
+                raise
+        return orig_mirror(src, target)
+
+    monkeypatch.setattr(store_mod, "_mirror_file_write_once", _failing_gated_mirror)
+    ak_fail = sha256_bytes(b"coalesce-fail-ac")
+    st_f = LocalStore(tmp_path / "coal_fail_cas", backing_dir=backing_fail, async_backing=True)
+    try:
+        st_f.put_bytes(payload)
+        assert bp_started_f.wait(timeout=5.0)
+        r_dup = st_f.put_bytes(payload)
+        st_f.ac_put(
+            ActionRecord(
+                ak_fail, ak_fail, "test.coalesce_fail", "env", "c", {}, {},
+                {"out": {"address": r_dup.digest, "size": r_dup.size_bytes, "kind": "blob"}},
+                {}, Provenance(ak_fail, "test.coalesce_fail", "env", "c"),
+            ),
+            dirty=False,
+        )
+        allow_fail.set()
+        with pytest.raises(OSError, match="writer failed mid-stream"):
+            st_f.flush()
+    finally:
+        st_f.close()
+    assert fail_calls == 1
+    assert not (backing_fail / "ac" / "clean" / f"{ak_fail[7:]}.json").exists()
+
+
+def test_r1_verified_local_rejects_group_and_other_write_bits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Group-writable (0o464) and other-writable (0o446) modes MUST never be trusted/cached."""
+    assert store_mod._WRITE_BITS == 0o222
+    orig_sig = store_mod._blob_stat_sig
+    orig_sha = sha256_file
+
+    with LocalStore(tmp_path / "wb_cas") as st:
+        ref = st.put_bytes(b"write-bits-guard-payload")
+        blob_p = st.blob_path(ref.digest)
+
+        for bad_mode in (0o464, 0o446, 0o466):
+            st._invalidate_verified_local(ref.digest)
+            sha_calls: list[Path] = []
+
+            def _fake_sig(p: Path, _mode: int = bad_mode) -> tuple[int, int, int, int, int]:
+                sz, mt, ct, ino, _ = orig_sig(p)
+                return (sz, mt, ct, ino, _mode)
+
+            def _spy_sha(p: Path, _calls: list[Path] = sha_calls) -> str:
+                _calls.append(p)
+                return orig_sha(p)
+
+            monkeypatch.setattr(store_mod, "_blob_stat_sig", _fake_sig)
+            monkeypatch.setattr(store_mod, "sha256_file", _spy_sha)
+
+            # _mark_verified_local MUST refuse to cache group/other-writable modes!
+            st._mark_verified_local(ref.digest, blob_p)
+            assert ref.digest not in st._verified_local
+
+            # _verify_or_trust_local_blob MUST hash EVERY time and NEVER cache!
+            st._verify_or_trust_local_blob(ref.digest, blob_p)
+            st._verify_or_trust_local_blob(ref.digest, blob_p)
+            assert len(sha_calls) == 2
+            assert ref.digest not in st._verified_local
+            monkeypatch.undo()
+

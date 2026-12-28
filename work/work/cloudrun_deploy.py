@@ -524,6 +524,8 @@ def build_cloudrun_job_spec(
         "WORK_ROOT": "/scratch/work",
         "CAS_CACHE_DIR": DEFAULT_CONTAINER_CAS_DIR,
         "WORK_BACKING_CAS_DIR": target.gcs_cas_mount,
+        "WORK_BACKING_GCS_BUCKET": target.bucket,
+        "WORK_BACKING_GCS_PREFIX": target.cas_prefix,
         "POSE_SPILL_DIR": "/scratch/spill",
         "TMPDIR": "/scratch/tmp",
         "WARP_CACHE_PATH": "/scratch/warp",

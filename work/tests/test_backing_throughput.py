@@ -552,8 +552,13 @@ def test_multi_slot_prefetch_and_exec_spec_throughput_telemetry(
     )
     assert res.status == "succeeded"
     err_text = err_buf.getvalue()
-    assert "[work] hydrate " in err_text and "MiB/s)" in err_text
-    assert "[work] mirror: " in err_text and "flush " in err_text and "MiB/s" in err_text
+    assert "[work] hydrate " in err_text and "MiB/s" in err_text and "via=fuse)" in err_text
+    assert (
+        "[work] mirror: " in err_text
+        and "flush " in err_text
+        and "MiB/s" in err_text
+        and "via=fuse)" in err_text
+    )
 
     # Tight max_local_bytes > single blob but < sum of manifest blobs MUST still succeed cleanly!
     tight_back = tmp_path / "tight_pref_back"

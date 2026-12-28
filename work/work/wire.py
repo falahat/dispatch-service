@@ -29,6 +29,7 @@ from typing import (
 
 from .executor import LocalInProcExecutor
 from .gcs import GcsCasClient, validate_identity, validate_run_id
+from .gcs_http import backing_gcs_from_env
 from .hashing import canonicalize_param
 from .io import check_manifest_relpath
 from .models import load_models_lock
@@ -45,6 +46,7 @@ from .stage import (
     use_executor,
 )
 from .store import (
+    BackingBlobBackend,
     LocalStore,
     _entry_target,
     _write_atomic_bytes,
@@ -1148,6 +1150,7 @@ def execute_run_spec(
     *,
     cas_dir: Path,
     backing_dir: Path | None = None,
+    backing_gcs: BackingBlobBackend | None = None,
     app_src: Path | None = None,
     scratch_src: Path | None = None,
     models_lock_path: Path | None = None,
@@ -1176,9 +1179,13 @@ def execute_run_spec(
     old_pythonpath = os.environ.get("PYTHONPATH")
 
     max_local_bytes = parse_max_local_cas_bytes(os.environ.get("WORK_MAX_LOCAL_CAS_GB"))
+    eff_backing_gcs: BackingBlobBackend | None = (
+        backing_gcs if backing_gcs is not None else backing_gcs_from_env()
+    )
     with LocalStore(
         Path(cas_dir),
         backing_dir=eff_backing,
+        backing_gcs=eff_backing_gcs,
         identity_hex=spec.identity_hex,
         async_backing=True,
         max_local_bytes=max_local_bytes,
@@ -1299,7 +1306,7 @@ def execute_run_spec(
                     f"({b_stats.mirrored_blobs} blob{'s' if b_stats.mirrored_blobs != 1 else ''}) "
                     f"in {mirror_s:.1f}s "
                     f"({format_transfer_rate(b_stats.mirrored_bytes, mirror_s)}, "
-                    f"flush {flush_s:.1f}s)\n"
+                    f"flush {flush_s:.1f}s, via={b_stats.transport})\n"
                 )
                 eff_stderr.flush()
             res = RunResult(

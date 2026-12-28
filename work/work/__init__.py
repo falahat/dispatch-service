@@ -82,6 +82,10 @@ from .gcs import (
     GoogleCloudStorageTransport,
     default_gcs_transport,
 )
+from .gcs_http import (
+    GcsDirectBlobBackend,
+    backing_gcs_from_env,
+)
 from .hashing import (
     canonical_json,
     canonicalize_param,
@@ -198,7 +202,7 @@ __all__ = [
     "DryRunPlanExecutor", "EnvLock", "EnvLockEntry", "EnvSpec", "ExecSpecConfig",
     "ExecutionStatus",
     "Executor", "File", "GcloudCliTransport", "GcloudRunDeployTransport",
-    "GcloudRunJobTransport", "GcsCasClient",
+    "GcloudRunJobTransport", "GcsCasClient", "GcsDirectBlobBackend",
     "GcsTransport", "GoogleCloudStorageTransport", "InputTransferSource", "IntegrityError",
     "LinkProfile",
     "LocalInProcExecutor", "LocalStore", "Model", "ModelLockEntry", "ModelRef",
@@ -210,6 +214,7 @@ __all__ = [
     "StagePrediction",
     "StageRouteRecord", "StageRunRecord", "StageRunStatus",
     "Store", "SubmittedJob", "TargetSpec", "WorkError", "Workflow", "active_executor",
+    "backing_gcs_from_env",
     "build_cloudrun_job_spec", "build_gcs_lifecycle_policy", "build_run_manifest_record",
     "canonical_json", "canonicalize_param", "check_ancestor_inits", "check_git_state",
     "check_registered_layout", "check_stage_layout", "clear_reconcile_cache",

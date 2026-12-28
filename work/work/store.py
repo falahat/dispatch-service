@@ -60,6 +60,20 @@ class BackingTransferStats:
     mirrored_bytes: int
     mirrored_blobs: int
     mirror_wall_s: float
+    transport: str = "fuse"
+
+
+class BackingBlobBackend(Protocol):
+    """Direct bulk blob transport bypassing FUSE mounts for `LocalStore`."""
+
+    @property
+    def transport_label(self) -> str: ...
+    def blob_size(self, digest: str) -> int | None: ...
+    def hydrate_blob_to_temp(
+        self, digest: str, tmp: Path, size: int, *, max_workers: int | None = None
+    ) -> str: ...
+    def upload_blob_write_once(self, local_blob: Path, digest: str, size: int) -> bool: ...
+    def close(self) -> None: ...
 
 
 def format_transfer_rate(num_bytes: int, elapsed_s: float) -> str:
@@ -124,24 +138,19 @@ def _pwrite_all(wfd: int, data: bytes, offset: int) -> None:
         raise RuntimeError("_pwrite_all is POSIX-only")
 
 
-def _hydrate_backing_blob(
-    bp: Path, tmp: Path, size: int, *, max_workers: int | None = None
+def _hydrate_chunks_to_temp(
+    tmp: Path,
+    size: int,
+    *,
+    chunk_bytes: int,
+    max_workers: int,
+    max_inflight_cap: int,
+    read_chunk: Callable[[int, int, bool], bytes],
 ) -> str:
-    """Hydrate `bp` -> `tmp` with exact single-pass SHA-256 (parallel chunks when large)."""
-    chunk_bytes = _HYDRATE_CHUNK_BYTES
-    eff_max_workers = _HYDRATE_WORKERS if max_workers is None else max_workers
-    if size <= chunk_bytes or eff_max_workers <= 1:
-        h = hashlib.sha256()
-        read_sz = min(max(size, 1), chunk_bytes)
-        with bp.open("rb") as rfh, tmp.open("wb") as wfh:
-            for chunk in iter(lambda: rfh.read(read_sz), b""):
-                h.update(chunk)
-                wfh.write(chunk)
-        return "sha256:" + h.hexdigest()
-
+    """Hydrate `size` bytes into `tmp` via parallel `read_chunk(offset, length, is_last)`."""
     n_chunks = (size + chunk_bytes - 1) // chunk_bytes
-    eff_workers = max(1, min(eff_max_workers, n_chunks))
-    window_cap = min(_HYDRATE_MAX_INFLIGHT, eff_workers + max(1, eff_workers // 4))
+    eff_workers = max(1, min(max_workers, n_chunks, max_inflight_cap))
+    window_cap = min(max_inflight_cap, eff_workers + max(1, eff_workers // 4))
     max_inflight = max(eff_workers, min(n_chunks, window_cap))
     h = hashlib.sha256()
 
@@ -180,7 +189,7 @@ def _hydrate_backing_blob(
 
             def _fetch_pwrite(idx: int) -> bytes:
                 offset, length, is_last = _chunk_bounds(idx)
-                data = _read_file_chunk(bp, offset, length, check_eof=is_last)
+                data = read_chunk(offset, length, is_last)
                 _pwrite_all(wfd, data, offset)
                 return data
 
@@ -191,7 +200,7 @@ def _hydrate_backing_blob(
         with tmp.open("wb") as wfh:
             def _fetch_read(idx: int) -> bytes:
                 offset, length, is_last = _chunk_bounds(idx)
-                return _read_file_chunk(bp, offset, length, check_eof=is_last)
+                return read_chunk(offset, length, is_last)
 
             def _commit_seq(data: bytes) -> None:
                 h.update(data)
@@ -199,6 +208,31 @@ def _hydrate_backing_blob(
 
             _run_window(_fetch_read, _commit_seq)
     return "sha256:" + h.hexdigest()
+
+
+def _hydrate_backing_blob(
+    bp: Path, tmp: Path, size: int, *, max_workers: int | None = None
+) -> str:
+    """Hydrate `bp` -> `tmp` with exact single-pass SHA-256 (parallel chunks when large)."""
+    chunk_bytes = _HYDRATE_CHUNK_BYTES
+    eff_max_workers = _HYDRATE_WORKERS if max_workers is None else max_workers
+    if size <= chunk_bytes or eff_max_workers <= 1:
+        h = hashlib.sha256()
+        read_sz = min(max(size, 1), chunk_bytes)
+        with bp.open("rb") as rfh, tmp.open("wb") as wfh:
+            for chunk in iter(lambda: rfh.read(read_sz), b""):
+                h.update(chunk)
+                wfh.write(chunk)
+        return "sha256:" + h.hexdigest()
+
+    return _hydrate_chunks_to_temp(
+        tmp,
+        size,
+        chunk_bytes=chunk_bytes,
+        max_workers=eff_max_workers,
+        max_inflight_cap=_HYDRATE_MAX_INFLIGHT,
+        read_chunk=lambda off, ln, is_last: _read_file_chunk(bp, off, ln, check_eof=is_last),
+    )
 
 
 def parse_max_local_cas_bytes(raw: str | None) -> int | None:
@@ -836,6 +870,7 @@ class LocalStore(_IndexedStoreMixin):
         ac_db: Path | None = None,
         *,
         backing_dir: Path | None = None,
+        backing_gcs: BackingBlobBackend | None = None,
         identity_hex: str = "local",
         async_backing: bool = False,
         max_local_bytes: int | None = None,
@@ -853,10 +888,13 @@ class LocalStore(_IndexedStoreMixin):
                 "max_local_bytes requires backing_dir to be set (cannot evict local CAS "
                 "blobs without a durable backing store)"
             )
+        if backing_gcs is not None and backing_dir is None:
+            raise ValueError("backing_gcs requires backing_dir to be set")
         self.cas_dir = Path(cas_dir)
         self.blobs_dir = self.cas_dir / "blobs" / "sha256"
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.backing_dir = Path(backing_dir) if backing_dir is not None else None
+        self._backing_gcs: BackingBlobBackend | None = backing_gcs
         self.max_local_bytes = max_local_bytes
         ident = identity_hex or "local"
         if not _IDENT_RE.match(ident):
@@ -868,6 +906,7 @@ class LocalStore(_IndexedStoreMixin):
         self._backing_ac_futures: list[Future[Any]] = []
         self._backing_blob_error: BaseException | None = None
         self._in_flight_mirrors: dict[str, Future[Any]] = {}
+        self._confirmed_mirrored: dict[str, int] = {}
         self._pending_mirror_counts: dict[str, int] = {}
         self._sync_mirror_in_flight: set[str] = set()
         self._backing_hydrated_bytes: int = 0
@@ -913,7 +952,55 @@ class LocalStore(_IndexedStoreMixin):
                 mirrored_bytes=self._backing_mirrored_bytes,
                 mirrored_blobs=self._backing_mirrored_blobs,
                 mirror_wall_s=self._backing_mirror_wall_s + extra_s,
+                transport=(
+                    self._backing_gcs.transport_label
+                    if self._backing_gcs is not None
+                    else "fuse"
+                ),
             )
+
+    def _mark_confirmed_mirrored(self, digest: str, size_bytes: int) -> None:
+        with self._backing_lock:
+            self._confirmed_mirrored[digest] = size_bytes
+
+    def _backing_blob_size(self, digest: str) -> int | None:
+        """Return backing blob byte size (direct GCS when configured, else FUSE backing_dir)."""
+        with self._backing_lock:
+            if (confirmed := self._confirmed_mirrored.get(digest)) is not None:
+                return confirmed
+        if self._backing_gcs is not None:
+            sz = self._backing_gcs.blob_size(digest)
+            if sz is not None:
+                self._mark_confirmed_mirrored(digest, sz)
+            return sz
+        if (bp := self._backing_blob_path(digest)) is not None:
+            try:
+                st = bp.stat()
+                if stat.S_ISREG(st.st_mode):
+                    return st.st_size
+            except FileNotFoundError:
+                pass
+        return None
+
+    def _probe_unconfirmed_gcs_off_lock(self, digests: Iterable[str]) -> bool:
+        """Best-effort off-lock GCS stat populating `_confirmed_mirrored`; returns True if any."""
+        if self._backing_gcs is None:
+            return False
+        to_check: list[str] = []
+        with self._backing_lock:
+            for d in digests:
+                if d not in self._confirmed_mirrored and d not in self._pending_mirror_counts:
+                    to_check.append(d)
+        confirmed_any = False
+        for d in to_check:
+            try:
+                sz = self._backing_gcs.blob_size(d)
+            except Exception:
+                continue
+            if sz is not None:
+                self._mark_confirmed_mirrored(d, sz)
+                confirmed_any = True
+        return confirmed_any
 
     def _record_backing_hydrated(self, num_bytes: int) -> None:
         with self._backing_lock:
@@ -997,13 +1084,16 @@ class LocalStore(_IndexedStoreMixin):
         return items
 
     def _is_verified_mirrored(self, entry: _LocalBlobEntry) -> bool:
+        if self._backing_gcs is not None:
+            with self._backing_lock:
+                return self._confirmed_mirrored.get(entry.digest) == entry.size_bytes
         bp = self._backing_blob_path(entry.digest)
-        if bp is None or not bp.is_file():
-            return False
-        try:
-            return bp.stat().st_size == entry.size_bytes
-        except FileNotFoundError:
-            return False
+        if bp is not None and bp.is_file():
+            try:
+                return bp.stat().st_size == entry.size_bytes
+            except FileNotFoundError:
+                pass
+        return False
 
     def _evict_mirrored_lru_locked(
         self, incoming_bytes: int, protect_digests: frozenset[str]
@@ -1063,9 +1153,11 @@ class LocalStore(_IndexedStoreMixin):
             )
         reserved_here = 0
         already_present = False
+        probed_gcs: set[str] = set()
         try:
             while True:
                 need_flush = False
+                probe_candidates: list[str] = []
                 with self._evict_cond:
                     if target_digest is not None and self.blob_path(target_digest).is_file():
                         already_present = True
@@ -1077,24 +1169,41 @@ class LocalStore(_IndexedStoreMixin):
                         self._reserved_bytes += incoming_bytes
                         reserved_here = incoming_bytes
                         break
-                    with self._backing_lock:
-                        has_pending = bool(self._pending_mirror_counts)
-                    if self._reserved_bytes > 0 or blocked_by_reader:
-                        self._evict_cond.wait(timeout=5.0)
-                        continue
-                    if has_pending:
-                        if self._backing_pool is not None:
-                            need_flush = True
-                        else:
+                    if self._backing_gcs is not None:
+                        cur_tid = threading.get_ident()
+                        with self._backing_lock:
+                            probe_candidates = [
+                                e.digest
+                                for e in self._iter_local_blobs()
+                                if e.digest not in protect_digests
+                                and e.digest not in probed_gcs
+                                and e.digest not in self._confirmed_mirrored
+                                and e.digest not in self._pending_mirror_counts
+                                and cur_tid not in (self._reader_pins.get(e.digest) or ())
+                            ]
+                    if not probe_candidates:
+                        with self._backing_lock:
+                            has_pending = bool(self._pending_mirror_counts)
+                        if self._reserved_bytes > 0 or blocked_by_reader:
                             self._evict_cond.wait(timeout=5.0)
                             continue
-                    else:
-                        raise OSError(
-                            errno.ENOSPC,
-                            f"Local CAS cannot fit {incoming_bytes} bytes within "
-                            f"max_local_bytes={self.max_local_bytes} "
-                            f"({total} bytes un-mirrored/pinned on local disk)",
-                        )
+                        if has_pending:
+                            if self._backing_pool is not None:
+                                need_flush = True
+                            else:
+                                self._evict_cond.wait(timeout=5.0)
+                                continue
+                        else:
+                            raise OSError(
+                                errno.ENOSPC,
+                                f"Local CAS cannot fit {incoming_bytes} bytes within "
+                                f"max_local_bytes={self.max_local_bytes} "
+                                f"({total} bytes un-mirrored/pinned on local disk)",
+                            )
+                if probe_candidates:
+                    probed_gcs.update(probe_candidates)
+                    self._probe_unconfirmed_gcs_off_lock(probe_candidates)
+                    continue
                 if need_flush:
                     self.flush()
             yield already_present
@@ -1170,6 +1279,8 @@ class LocalStore(_IndexedStoreMixin):
         targets = set(digests)
         if not targets:
             return 0
+        if self._backing_gcs is not None:
+            self._probe_unconfirmed_gcs_off_lock(targets)
         freed = 0
         with self._evict_cond:
             for digest in targets:
@@ -1277,6 +1388,8 @@ class LocalStore(_IndexedStoreMixin):
             if self._backing_pool is not None:
                 self._backing_pool.shutdown(wait=True)
                 self._backing_pool = None
+            if self._backing_gcs is not None:
+                self._backing_gcs.close()
 
     def __enter__(self) -> LocalStore:
         return self
@@ -1302,12 +1415,20 @@ class LocalStore(_IndexedStoreMixin):
             return self.backing_dir / "ac" / "dirty" / self.identity_hex / f"{key_hex}.json"
         return self.backing_dir / "ac" / "clean" / f"{key_hex}.json"
 
-    def _require_blob(self, digest: str, *, hydrate_workers: int | None = None) -> Path:
+    def _require_blob(
+        self,
+        digest: str,
+        *,
+        hydrate_workers: int | None = None,
+        expected_size: int | None = None,
+    ) -> Path:
         while True:
             if (local := self.blob_path(digest)).is_file():
                 self._touch_lru(digest)
                 return local
-            if (bp := self._backing_blob_path(digest)) is None or not bp.is_file():
+            if (bp := self._backing_blob_path(digest)) is None:
+                raise CasMissError(digest)
+            if self._backing_gcs is None and not bp.is_file():
                 raise CasMissError(digest)
             wait_flight: _InFlightHydration | None = None
             my_flight: _InFlightHydration | None = None
@@ -1328,10 +1449,13 @@ class LocalStore(_IndexedStoreMixin):
                 continue
             assert my_flight is not None
             try:
-                try:
-                    incoming_bytes = bp.stat().st_size
-                except FileNotFoundError as exc:
-                    raise CasMissError(digest) from exc
+                incoming_bytes = (
+                    expected_size
+                    if expected_size is not None
+                    else self._backing_blob_size(digest)
+                )
+                if incoming_bytes is None:
+                    raise CasMissError(digest)
                 with self._reserve_local_capacity(
                     incoming_bytes, protect_digests=frozenset({digest}), target_digest=digest
                 ) as already_present:
@@ -1342,12 +1466,18 @@ class LocalStore(_IndexedStoreMixin):
                         continue
                     tmp = self.blobs_dir / f".hyd.{os.getpid()}.{uuid.uuid4().hex}"
                     try:
-                        actual_digest = _hydrate_backing_blob(
-                            bp, tmp, incoming_bytes, max_workers=hydrate_workers
-                        )
+                        if self._backing_gcs is not None:
+                            actual_digest = self._backing_gcs.hydrate_blob_to_temp(
+                                digest, tmp, incoming_bytes, max_workers=hydrate_workers
+                            )
+                        else:
+                            actual_digest = _hydrate_backing_blob(
+                                bp, tmp, incoming_bytes, max_workers=hydrate_workers
+                            )
                         if actual_digest != digest:
                             raise IntegrityError(f"Backing CAS blob corrupted for {digest}")
                         self._commit_blob(tmp, local, digest)
+                        self._mark_confirmed_mirrored(digest, incoming_bytes)
                         self._record_backing_hydrated(incoming_bytes)
                         self._touch_lru(digest)
                         return local
@@ -1373,15 +1503,9 @@ class LocalStore(_IndexedStoreMixin):
             seen.add(raw_d)
             if self.blob_path(raw_d).is_file():
                 continue
-            bp = self._backing_blob_path(raw_d)
-            if bp is None:
-                continue
-            try:
-                st = bp.stat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                missing.append((raw_d, st.st_size))
+            sz = self._backing_blob_size(raw_d)
+            if sz is not None:
+                missing.append((raw_d, sz))
         if not missing:
             return 0, 0
         if self._eviction_active:
@@ -1391,22 +1515,25 @@ class LocalStore(_IndexedStoreMixin):
 
         chunk_bytes = _HYDRATE_CHUNK_BYTES
         full_parallel_bytes = chunk_bytes * _HYDRATE_WORKERS
-        small = [d for d, sz in missing if sz <= chunk_bytes]
-        medium = [d for d, sz in missing if chunk_bytes < sz < full_parallel_bytes]
-        large = [d for d, sz in missing if sz >= full_parallel_bytes]
+        small = [(d, sz) for d, sz in missing if sz <= chunk_bytes]
+        medium = [(d, sz) for d, sz in missing if chunk_bytes < sz < full_parallel_bytes]
+        large = [(d, sz) for d, sz in missing if sz >= full_parallel_bytes]
 
         before = self.backing_stats()
 
-        def _run_batch(items: list[str], outer_w: int, per_blob_w: int) -> None:
+        def _run_batch(items: list[tuple[str, int]], outer_w: int, per_blob_w: int) -> None:
             if len(items) == 1:
-                self._require_blob(items[0], hydrate_workers=per_blob_w)
+                d0, sz0 = items[0]
+                self._require_blob(d0, hydrate_workers=per_blob_w, expected_size=sz0)
                 return
             with ThreadPoolExecutor(
                 max_workers=min(len(items), outer_w), thread_name_prefix="work-cas-pre"
             ) as pool:
                 futs = [
-                    pool.submit(self._require_blob, d, hydrate_workers=per_blob_w)
-                    for d in items
+                    pool.submit(
+                        self._require_blob, d, hydrate_workers=per_blob_w, expected_size=sz
+                    )
+                    for d, sz in items
                 ]
                 try:
                     for fut in futs:
@@ -1426,8 +1553,8 @@ class LocalStore(_IndexedStoreMixin):
             )
             outer_w = max(1, _HYDRATE_WORKERS // per_w)
             _run_batch(medium, outer_w, per_w)
-        for d in large:
-            self._require_blob(d, hydrate_workers=_HYDRATE_WORKERS)
+        for d, sz in large:
+            self._require_blob(d, hydrate_workers=_HYDRATE_WORKERS, expected_size=sz)
 
         after = self.backing_stats()
         return (
@@ -1509,15 +1636,25 @@ class LocalStore(_IndexedStoreMixin):
             with self._evict_cond:
                 while digest in self._sync_mirror_in_flight:
                     self._evict_cond.wait(timeout=5.0)
-                if bp.is_file():
+                with self._backing_lock:
+                    already_confirmed = digest in self._confirmed_mirrored
+                if already_confirmed or (self._backing_gcs is None and bp.is_file()):
                     return
                 self._sync_mirror_in_flight.add(digest)
                 claimed = True
                 if not pre_registered:
                     self._inc_pending_mirror_locked(digest)
             with self.pin_blob(digest) as pinned_p:
-                if _mirror_file_write_once(pinned_p, bp):
-                    self._record_backing_mirrored(pinned_p.stat().st_size)
+                if self._backing_gcs is not None:
+                    size = pinned_p.stat().st_size
+                    uploaded = self._backing_gcs.upload_blob_write_once(pinned_p, digest, size)
+                    self._mark_confirmed_mirrored(digest, size)
+                    if uploaded:
+                        self._record_backing_mirrored(size)
+                elif _mirror_file_write_once(pinned_p, bp):
+                    size = pinned_p.stat().st_size
+                    self._mark_confirmed_mirrored(digest, size)
+                    self._record_backing_mirrored(size)
         finally:
             if claimed or pre_registered:
                 with self._evict_cond:
@@ -1534,15 +1671,23 @@ class LocalStore(_IndexedStoreMixin):
             if existing not in self._backing_blob_futures:
                 self._backing_blob_futures.append(existing)
             return
-        if bp.is_file():
+        if digest in self._confirmed_mirrored or (self._backing_gcs is None and bp.is_file()):
             return
         self._inc_pending_mirror_unlocked(digest)
         fut_holder: list[Future[Any]] = []
 
         def _mirror_and_release() -> None:
             try:
-                if _mirror_file_write_once(local_blob, bp):
-                    self._record_backing_mirrored(local_blob.stat().st_size)
+                if self._backing_gcs is not None:
+                    size = local_blob.stat().st_size
+                    uploaded = self._backing_gcs.upload_blob_write_once(local_blob, digest, size)
+                    self._mark_confirmed_mirrored(digest, size)
+                    if uploaded:
+                        self._record_backing_mirrored(size)
+                elif _mirror_file_write_once(local_blob, bp):
+                    size = local_blob.stat().st_size
+                    self._mark_confirmed_mirrored(digest, size)
+                    self._record_backing_mirrored(size)
             except BaseException as exc:
                 self._latch_backing_blob_error(exc)
                 raise
@@ -1587,19 +1732,15 @@ class LocalStore(_IndexedStoreMixin):
     def has_blob(self, digest: str) -> bool:
         if self.blob_path(digest).is_file():
             return True
-        bp = self._backing_blob_path(digest)
-        return bp is not None and bp.is_file()
+        return self._backing_blob_size(digest) is not None
 
     def blob_size(self, digest: str) -> int:
         try:
             return self.blob_path(digest).stat().st_size
         except FileNotFoundError:
             pass
-        if (bp := self._backing_blob_path(digest)) is not None:
-            try:
-                return bp.stat().st_size
-            except FileNotFoundError:
-                pass
+        if (sz := self._backing_blob_size(digest)) is not None:
+            return sz
         raise CasMissError(digest)
 
     def _verify_pinned_target(
@@ -1696,11 +1837,13 @@ class LocalStore(_IndexedStoreMixin):
                 if existing not in self._backing_blob_futures:
                     self._backing_blob_futures.append(existing)
                 return
-            if bp.is_file():
+            if digest in self._confirmed_mirrored or (self._backing_gcs is None and bp.is_file()):
                 return
             local_p = self.blob_path(digest)
             if not local_p.is_file():
-                if bp.is_file():
+                if digest in self._confirmed_mirrored or (
+                    self._backing_gcs is None and bp.is_file()
+                ):
                     return
                 raise CasMissError(digest)
             self._enqueue_mirror_async_locked(local_p, bp, digest)

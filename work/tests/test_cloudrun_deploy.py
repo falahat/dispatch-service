@@ -506,6 +506,8 @@ def test_build_cloudrun_job_spec_3_mounts_hardened_env_and_lifecycle() -> None:
         ("WORK_ROOT", "/scratch/work"),
         ("CAS_CACHE_DIR", "/scratch/cas"),
         ("WORK_BACKING_CAS_DIR", "/gcs/cas"),
+        ("WORK_BACKING_GCS_BUCKET", target.bucket),
+        ("WORK_BACKING_GCS_PREFIX", target.cas_prefix),
         ("POSE_SPILL_DIR", "/scratch/spill"),
         ("TMPDIR", "/scratch/tmp"),
         ("WARP_CACHE_PATH", "/scratch/warp"),

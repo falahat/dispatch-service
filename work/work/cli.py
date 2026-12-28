@@ -53,6 +53,7 @@ from .executor import (
     validate_clean_env,
 )
 from .gcs import GcsCasClient, validate_run_id
+from .gcs_http import backing_gcs_from_env
 from .hashing import explain_key_diff, sha256_file, stage_code_digest
 from .models import ModelLockEntry, load_models_lock, sync_models
 from .overlay import resolve_git_toplevel
@@ -355,10 +356,12 @@ def _open_local_store(
     cas_path = Path(cas_dir).expanduser() if cas_dir else cfg.local_cas_dir
     raw_backing = backing_cas_dir or os.environ.get("WORK_BACKING_CAS_DIR") or ""
     backing = Path(raw_backing).expanduser() if raw_backing.strip() else None
+    backing_gcs = backing_gcs_from_env() if backing is not None else None
     max_local_bytes = parse_max_local_cas_bytes(os.environ.get("WORK_MAX_LOCAL_CAS_GB"))
     return LocalStore(
         cas_path,
         backing_dir=backing,
+        backing_gcs=backing_gcs,
         identity_hex=cfg.identity_hex or "local",
         async_backing=async_backing,
         max_local_bytes=max_local_bytes,

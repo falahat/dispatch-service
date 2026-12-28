@@ -696,6 +696,8 @@ def test_end_to_end_push_workflow_dirty_exec_spec_minimal_download_and_cache_hit
         assert sim_jobs.starts[0]["env_vars"]["WORK_RUN_SPEC"] == (
             f"/gcs/cas/runs/{outcome.run_id}/request.json"
         )
+        assert sim_jobs.starts[0]["env_vars"]["WORK_BACKING_GCS_BUCKET"] == target.bucket
+        assert sim_jobs.starts[0]["env_vars"]["WORK_BACKING_GCS_PREFIX"] == target.cas_prefix
 
         # Deliverable reflects DIRTY transform code, while container app_src remains CLEAN!
         assert len(outcome.pulled_views) == 1

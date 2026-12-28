@@ -784,7 +784,12 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
             t0 = time.monotonic()
             exec_name = self.job_transport.start_execution(
-                self.target, env_vars={"WORK_RUN_SPEC": container_spec},
+                self.target,
+                env_vars={
+                    "WORK_RUN_SPEC": container_spec,
+                    "WORK_BACKING_GCS_BUCKET": self.target.bucket,
+                    "WORK_BACKING_GCS_PREFIX": self.target.cas_prefix,
+                },
                 task_timeout_s=task_timeout_s,
             )
             started = True

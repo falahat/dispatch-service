@@ -1277,7 +1277,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                 self.stderr.write(
                     f"[work] hydrate {stage.op}: {format_bytes(dh_bytes)} "
                     f"({dh_blobs} blob{'s' if dh_blobs != 1 else ''}) "
-                    f"in {hyd_s:.1f}s ({format_transfer_rate(dh_bytes, hyd_s)})\n"
+                    f"in {hyd_s:.1f}s ({format_transfer_rate(dh_bytes, hyd_s)}, "
+                    f"via={hyd_after.transport})\n"
                 )
                 self.stderr.flush()
             res = stage.resolve_resources(mat_args)

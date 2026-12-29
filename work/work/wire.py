@@ -882,20 +882,6 @@ def _validate_step_refs_in_node(node: Any, *, step_index: int) -> None:
             _validate_step_refs_in_node(item, step_index=step_index)
 
 
-def _collect_wire_handle_digests(node: Any, out: set[str]) -> None:
-    if isinstance(node, Mapping):
-        if node.get(_WIRE_TYPE_KEY) == "handle":
-            ref = node.get("ref")
-            if isinstance(ref, Mapping) and isinstance(ref.get("digest"), str):
-                out.add(str(ref["digest"]))
-            return
-        for v in node.values():
-            _collect_wire_handle_digests(v, out)
-    elif isinstance(node, list):
-        for item in node:
-            _collect_wire_handle_digests(item, out)
-
-
 def _collect_wire_handle_refs(node: Any, out: list[ArtifactRef]) -> None:
     if isinstance(node, Mapping):
         if node.get(_WIRE_TYPE_KEY) == "handle":
@@ -1823,19 +1809,16 @@ def execute_run_spec(
                 step_dep_indices: list[frozenset[int]] = []
                 last_consumer: dict[int, int] = {}
                 for idx, st_spec in enumerate(spec.steps):
-                    dset: set[str] = set()
-                    _collect_wire_handle_digests(st_spec.inputs, dset)
-                    _collect_wire_handle_digests(st_spec.params, dset)
-                    step_ext_digests.append(dset)
                     raw_refs: list[ArtifactRef] = []
                     _collect_wire_handle_refs(st_spec.inputs, raw_refs)
                     _collect_wire_handle_refs(st_spec.params, raw_refs)
                     dedup_refs: list[ArtifactRef] = []
-                    seen_r: set[str] = set()
+                    dset: set[str] = set()
                     for r in raw_refs:
-                        if r.digest not in seen_r:
-                            seen_r.add(r.digest)
+                        if r.digest not in dset:
+                            dset.add(r.digest)
                             dedup_refs.append(r)
+                    step_ext_digests.append(dset)
                     step_ext_refs.append(tuple(dedup_refs))
                     refs_here: set[int] = set()
                     _collect_wire_step_refs(st_spec.inputs, refs_here)

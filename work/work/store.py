@@ -1201,8 +1201,9 @@ class LocalStore(_IndexedStoreMixin):
         self._backing_bg_hydrated_bytes: int = 0
         self._backing_bg_hydrated_blobs: int = 0
         self._backing_hydrate_wall_s: float = 0.0
-        self._hydrate_active_count: int = 0
-        self._hydrate_span_start: float | None = None
+        self._hydrate_span_seq: int = 0
+        self._active_hydrate_starts: dict[int, float] = {}
+        self._pending_hydrate_spans: list[tuple[float, float]] = []
         self._backing_mirrored_bytes: int = 0
         self._backing_mirrored_blobs: int = 0
         self._backing_mirror_wall_s: float = 0.0
@@ -1238,11 +1239,7 @@ class LocalStore(_IndexedStoreMixin):
                 if self._mirror_span_start is not None
                 else 0.0
             )
-            extra_h = (
-                max(0.0, time.monotonic() - self._hydrate_span_start)
-                if self._hydrate_span_start is not None
-                else 0.0
-            )
+            extra_h = sum(e - s for s, e in self._pending_hydrate_spans)
             return BackingTransferStats(
                 hydrated_bytes=self._backing_hydrated_bytes,
                 hydrated_blobs=self._backing_hydrated_blobs,
@@ -1302,20 +1299,55 @@ class LocalStore(_IndexedStoreMixin):
                 confirmed_any = True
         return confirmed_any
 
-    def _begin_hydrate_span(self) -> None:
+    def _begin_hydrate_span(self) -> tuple[int, float]:
         with self._backing_lock:
-            if self._hydrate_active_count == 0 and self._hydrate_span_start is None:
-                self._hydrate_span_start = time.monotonic()
-            self._hydrate_active_count += 1
+            self._hydrate_span_seq += 1
+            span_id = self._hydrate_span_seq
+            t0 = time.monotonic()
+            self._active_hydrate_starts[span_id] = t0
+            return span_id, t0
 
-    def _end_hydrate_span(self) -> None:
+    def _merge_completed_hydrate_span_locked(self, t0: float, t1: float) -> None:
+        merged: list[tuple[float, float]] = []
+        cur_s, cur_e = t0, t1
+        inserted = False
+        for s, e in self._pending_hydrate_spans:
+            if e < cur_s:
+                merged.append((s, e))
+            elif cur_e < s:
+                if not inserted:
+                    merged.append((cur_s, cur_e))
+                    inserted = True
+                merged.append((s, e))
+            else:
+                cur_s = min(cur_s, s)
+                cur_e = max(cur_e, e)
+        if not inserted:
+            merged.append((cur_s, cur_e))
+        self._pending_hydrate_spans = merged
+
+    def _flush_completed_hydrate_spans_locked(self) -> None:
+        if not self._active_hydrate_starts:
+            for s, e in self._pending_hydrate_spans:
+                self._backing_hydrate_wall_s += e - s
+            self._pending_hydrate_spans.clear()
+            return
+        min_active = min(self._active_hydrate_starts.values())
+        keep: list[tuple[float, float]] = []
+        for s, e in self._pending_hydrate_spans:
+            if e <= min_active:
+                self._backing_hydrate_wall_s += e - s
+            else:
+                keep.append((s, e))
+        self._pending_hydrate_spans = keep
+
+    def _end_hydrate_span(self, span_id: int, t0: float, *, completed: bool) -> None:
+        t1 = time.monotonic()
         with self._backing_lock:
-            self._hydrate_active_count = max(0, self._hydrate_active_count - 1)
-            if self._hydrate_active_count == 0 and self._hydrate_span_start is not None:
-                self._backing_hydrate_wall_s += max(
-                    0.0, time.monotonic() - self._hydrate_span_start
-                )
-                self._hydrate_span_start = None
+            self._active_hydrate_starts.pop(span_id, None)
+            if completed and t1 > t0:
+                self._merge_completed_hydrate_span_locked(t0, t1)
+            self._flush_completed_hydrate_spans_locked()
 
     def _record_backing_hydrated(self, num_bytes: int, *, background: bool = False) -> None:
         with self._backing_lock:
@@ -1378,10 +1410,14 @@ class LocalStore(_IndexedStoreMixin):
             self._lru_seq += 1
             self._lru_access[digest] = self._lru_seq
 
-    def touch_refs(self, refs: Iterable[ArtifactRef]) -> None:
+    def touch_refs(
+        self, refs: Iterable[ArtifactRef], *, ignore_corrupt_manifests: bool = False
+    ) -> None:
         """Refresh LRU recency for locally present `refs` (and local manifest children).
 
         Only reads local bytes for `kind == "manifest"` refs; never reads or hashes data blobs.
+        When `ignore_corrupt_manifests=True`, invalid UTF-8/JSON/manifest-schema payloads are
+        skipped during LRU expansion so future steps never crash earlier stages.
         """
         if not self._eviction_active:
             return
@@ -1398,7 +1434,13 @@ class LocalStore(_IndexedStoreMixin):
                     raw = self.read_local_bytes_if_present(raw_d)
                     if raw is None:
                         continue
-                    entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+                    try:
+                        entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+                    except (UnicodeDecodeError, ValueError):
+                        if not ignore_corrupt_manifests:
+                            raise
+                        manifest_children_cache[raw_d] = ()
+                        continue
                     children = tuple(str(item["address"]) for item in entries)
                     manifest_children_cache[raw_d] = children
                 for cd in children:
@@ -1411,6 +1453,45 @@ class LocalStore(_IndexedStoreMixin):
                 if self.blob_path(d).is_file():
                     self._lru_seq += 1
                     self._lru_access[d] = self._lru_seq
+
+    def missing_ref_digests(self, refs: Iterable[ArtifactRef]) -> frozenset[str]:
+        """Return digests for `refs` (and local manifest children) not yet on local disk.
+
+        When a locally present manifest has missing child blobs, both the manifest digest
+        and its missing child digests are returned so callers can match either level.
+        Corrupt local manifests are skipped so the owning step's demand read fails loud.
+        """
+        missing: set[str] = set()
+        seen_manifests: set[str] = set()
+        for ref in refs:
+            d = ref.digest
+            if ref.kind != "manifest":
+                if not self.blob_path(d).is_file():
+                    missing.add(d)
+                continue
+            if d in seen_manifests:
+                continue
+            seen_manifests.add(d)
+            if not self.blob_path(d).is_file():
+                missing.add(d)
+                continue
+            raw = self.read_local_bytes_if_present(d)
+            if raw is None:
+                missing.add(d)
+                continue
+            try:
+                entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            child_missing = [
+                str(item["address"])
+                for item in entries
+                if not self.blob_path(str(item["address"])).is_file()
+            ]
+            if child_missing:
+                missing.add(d)
+                missing.update(child_missing)
+        return frozenset(missing)
 
     def _iter_local_blobs(self) -> list[_LocalBlobEntry]:
         items: list[_LocalBlobEntry] = []
@@ -1857,7 +1938,8 @@ class LocalStore(_IndexedStoreMixin):
                     if cancel_event is not None and cancel_event.is_set():
                         raise _HydrationCancelled()
                     tmp = self.blobs_dir / f".hyd.{os.getpid()}.{uuid.uuid4().hex}"
-                    self._begin_hydrate_span()
+                    span_id, span_t0 = self._begin_hydrate_span()
+                    span_completed = False
                     try:
                         if self._backing_gcs is not None:
                             actual_digest = (
@@ -1894,11 +1976,12 @@ class LocalStore(_IndexedStoreMixin):
                         self._commit_blob(tmp, local, digest)
                         self._mark_confirmed_mirrored(digest, incoming_bytes)
                         self._record_backing_hydrated(incoming_bytes, background=background)
+                        span_completed = True
                         if not background:
                             self._touch_lru(digest)
                         return local
                     finally:
-                        self._end_hydrate_span()
+                        self._end_hydrate_span(span_id, span_t0, completed=span_completed)
                         _unlink_force(tmp)
             except (_HydrationCancelled, _PrefetchSkippedNoSpace):
                 # Leave my_flight.error=None so any coalesced foreground waiter retries cleanly.

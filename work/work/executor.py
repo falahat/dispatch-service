@@ -1047,7 +1047,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         git_sha: str | None = None,
         cost_usd_per_hour: Decimal = _ZERO,
         release_backed_inputs: bool = False,
-        on_hydrate_start: Callable[[], None] | None = None,
+        on_hydrate_start: Callable[[AbstractSet[str]], None] | None = None,
         on_hydrate_end: Callable[[bool], None] | None = None,
         stderr: TextIO | None = None,
     ) -> None:
@@ -1285,20 +1285,28 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         )
         work_dir = Path(tempfile.mkdtemp(prefix=f"work_{stage.op[:24]}_"))
         try:
+            unmat_refs = (
+                _collect_unmaterialized_refs(exec_args)
+                if self.store.backing_dir is not None
+                else []
+            )
+            needed_digests = (
+                self.store.missing_ref_digests(unmat_refs) if unmat_refs else frozenset()
+            )
             hyd_ok = False
-            if self._on_hydrate_start is not None:
-                self._on_hydrate_start()
+            needs_hydration = bool(needed_digests)
+            if needs_hydration and self._on_hydrate_start is not None:
+                self._on_hydrate_start(needed_digests)
             try:
                 hyd_t0 = time.monotonic()
                 hyd_before = self.store.backing_stats()
-                if self.store.backing_dir is not None:
-                    if unmat_refs := _collect_unmaterialized_refs(exec_args):
-                        self.store.prefetch_refs(unmat_refs)
+                if needs_hydration:
+                    self.store.prefetch_refs(unmat_refs)
                 mat_args = materialize_stage_inputs(exec_args, self.store, work_dir / "inputs")
                 hyd_after = self.store.backing_stats()
                 hyd_ok = True
             finally:
-                if self._on_hydrate_end is not None:
+                if needs_hydration and self._on_hydrate_end is not None:
                     self._on_hydrate_end(hyd_ok)
             dh_bytes = hyd_after.fg_hydrated_bytes - hyd_before.fg_hydrated_bytes
             dh_blobs = hyd_after.fg_hydrated_blobs - hyd_before.fg_hydrated_blobs

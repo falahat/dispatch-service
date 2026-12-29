@@ -1779,3 +1779,492 @@ def test_subgraph_prefetcher_fg_pause_lru_priority_and_corrupt_manifest_handling
             if k == "lrupkg" or k.startswith("lrupkg."):
                 del sys.modules[k]
 
+
+def test_corrupt_future_manifest_prefetched_does_not_crash_earlier_step_with_cas_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With WORK_MAX_LOCAL_CAS_GB set, a corrupt future manifest never crashes earlier steps."""
+    import time as time_mod
+
+    from work import ArtifactRef
+
+    app_src = tmp_path / "cm_src"
+    pkg = app_src / "cmpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "from work import Dir, File, output_dir, stage\n"
+        "WAIT_BAD_LOCAL: Path | None = None\n"
+        "STEPS_RAN: list[str] = []\n"
+        "@stage(op='cmpkg.s0')\n"
+        "def s0(a: File[None]) -> File[None]:\n"
+        "    if WAIT_BAD_LOCAL is not None:\n"
+        "        deadline = time.monotonic() + 5.0\n"
+        "        while not WAIT_BAD_LOCAL.is_file() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.01)\n"
+        "    STEPS_RAN.append('s0')\n"
+        "    p = output_dir() / 'o0.bin'\n"
+        "    p.write_bytes(a.path.read_bytes() + b':s0')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='cmpkg.s1')\n"
+        "def s1(o0: File[None]) -> File[None]:\n"
+        "    STEPS_RAN.append('s1')\n"
+        "    p = output_dir() / 'o1.bin'\n"
+        "    p.write_bytes(o0.path.read_bytes() + b':s1')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='cmpkg.s2')\n"
+        "def s2(o1: File[None], bad_dir: Dir[None]) -> File[None]:\n"
+        "    STEPS_RAN.append('s2')\n"
+        "    p = output_dir() / 'o2.bin'\n"
+        "    p.write_bytes(o1.path.read_bytes() + str(bad_dir.path).encode())\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+
+    backing = tmp_path / "cm_backing"
+    a_bytes = b"VALID-INPUT-A" * 64
+    a2_bytes = b"VALID-INPUT-A2" * 64
+    bad_manifest_bytes = b"\xff\xfe{not valid utf-8 or json"
+    with LocalStore(tmp_path / "cm_seed", backing_dir=backing) as seed_st:
+        a_ref = seed_st.put_bytes(a_bytes)
+        a2_ref = seed_st.put_bytes(a2_bytes)
+        bad_raw = seed_st.put_bytes(bad_manifest_bytes)
+    bad_m_ref = ArtifactRef(bad_raw.digest, len(bad_manifest_bytes), "manifest")
+    bad_hex = bad_m_ref.digest.split(":", 1)[1]
+
+    a_node = {
+        "__work_type__": "handle",
+        "kind": "file",
+        "ref": a_ref.to_dict(),
+        "filename": "a.bin",
+        "meta": None,
+    }
+    a2_node = {
+        "__work_type__": "handle",
+        "kind": "file",
+        "ref": a2_ref.to_dict(),
+        "filename": "a2.bin",
+        "meta": None,
+    }
+    bad_dir_node = {
+        "__work_type__": "handle",
+        "kind": "dir",
+        "ref": bad_m_ref.to_dict(),
+        "filename": "bad_dir",
+        "meta": None,
+    }
+
+    monkeypatch.setenv("WORK_MAX_LOCAL_CAS_GB", "0.01")
+    sys.path.insert(0, str(app_src))
+    try:
+        cm_mod: Any = __import__("cmpkg.stages", fromlist=["WAIT_BAD_LOCAL", "STEPS_RAN"])
+
+        # 1. 3-step subgraph: s2's corrupt manifest is prefetched onto local disk during s0.
+        #    s0 AND s1 (which runs touch_refs with bad_m ALREADY on local disk!) MUST succeed,
+        #    and s2 MUST still fail loud when it owns/reads bad_m!
+        cas1 = tmp_path / "cm_cas1"
+        bad_local_1 = cas1 / "blobs" / "sha256" / bad_hex[:2] / bad_hex
+        cm_mod.WAIT_BAD_LOCAL = bad_local_1
+        cm_mod.STEPS_RAN.clear()
+        steps3 = (
+            SubgraphStepSpec("s0", "cmpkg.stages:s0", {"a": a_node}, {}),
+            SubgraphStepSpec(
+                "s1",
+                "cmpkg.stages:s1",
+                {"o0": {"__work_type__": "step_ref", "step": 0, "path": []}},
+                {},
+            ),
+            SubgraphStepSpec(
+                "s2",
+                "cmpkg.stages:s2",
+                {
+                    "o1": {"__work_type__": "step_ref", "step": 1, "path": []},
+                    "bad_dir": bad_dir_node,
+                },
+                {},
+            ),
+        )
+        spec1 = backing / "runs" / "cmrun01" / "request.json"
+        spec1.parent.mkdir(parents=True, exist_ok=True)
+        spec1.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="cmrun01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=steps3,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises((UnicodeDecodeError, ValueError)):
+            execute_run_spec(spec1, cas_dir=cas1, backing_dir=backing, app_src=app_src)
+        assert bad_local_1.is_file(), "Expected s2 corrupt manifest to be prefetched onto local disk"
+        assert cm_mod.STEPS_RAN == ["s0", "s1"], (
+            f"Earlier steps must succeed and owning step s2 must fail before body: {cm_mod.STEPS_RAN}"
+        )
+
+        # 2. 2-step subgraph with corrupt Step 1 manifest ALREADY on local disk before Step 0:
+        #    Step 0 MUST NOT crash in touch_refs, and Step 1 MUST fail loud!
+        cas2 = tmp_path / "cm_cas2"
+        with LocalStore(cas2, backing_dir=backing) as pre_st:
+            pre_st.put_bytes(bad_manifest_bytes)
+        cm_mod.WAIT_BAD_LOCAL = None
+        cm_mod.STEPS_RAN.clear()
+        steps2 = (
+            SubgraphStepSpec("s0", "cmpkg.stages:s0", {"a": a2_node}, {}),
+            SubgraphStepSpec(
+                "s1",
+                "cmpkg.stages:s2",
+                {
+                    "o1": {"__work_type__": "step_ref", "step": 0, "path": []},
+                    "bad_dir": bad_dir_node,
+                },
+                {},
+            ),
+        )
+        spec2 = backing / "runs" / "cmrun02" / "request.json"
+        spec2.parent.mkdir(parents=True, exist_ok=True)
+        spec2.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="cmrun02",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=steps2,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises((UnicodeDecodeError, ValueError)):
+            execute_run_spec(spec2, cas_dir=cas2, backing_dir=backing, app_src=app_src)
+        assert cm_mod.STEPS_RAN == ["s0"]
+        _ = time_mod.monotonic()
+    finally:
+        sys.path.remove(str(app_src))
+        for k in list(sys.modules):
+            if k == "cmpkg" or k.startswith("cmpkg."):
+                del sys.modules[k]
+
+
+def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero-hydrate steps never cancel bg prefetch; overlapping fg coalesces onto 1 download."""
+    from work import store as store_mod
+    from work.wire import _SubgraphInputPrefetcher
+
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 2)
+
+    app_src = tmp_path / "ho_src"
+    pkg = app_src / "hopkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "import threading\n"
+        "from work import File, output_dir, stage\n"
+        "BG_ENTERED: threading.Event | None = None\n"
+        "S1_ENTERED: threading.Event | None = None\n"
+        "ALLOW_BG_FINISH: threading.Event | None = None\n"
+        "@stage(op='hopkg.s0')\n"
+        "def s0(a: File[None]) -> File[None]:\n"
+        "    if BG_ENTERED is not None:\n"
+        "        assert BG_ENTERED.wait(timeout=5.0), 'bg prefetch never started during s0'\n"
+        "    p = output_dir() / 'o0.bin'\n"
+        "    p.write_bytes(a.path.read_bytes()[:16] + b':o0')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='hopkg.s1_local')\n"
+        "def s1_local(a: File[None], o0: File[None]) -> File[None]:\n"
+        "    if S1_ENTERED is not None:\n"
+        "        S1_ENTERED.set()\n"
+        "    if ALLOW_BG_FINISH is not None:\n"
+        "        ALLOW_BG_FINISH.set()\n"
+        "    p = output_dir() / 'o1.bin'\n"
+        "    p.write_bytes(a.path.read_bytes()[:8] + o0.path.read_bytes()[:8])\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='hopkg.s2_consume')\n"
+        "def s2_consume(prev: File[None], target: File[None]) -> File[None]:\n"
+        "    p = output_dir() / 'o2.bin'\n"
+        "    p.write_bytes(prev.path.read_bytes()[:12] + b':' + target.path.read_bytes()[:12])\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+
+    backing = tmp_path / "ho_backing"
+    a_bytes = b"A" * 4096
+    target_bytes = b"T" * (chunk_sz * 3 + 511)
+    with LocalStore(tmp_path / "ho_seed", backing_dir=backing) as seed_st:
+        a_ref = seed_st.put_bytes(a_bytes)
+        t_ref = seed_st.put_bytes(target_bytes)
+    t_hex = t_ref.digest.split(":", 1)[1]
+
+    a_node = {
+        "__work_type__": "handle",
+        "kind": "file",
+        "ref": a_ref.to_dict(),
+        "filename": "a.bin",
+        "meta": None,
+    }
+    t_node = {
+        "__work_type__": "handle",
+        "kind": "file",
+        "ref": t_ref.to_dict(),
+        "filename": "target.bin",
+        "meta": None,
+    }
+
+    orig_hyd_blob = store_mod._hydrate_backing_blob
+    orig_read_chunk = store_mod._read_file_chunk
+
+    sys.path.insert(0, str(app_src))
+    try:
+        ho_mod: Any = __import__(
+            "hopkg.stages", fromlist=["BG_ENTERED", "S1_ENTERED", "ALLOW_BG_FINISH"]
+        )
+
+        # 1. Zero-hydrate intermediate step (s1_local: inputs a & o0 already local!) MUST NOT
+        #    cancel s2's in-flight background prefetch of `target`!
+        bg_entered_1 = threading.Event()
+        s1_entered_1 = threading.Event()
+        allow_bg_1 = threading.Event()
+        target_hyd_calls_1 = 0
+        target_cancel_seen_1 = False
+        c_lock = threading.Lock()
+
+        def _spy_hyd_1(
+            bp: Path,
+            tmp: Path,
+            size: int,
+            *,
+            max_workers: int | None = None,
+            cancel_event: threading.Event | None = None,
+            mem_sem: threading.BoundedSemaphore | None = None,
+        ) -> str:
+            nonlocal target_hyd_calls_1, target_cancel_seen_1
+            if bp.name == t_hex:
+                with c_lock:
+                    target_hyd_calls_1 += 1
+                try:
+                    return orig_hyd_blob(
+                        bp,
+                        tmp,
+                        size,
+                        max_workers=max_workers,
+                        cancel_event=cancel_event,
+                        mem_sem=mem_sem,
+                    )
+                except store_mod._HydrationCancelled:
+                    with c_lock:
+                        target_cancel_seen_1 = True
+                    raise
+            return orig_hyd_blob(
+                bp,
+                tmp,
+                size,
+                max_workers=max_workers,
+                cancel_event=cancel_event,
+                mem_sem=mem_sem,
+            )
+
+        def _gated_read_1(
+            path: Path, offset: int, length: int, *, check_eof: bool = False
+        ) -> bytes:
+            if path.name == t_hex and offset == 0 and not bg_entered_1.is_set():
+                bg_entered_1.set()
+                assert allow_bg_1.wait(timeout=5.0)
+            return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+        ho_mod.BG_ENTERED = bg_entered_1
+        ho_mod.S1_ENTERED = s1_entered_1
+        ho_mod.ALLOW_BG_FINISH = allow_bg_1
+        monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _spy_hyd_1)
+        monkeypatch.setattr(store_mod, "_read_file_chunk", _gated_read_1)
+
+        spec1 = backing / "runs" / "horun01" / "request.json"
+        spec1.parent.mkdir(parents=True, exist_ok=True)
+        spec1.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="horun01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=(
+                        SubgraphStepSpec("s0", "hopkg.stages:s0", {"a": a_node}, {}),
+                        SubgraphStepSpec(
+                            "s1",
+                            "hopkg.stages:s1_local",
+                            {
+                                "a": a_node,
+                                "o0": {"__work_type__": "step_ref", "step": 0, "path": []},
+                            },
+                            {},
+                        ),
+                        SubgraphStepSpec(
+                            "s2",
+                            "hopkg.stages:s2_consume",
+                            {
+                                "prev": {"__work_type__": "step_ref", "step": 1, "path": []},
+                                "target": t_node,
+                            },
+                            {},
+                        ),
+                    ),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        res1 = execute_run_spec(
+            spec1, cas_dir=tmp_path / "ho_cas1", backing_dir=backing, app_src=app_src
+        )
+        assert res1.status == "succeeded"
+        assert s1_entered_1.is_set()
+        assert target_cancel_seen_1 is False, "Zero-hydrate s1 wrongly cancelled s2's bg prefetch!"
+        assert target_hyd_calls_1 == 1, f"Expected strictly 1 download, got {target_hyd_calls_1}"
+
+        # 2. Foreground step needing the EXACT blob currently in-flight in background prefetch
+        #    MUST coalesce onto it (1 download total, NEVER cancelled & restarted from byte 0)!
+        bg_entered_2 = threading.Event()
+        allow_bg_2 = threading.Event()
+        target_hyd_calls_2 = 0
+        target_cancel_seen_2 = False
+
+        def _spy_hyd_2(
+            bp: Path,
+            tmp: Path,
+            size: int,
+            *,
+            max_workers: int | None = None,
+            cancel_event: threading.Event | None = None,
+            mem_sem: threading.BoundedSemaphore | None = None,
+        ) -> str:
+            nonlocal target_hyd_calls_2, target_cancel_seen_2
+            if bp.name == t_hex:
+                with c_lock:
+                    target_hyd_calls_2 += 1
+                try:
+                    return orig_hyd_blob(
+                        bp,
+                        tmp,
+                        size,
+                        max_workers=max_workers,
+                        cancel_event=cancel_event,
+                        mem_sem=mem_sem,
+                    )
+                except store_mod._HydrationCancelled:
+                    with c_lock:
+                        target_cancel_seen_2 = True
+                    raise
+            return orig_hyd_blob(
+                bp,
+                tmp,
+                size,
+                max_workers=max_workers,
+                cancel_event=cancel_event,
+                mem_sem=mem_sem,
+            )
+
+        def _gated_read_2(
+            path: Path, offset: int, length: int, *, check_eof: bool = False
+        ) -> bytes:
+            if path.name == t_hex and offset == 0 and not bg_entered_2.is_set():
+                bg_entered_2.set()
+                # Release after 0.15s: long enough for s0 to finish and s1 to enter
+                # on_hydrate_start({t_ref.digest}) and coalesce onto _in_flight_hydrations!
+                threading.Timer(0.15, allow_bg_2.set).start()
+                assert allow_bg_2.wait(timeout=5.0)
+            return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+        ho_mod.BG_ENTERED = bg_entered_2
+        ho_mod.S1_ENTERED = None
+        ho_mod.ALLOW_BG_FINISH = None
+        monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _spy_hyd_2)
+        monkeypatch.setattr(store_mod, "_read_file_chunk", _gated_read_2)
+
+        spec2 = backing / "runs" / "horun02" / "request.json"
+        spec2.parent.mkdir(parents=True, exist_ok=True)
+        spec2.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="horun02",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=(
+                        SubgraphStepSpec("s0", "hopkg.stages:s0", {"a": a_node}, {}),
+                        SubgraphStepSpec(
+                            "s1",
+                            "hopkg.stages:s2_consume",
+                            {
+                                "prev": {"__work_type__": "step_ref", "step": 0, "path": []},
+                                "target": t_node,
+                            },
+                            {},
+                        ),
+                    ),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        res2 = execute_run_spec(
+            spec2, cas_dir=tmp_path / "ho_cas2", backing_dir=backing, app_src=app_src
+        )
+        assert res2.status == "succeeded"
+        assert target_cancel_seen_2 is False, "Overlapping foreground wrongly cancelled bg prefetch!"
+        assert target_hyd_calls_2 == 1, f"Expected 1 coalesced download, got {target_hyd_calls_2}"
+
+        # 3. Direct unit check: disjoint needed_digests STILL cancels active background prefetch,
+        #    while overlapping needed_digests leaves active_cancel unset!
+        monkeypatch.setattr(store_mod, "_hydrate_backing_blob", orig_hyd_blob)
+        bg_ent_3 = threading.Event()
+        rel_3 = threading.Event()
+
+        def _gated_read_3(
+            path: Path, offset: int, length: int, *, check_eof: bool = False
+        ) -> bytes:
+            if path.name == t_hex and offset == 0 and not bg_ent_3.is_set():
+                bg_ent_3.set()
+                assert rel_3.wait(timeout=5.0)
+            return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+        monkeypatch.setattr(store_mod, "_read_file_chunk", _gated_read_3)
+        with LocalStore(tmp_path / "ho_cas3", backing_dir=backing) as st3:
+            pf3 = _SubgraphInputPrefetcher(st3, [(), (t_ref,)], stderr=io.StringIO())
+            pf3.start()
+            try:
+                pf3.advance_step(0, all_inputs_local=True)
+                assert bg_ent_3.wait(timeout=5.0)
+                # Overlapping digest MUST NOT set active_cancel!
+                pf3.on_hydrate_start(frozenset({t_ref.digest}))
+                assert pf3._active_cancel is not None and not pf3._active_cancel.is_set()
+                pf3.on_hydrate_end(True)
+                # Disjoint digest MUST set active_cancel immediately!
+                pf3.on_hydrate_start(frozenset({a_ref.digest}))
+                assert pf3._active_cancel is not None and pf3._active_cancel.is_set()
+                rel_3.set()
+                pf3.on_hydrate_end(True)
+            finally:
+                pf3.close()
+    finally:
+        monkeypatch.setattr(store_mod, "_hydrate_backing_blob", orig_hyd_blob)
+        monkeypatch.setattr(store_mod, "_read_file_chunk", orig_read_chunk)
+        sys.path.remove(str(app_src))
+        for k in list(sys.modules):
+            if k == "hopkg" or k.startswith("hopkg."):
+                del sys.modules[k]
+
+

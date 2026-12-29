@@ -14,6 +14,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -915,6 +916,7 @@ class _SubgraphInputPrefetcher:
         self._started = False
         self._stop = threading.Event()
         self._active_cancel: threading.Event | None = None
+        self._active_ref: ArtifactRef | None = None
         self._done: set[str] = set()
         self._skipped_at_step: dict[str, int] = {}
         self._hydrated_bytes = 0
@@ -932,17 +934,48 @@ class _SubgraphInputPrefetcher:
         )
         self._thread.start()
 
-    def advance_step(self, step_idx: int) -> None:
+    def advance_step(self, step_idx: int, *, all_inputs_local: bool = False) -> None:
         with self._cond:
             self._current_step = step_idx
+            if all_inputs_local:
+                self._started = True
             self._cond.notify_all()
 
-    def on_hydrate_start(self) -> None:
+    @staticmethod
+    def _ref_overlaps_digests(
+        store: LocalStore, ref: ArtifactRef, needed_digests: AbstractSet[str]
+    ) -> bool:
+        if ref.digest in needed_digests:
+            return True
+        if ref.kind != "manifest":
+            return False
+        raw = store.read_local_bytes_if_present(ref.digest)
+        if raw is None:
+            return False
+        try:
+            entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+        except (UnicodeDecodeError, ValueError):
+            return False
+        return any(str(e["address"]) in needed_digests for e in entries)
+
+    def on_hydrate_start(self, needed_digests: AbstractSet[str] | None = None) -> None:
         with self._cond:
             self._fg_active += 1
-            if self._active_cancel is not None:
-                self._active_cancel.set()
+            active_cancel = self._active_cancel
+            active_ref = self._active_ref
+            if active_cancel is not None and needed_digests is None:
+                active_cancel.set()
+                active_cancel = None
             self._cond.notify_all()
+        if (
+            active_cancel is not None
+            and active_ref is not None
+            and needed_digests is not None
+            and not self._ref_overlaps_digests(self._store, active_ref, needed_digests)
+        ):
+            with self._cond:
+                if self._active_cancel is active_cancel:
+                    active_cancel.set()
 
     def on_hydrate_end(self, succeeded: bool) -> None:
         with self._cond:
@@ -983,6 +1016,7 @@ class _SubgraphInputPrefetcher:
                             nxt, picked_step = picked
                             call_cancel = threading.Event()
                             self._active_cancel = call_cancel
+                            self._active_ref = nxt
                             break
                     self._cond.wait()
                 else:
@@ -1042,6 +1076,7 @@ class _SubgraphInputPrefetcher:
                 with self._cond:
                     if self._active_cancel is call_cancel:
                         self._active_cancel = None
+                        self._active_ref = None
             with self._cond:
                 if hb > 0:
                     self._hydrated_bytes += hb
@@ -1862,7 +1897,6 @@ def execute_run_spec(
                 try:
                     with use_executor(ex):
                         for idx, st_spec in enumerate(spec.steps):
-                            prefetcher.advance_step(idx)
                             st_obj = _load_target_from_ref(st_spec.target_ref)
                             if not isinstance(st_obj, Stage):
                                 raise TypeError(
@@ -1880,12 +1914,19 @@ def execute_run_spec(
                                     touch_order.extend(step_out_refs[prev_i])
                             # Current step's own external inputs and prior-step inputs are touched
                             # LAST so speculative future prefetches can never outrank them in LRU.
-                            touch_order.extend(step_ext_refs[idx])
+                            current_step_refs: list[ArtifactRef] = list(step_ext_refs[idx])
                             for prev_i in range(idx):
                                 if prev_i in step_dep_indices[idx]:
-                                    touch_order.extend(step_out_refs[prev_i])
+                                    current_step_refs.extend(step_out_refs[prev_i])
+                            touch_order.extend(current_step_refs)
                             ex.set_keep_backed_digests(live_future)
-                            store.touch_refs(touch_order)
+                            store.touch_refs(touch_order, ignore_corrupt_manifests=True)
+                            prefetcher.advance_step(
+                                idx,
+                                all_inputs_local=not store.missing_ref_digests(
+                                    current_step_refs
+                                ),
+                            )
 
                             def _resolve_ref(
                                 ref_idx: int,

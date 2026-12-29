@@ -1441,5 +1441,122 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
         monkeypatch.setattr(store_mod, "_read_file_chunk", orig_read_chunk)
 
 
+def test_touch_refs_corrupt_manifest_guard_and_cancelled_hydrate_wall_s_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`touch_refs(ignore_corrupt_manifests=True)` guards bad manifests; aborted bg adds 0.0s."""
+    from work import ArtifactRef
+
+    backing = tmp_path / "backing_b13"
+    good_bytes = _deterministic_bytes(2048, seed=601)
+    bad_utf8 = b"\xff\xfe not utf8"
+    bad_json = b"{truncated"
+    bad_schema = json.dumps({"kind": "wrong/v99", "entries": []}).encode("utf-8")
+
+    with LocalStore(
+        tmp_path / "cas_touch_corrupt",
+        backing_dir=backing,
+        max_local_bytes=1024 * 1024,
+    ) as st:
+        good_ref = st.put_bytes(good_bytes)
+        bad_refs = [
+            ArtifactRef(st.put_bytes(bad_utf8).digest, len(bad_utf8), "manifest"),
+            ArtifactRef(st.put_bytes(bad_json).digest, len(bad_json), "manifest"),
+            ArtifactRef(st.put_bytes(bad_schema).digest, len(bad_schema), "manifest"),
+        ]
+        # Default ignore_corrupt_manifests=False stays fail-loud.
+        for bad_ref in bad_refs:
+            with pytest.raises((UnicodeDecodeError, ValueError)):
+                st.touch_refs([bad_ref])
+
+        # With ignore_corrupt_manifests=True, bad manifests never crash and sibling refs update LRU.
+        lru_before = st._lru_access.get(good_ref.digest, 0)
+        st.touch_refs([*bad_refs, good_ref], ignore_corrupt_manifests=True)
+        assert st._lru_access[good_ref.digest] > lru_before
+
+    # Cancelled background hydration MUST add strictly 0.0s to backing_stats().hydrate_wall_s!
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 2)
+    bg_blob = _deterministic_bytes(chunk_sz * 3 + 77, seed=602)
+    fg_blob = _deterministic_bytes(4096, seed=603)
+    bg_digest = _seed_backing_blob(backing, bg_blob)
+    fg_digest = _seed_backing_blob(backing, fg_blob)
+
+    orig_read_chunk = store_mod._read_file_chunk
+    bg_entered = threading.Event()
+    cancel_ev = threading.Event()
+
+    def _slow_bg_read(
+        path: Path, offset: int, length: int, *, check_eof: bool = False
+    ) -> bytes:
+        if offset == 0 and not bg_entered.is_set():
+            bg_entered.set()
+            time.sleep(0.22)
+            cancel_ev.set()
+        return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _slow_bg_read)
+    with LocalStore(tmp_path / "cas_tel1", backing_dir=backing) as st_t1:
+        hb, hn = st_t1.prefetch_blobs(
+            [bg_digest],
+            size_hints={bg_digest: len(bg_blob)},
+            cancel_event=cancel_ev,
+            background=True,
+        )
+        assert (hb, hn) == (0, 0)
+        stats1 = st_t1.backing_stats()
+        assert stats1.hydrated_bytes == 0
+        assert stats1.hydrate_wall_s == 0.0, (
+            f"Cancelled background prefetch leaked {stats1.hydrate_wall_s}s into hydrate_wall_s"
+        )
+
+    # Overlapping aborted BG [0, ~0.25s] + completed FG [~0.16s, ~0.18s]:
+    # ONLY FG's completed span is counted (NOT the aborted BG prefix)!
+    bg_entered2 = threading.Event()
+    release_bg2 = threading.Event()
+    cancel_ev2 = threading.Event()
+
+    def _overlap_bg_read(
+        path: Path, offset: int, length: int, *, check_eof: bool = False
+    ) -> bytes:
+        if offset == 0 and not bg_entered2.is_set():
+            bg_entered2.set()
+            assert release_bg2.wait(timeout=5.0)
+        return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _overlap_bg_read)
+    with LocalStore(tmp_path / "cas_tel2", backing_dir=backing) as st_t2:
+        t_bg = threading.Thread(
+            target=lambda: st_t2.prefetch_blobs(
+                [bg_digest],
+                size_hints={bg_digest: len(bg_blob)},
+                cancel_event=cancel_ev2,
+                background=True,
+            )
+        )
+        t_bg.start()
+        assert bg_entered2.wait(timeout=5.0)
+        # Let aborted BG run for 0.18s BEFORE FG even starts!
+        time.sleep(0.18)
+        fg_t0 = time.monotonic()
+        assert st_t2.get_bytes(fg_digest) == fg_blob
+        fg_dt = time.monotonic() - fg_t0
+        # Now cancel & release BG after FG finishes.
+        cancel_ev2.set()
+        release_bg2.set()
+        t_bg.join(timeout=5.0)
+        assert not t_bg.is_alive()
+        stats2 = st_t2.backing_stats()
+        assert stats2.hydrated_bytes == len(fg_blob)
+        assert stats2.hydrated_blobs == 1
+        assert 0.0 <= stats2.hydrate_wall_s <= fg_dt + 0.05
+        assert stats2.hydrate_wall_s < 0.15, (
+            f"Aborted BG prefix leaked into hydrate_wall_s: {stats2.hydrate_wall_s:.4f}s "
+            f"(fg_dt={fg_dt:.4f}s)"
+        )
+
+
+
 
 

@@ -108,6 +108,7 @@ _RUN_JOB_INFRA_ERR_RE = re.compile(
 )
 _RUN_JOB_NOT_FOUND_RE = re.compile(
     r"(\bjob\b[^\n]*(?:could not be found|not found|does not exist)"
+    r"|\bcannot\s+find\s+job\b"
     r"|\bresource\b[^\n]*\bjob\b[^\n]*\bdoes not exist\b"
     r"|\bnot_found\b)",
     re.IGNORECASE,
@@ -840,13 +841,18 @@ def reconcile_cloudrun_job(
     transport: CloudRunDeployTransport | None = None,
     dry_run: bool = False,
     apply_lifecycle: bool = False,
+    staging_ttl_days: int = STAGING_TTL_DAYS,
     use_cache: bool = True,
     cache: dict[_JobKey, _CacheEntry] | None = None,
     stderr: TextIO | None = None,
 ) -> CloudRunDeployResult:
     """Idempotently reconcile a Cloud Run Job (and optional GCS lifecycle) from `platform.toml`."""
     spec = build_cloudrun_job_spec(target, platform, env_lock, env_name=env_name)
-    policy = build_gcs_lifecycle_policy(target) if apply_lifecycle else None
+    policy = (
+        build_gcs_lifecycle_policy(target, staging_ttl_days=staging_ttl_days)
+        if apply_lifecycle
+        else None
+    )
 
     if dry_run:
         return CloudRunDeployResult(

@@ -51,6 +51,7 @@ _HYDRATE_WORKERS = 16
 _HYDRATE_MAX_INFLIGHT = 20
 _MIRROR_CHUNK_BYTES = 16 << 20
 _MIRROR_WORKERS = 8
+_ACCESS_TOUCH_INTERVAL_MS = 60_000
 
 
 class _HydrationCancelled(Exception):
@@ -713,14 +714,15 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS action_cache ("
     "action_key TEXT NOT NULL, namespace TEXT NOT NULL, op TEXT NOT NULL,"
     "record_json TEXT NOT NULL, components_json TEXT, updated_ts INTEGER NOT NULL,"
+    "accessed_ts INTEGER,"
     "PRIMARY KEY (action_key, namespace));"
     "CREATE INDEX IF NOT EXISTS idx_ac_op_ts ON action_cache (op, updated_ts DESC);"
     "CREATE TABLE IF NOT EXISTS refs (uri TEXT PRIMARY KEY, digest TEXT NOT NULL,"
-    "media_type TEXT NOT NULL DEFAULT '', updated_ts INTEGER NOT NULL);"
+    "media_type TEXT NOT NULL DEFAULT '', updated_ts INTEGER NOT NULL, accessed_ts INTEGER);"
     "CREATE TABLE IF NOT EXISTS invocations (job_id TEXT PRIMARY KEY,"
     "invocation_json TEXT NOT NULL, created_ts INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY,"
-    "manifest_json TEXT NOT NULL, created_ts INTEGER NOT NULL);"
+    "manifest_json TEXT NOT NULL, created_ts INTEGER NOT NULL, accessed_ts INTEGER);"
     "CREATE TABLE IF NOT EXISTS stage_runs ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "run_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,"
@@ -820,6 +822,20 @@ def _stage_run_from_row(row: sqlite3.Row) -> StageRunRecord:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class GcIndexSnapshot:
+    """Read-only SQLite metadata snapshot consumed by `work.gc`."""
+
+    ac_rows: tuple[tuple[str, str, str, str, int, int | None], ...]
+    ref_rows: tuple[tuple[str, str, str, int, int | None], ...]
+    run_rows: tuple[tuple[str, str, int, int | None], ...]
+    inv_rows: tuple[tuple[str, str, int], ...]
+    stage_run_max_ts: dict[str, int]
+    stage_run_count: int
+    container_io_count: int
+    db_size_bytes: int
+
+
 class _SqliteAcIndex:
     """WAL-mode SQLite index backing local `/ac/`, `refs`, and submit-time `invocations`."""
 
@@ -828,6 +844,13 @@ class _SqliteAcIndex:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            for table in ("action_cache", "refs", "runs"):
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if "accessed_ts" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN accessed_ts INTEGER")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -849,22 +872,42 @@ class _SqliteAcIndex:
         with self._connect() as conn:
             return conn.execute(sql, params).fetchall()
 
-    def ac_get(self, action_key: str, ns: str) -> ActionRecord | None:
+    @staticmethod
+    def _needs_touch(prev_ts: Any, now_ms: int) -> bool:
+        return prev_ts is None or (now_ms - int(prev_ts)) >= _ACCESS_TOUCH_INTERVAL_MS
+
+    def ac_get(
+        self, action_key: str, ns: str, *, touch: bool = True
+    ) -> ActionRecord | None:
         rows = self._rows(
-            "SELECT record_json FROM action_cache WHERE action_key=? AND namespace=?",
+            "SELECT record_json, accessed_ts FROM action_cache WHERE action_key=? AND namespace=?",
             (action_key, ns),
         )
-        return ActionRecord.from_dict(json.loads(str(rows[0][0]))) if rows else None
+        if not rows:
+            return None
+        row = rows[0]
+        rec = ActionRecord.from_dict(json.loads(str(row["record_json"])))
+        if touch:
+            now = int(time.time() * 1000)
+            if self._needs_touch(row["accessed_ts"], now):
+                self._run(
+                    "UPDATE action_cache SET accessed_ts=? WHERE action_key=? AND namespace=?",
+                    (now, action_key, ns),
+                )
+        return rec
 
     def ac_put(self, rec: ActionRecord, ns: str, comp: Mapping[str, Any] | None = None) -> None:
         rec_j = canonical_json(rec.to_dict())
         comp_j = canonical_json(dict(comp)) if comp is not None else None
+        now = int(time.time() * 1000)
         self._run(
             "INSERT INTO action_cache (action_key,namespace,op,record_json,components_json,"
-            "updated_ts) VALUES (?,?,?,?,?,?) ON CONFLICT(action_key,namespace) DO UPDATE SET "
+            "updated_ts,accessed_ts) VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(action_key,namespace) DO UPDATE SET "
             "op=excluded.op,record_json=excluded.record_json,updated_ts=excluded.updated_ts,"
+            "accessed_ts=excluded.accessed_ts,"
             "components_json=COALESCE(excluded.components_json,components_json)",
-            (rec.action_key, ns, rec.op, rec_j, comp_j, int(time.time() * 1000)),
+            (rec.action_key, ns, rec.op, rec_j, comp_j, now, now),
         )
 
     def ac_delete(self, action_key: str) -> None:
@@ -891,19 +934,33 @@ class _SqliteAcIndex:
         norm, now = normalize_ref_uri(uri), int(time.time() * 1000)
         validate_digest(digest)
         self._run(
-            "INSERT INTO refs (uri,digest,media_type,updated_ts) VALUES (?,?,?,?) "
+            "INSERT INTO refs (uri,digest,media_type,updated_ts,accessed_ts) VALUES (?,?,?,?,?) "
             "ON CONFLICT(uri) DO UPDATE SET digest=excluded.digest,"
-            "media_type=excluded.media_type,updated_ts=excluded.updated_ts",
-            (norm, digest, media_type, now),
+            "media_type=excluded.media_type,updated_ts=excluded.updated_ts,"
+            "accessed_ts=excluded.accessed_ts",
+            (norm, digest, media_type, now, now),
         )
         return {"uri": norm, "digest": digest, "media_type": media_type, "updated_ts": now}
 
-    def ref_get(self, uri: str) -> dict[str, Any] | None:
+    def ref_get(self, uri: str, *, touch: bool = True) -> dict[str, Any] | None:
+        norm = normalize_ref_uri(uri)
         rows = self._rows(
-            "SELECT uri,digest,media_type,updated_ts FROM refs WHERE uri=?",
-            (normalize_ref_uri(uri),),
+            "SELECT uri,digest,media_type,updated_ts,accessed_ts FROM refs WHERE uri=?",
+            (norm,),
         )
-        return dict(rows[0]) if rows else None
+        if not rows:
+            return None
+        r = rows[0]
+        if touch:
+            now = int(time.time() * 1000)
+            if self._needs_touch(r["accessed_ts"], now):
+                self._run("UPDATE refs SET accessed_ts=? WHERE uri=?", (now, norm))
+        return {
+            "uri": str(r["uri"]),
+            "digest": str(r["digest"]),
+            "media_type": str(r["media_type"]),
+            "updated_ts": int(r["updated_ts"]),
+        }
 
     def ref_ls(self, prefix: str = "") -> list[dict[str, Any]]:
         clean = prefix[6:] if prefix.startswith("ref://") else prefix
@@ -930,16 +987,139 @@ class _SqliteAcIndex:
         return dict(json.loads(str(rows[0][0]))) if rows else None
 
     def record_run(self, run_id: str, manifest: Mapping[str, Any]) -> None:
+        now = int(time.time() * 1000)
         self._run(
-            "INSERT INTO runs (run_id,manifest_json,created_ts) VALUES (?,?,?) "
+            "INSERT INTO runs (run_id,manifest_json,created_ts,accessed_ts) VALUES (?,?,?,?) "
             "ON CONFLICT(run_id) DO UPDATE SET manifest_json=excluded.manifest_json,"
-            "created_ts=excluded.created_ts",
-            (run_id, canonical_json(dict(manifest)), int(time.time() * 1000)),
+            "created_ts=excluded.created_ts,accessed_ts=excluded.accessed_ts",
+            (run_id, canonical_json(dict(manifest)), now, now),
         )
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        rows = self._rows("SELECT manifest_json FROM runs WHERE run_id=?", (run_id,))
-        return dict(json.loads(str(rows[0][0]))) if rows else None
+    def get_run(self, run_id: str, *, touch: bool = True) -> dict[str, Any] | None:
+        rows = self._rows(
+            "SELECT manifest_json, accessed_ts FROM runs WHERE run_id=?", (run_id,)
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        manifest = dict(json.loads(str(row["manifest_json"])))
+        if touch:
+            now = int(time.time() * 1000)
+            if self._needs_touch(row["accessed_ts"], now):
+                self._run("UPDATE runs SET accessed_ts=? WHERE run_id=?", (now, run_id))
+        return manifest
+
+    def gc_snapshot(self) -> GcIndexSnapshot:
+        """Read a consistent snapshot of all GC-relevant metadata tables."""
+        with self._connect() as conn:
+            ac_rows = tuple(
+                (
+                    str(r["action_key"]),
+                    str(r["namespace"]),
+                    str(r["op"]),
+                    str(r["record_json"]),
+                    int(r["updated_ts"]),
+                    None if r["accessed_ts"] is None else int(r["accessed_ts"]),
+                )
+                for r in conn.execute(
+                    "SELECT action_key, namespace, op, record_json, updated_ts, accessed_ts "
+                    "FROM action_cache"
+                ).fetchall()
+            )
+            ref_rows = tuple(
+                (
+                    str(r["uri"]),
+                    str(r["digest"]),
+                    str(r["media_type"]),
+                    int(r["updated_ts"]),
+                    None if r["accessed_ts"] is None else int(r["accessed_ts"]),
+                )
+                for r in conn.execute(
+                    "SELECT uri, digest, media_type, updated_ts, accessed_ts FROM refs"
+                ).fetchall()
+            )
+            run_rows = tuple(
+                (
+                    str(r["run_id"]),
+                    str(r["manifest_json"]),
+                    int(r["created_ts"]),
+                    None if r["accessed_ts"] is None else int(r["accessed_ts"]),
+                )
+                for r in conn.execute(
+                    "SELECT run_id, manifest_json, created_ts, accessed_ts FROM runs"
+                ).fetchall()
+            )
+            inv_rows = tuple(
+                (str(r["job_id"]), str(r["invocation_json"]), int(r["created_ts"]))
+                for r in conn.execute(
+                    "SELECT job_id, invocation_json, created_ts FROM invocations"
+                ).fetchall()
+            )
+            sr_max = {
+                str(r["action_key"]): int(r["max_ts"])
+                for r in conn.execute(
+                    "SELECT action_key, MAX(ts_ms) AS max_ts FROM stage_runs "
+                    "WHERE action_key != '' GROUP BY action_key"
+                ).fetchall()
+            }
+            sr_cnt = int(conn.execute("SELECT COUNT(*) FROM stage_runs").fetchone()[0])
+            cio_cnt = int(conn.execute("SELECT COUNT(*) FROM container_io").fetchone()[0])
+        db_bytes = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self._db_path}{suffix}")
+            try:
+                db_bytes += p.stat().st_size
+            except OSError:
+                pass
+        return GcIndexSnapshot(
+            ac_rows=ac_rows,
+            ref_rows=ref_rows,
+            run_rows=run_rows,
+            inv_rows=inv_rows,
+            stage_run_max_ts=sr_max,
+            stage_run_count=sr_cnt,
+            container_io_count=cio_cnt,
+            db_size_bytes=db_bytes,
+        )
+
+    def gc_delete_rows(
+        self,
+        *,
+        ac_keys: Sequence[tuple[str, str]],
+        run_ids: Sequence[str],
+        invocation_ids: Sequence[str],
+    ) -> tuple[int, int, int]:
+        """Atomically delete evicted cache rows (NEVER touches `refs` or telemetry tables)."""
+        ac_del = run_del = inv_del = 0
+        with self._connect() as conn:
+            if ac_keys:
+                ac_del = conn.executemany(
+                    "DELETE FROM action_cache WHERE action_key=? AND namespace=?",
+                    ac_keys,
+                ).rowcount
+            if run_ids:
+                run_del = conn.executemany(
+                    "DELETE FROM runs WHERE run_id=?",
+                    [(rid,) for rid in run_ids],
+                ).rowcount
+            if invocation_ids:
+                inv_del = conn.executemany(
+                    "DELETE FROM invocations WHERE job_id=?",
+                    [(jid,) for jid in invocation_ids],
+                ).rowcount
+        total_del = max(0, ac_del) + max(0, run_del) + max(0, inv_del)
+        if total_del > 0:
+            try:
+                conn = sqlite3.connect(str(self._db_path), timeout=30.0, isolation_level=None)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    if total_del >= 50:
+                        conn.execute("VACUUM")
+                finally:
+                    conn.close()
+            except sqlite3.OperationalError:
+                pass
+        return max(0, ac_del), max(0, run_del), max(0, inv_del)
 
     def record_stage_run(self, record: StageRunRecord) -> bool:
         return self._run(_STAGE_RUN_INSERT_SQL, _stage_run_params(record)) > 0
@@ -1082,14 +1262,28 @@ class _IndexedStoreMixin:
     def record_run(self, run_id: str, manifest: Mapping[str, Any]) -> None:
         self._index.record_run(run_id, manifest)
 
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        return self._index.get_run(run_id)
+    def get_run(self, run_id: str, *, touch: bool = True) -> dict[str, Any] | None:
+        return self._index.get_run(run_id, touch=touch)
 
     def ref_put(self, uri: str, digest: str, *, media_type: str = "") -> dict[str, Any]:
         return self._index.ref_put(uri, digest, media_type)
 
-    def ref_get(self, uri: str) -> dict[str, Any] | None:
-        return self._index.ref_get(uri)
+    def ref_get(self, uri: str, *, touch: bool = True) -> dict[str, Any] | None:
+        return self._index.ref_get(uri, touch=touch)
+
+    def gc_snapshot(self) -> GcIndexSnapshot:
+        return self._index.gc_snapshot()
+
+    def gc_delete_rows(
+        self,
+        *,
+        ac_keys: Sequence[tuple[str, str]],
+        run_ids: Sequence[str],
+        invocation_ids: Sequence[str],
+    ) -> tuple[int, int, int]:
+        return self._index.gc_delete_rows(
+            ac_keys=ac_keys, run_ids=run_ids, invocation_ids=invocation_ids
+        )
 
     def ref_ls(self, prefix: str = "") -> list[dict[str, Any]]:
         return self._index.ref_ls(prefix)
@@ -2851,10 +3045,12 @@ class LocalStore(_IndexedStoreMixin):
             )
         return rec
 
-    def ac_get(self, action_key: str, *, dirty: bool = False) -> ActionRecord | None:
+    def ac_get(
+        self, action_key: str, *, dirty: bool = False, touch: bool = True
+    ) -> ActionRecord | None:
         probes = [("dirty:local", True), ("clean", False)] if dirty else [("clean", False)]
         for ns, is_dirty in probes:
-            if (rec := self._index.ac_get(action_key, ns)) is not None:
+            if (rec := self._index.ac_get(action_key, ns, touch=touch)) is not None:
                 return rec
             if (rec := self._read_backing_ac(action_key, dirty=is_dirty)) is not None:
                 self._index.ac_put(rec, ns)

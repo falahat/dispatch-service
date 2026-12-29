@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Self, TypeVar
 
@@ -39,8 +40,33 @@ from .types import CasMissError, IntegrityError, validate_digest
 __all__ = [
     "GcsDirectBlobBackend",
     "GcsHttpTransport",
+    "GcsObjectMeta",
     "backing_gcs_from_env",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class GcsObjectMeta:
+    """Minimal GCS object metadata returned by `list_objects_meta`."""
+
+    name: str
+    size_bytes: int
+    updated_ms: int
+
+
+def _parse_gcs_timestamp_ms(raw: Any, label: str) -> int:
+    if not isinstance(raw, str) or not raw.strip():
+        raise IntegrityError(f"Missing GCS timestamp for {label}: {raw!r}")
+    norm = raw.strip()
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError as exc:
+        raise IntegrityError(f"Malformed GCS timestamp for {label}: {raw!r}") from exc
+    if dt.tzinfo is None:
+        raise IntegrityError(f"GCS timestamp missing timezone for {label}: {raw!r}")
+    return max(0, int(dt.timestamp() * 1000))
 
 _T = TypeVar("_T")
 
@@ -1739,14 +1765,16 @@ class GcsHttpTransport:
             _unlink_force(tmp)
             raise
 
-    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+    def _list_raw_items(
+        self, bucket: str, prefix: str, fields: str
+    ) -> list[Mapping[str, Any]]:
         norm = _validate_list_args(bucket, prefix)
         q_bkt = urllib.parse.quote(bucket, safe="")
-        out: list[str] = []
+        out: list[Mapping[str, Any]] = []
         page_token: str | None = None
         seen_tokens: set[str] = set()
         while True:
-            params: list[tuple[str, str]] = [("fields", "items(name),nextPageToken")]
+            params: list[tuple[str, str]] = [("fields", fields)]
             if norm:
                 params.append(("prefix", norm))
             if page_token is not None:
@@ -1776,26 +1804,87 @@ class GcsHttpTransport:
             if items is not None:
                 if not isinstance(items, list):
                     raise IntegrityError(
-                        f"Malformed GCS list 'items' for gs://{bucket}/{norm}: {type(items).__name__}"
+                        f"Malformed GCS list 'items' for gs://{bucket}/{norm}: "
+                        f"{type(items).__name__}"
                     )
                 for entry in items:
                     if not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str):
                         raise IntegrityError(
                             f"Malformed GCS list item for gs://{bucket}/{norm}: {entry!r}"
                         )
-                    name = entry["name"]
-                    if name.startswith(norm):
-                        out.append(name)
+                    if entry["name"].startswith(norm):
+                        out.append(entry)
             raw_next = payload.get("nextPageToken")
             if raw_next is None or raw_next == "":
                 break
             if not isinstance(raw_next, str) or raw_next in seen_tokens:
                 raise IntegrityError(
-                    f"Invalid or cyclic GCS list nextPageToken for gs://{bucket}/{norm}: {raw_next!r}"
+                    f"Invalid or cyclic GCS list nextPageToken for gs://{bucket}/{norm}: "
+                    f"{raw_next!r}"
                 )
             seen_tokens.add(raw_next)
             page_token = raw_next
-        return sorted(set(out))
+        return out
+
+    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+        entries = self._list_raw_items(bucket, prefix, "items(name),nextPageToken")
+        return sorted({str(e["name"]) for e in entries})
+
+    def list_objects_meta(self, bucket: str, prefix: str) -> list[GcsObjectMeta]:
+        entries = self._list_raw_items(
+            bucket, prefix, "items(name,size,updated,timeCreated),nextPageToken"
+        )
+        by_name: dict[str, GcsObjectMeta] = {}
+        for entry in entries:
+            name = str(entry["name"])
+            raw_sz = entry.get("size")
+            if isinstance(raw_sz, bool) or not isinstance(raw_sz, int | str):
+                raise IntegrityError(
+                    f"Malformed GCS object size for gs://{bucket}/{name}: {raw_sz!r}"
+                )
+            try:
+                sz = int(raw_sz)
+            except ValueError as exc:
+                raise IntegrityError(
+                    f"Non-integer GCS object size for gs://{bucket}/{name}: {raw_sz!r}"
+                ) from exc
+            if sz < 0:
+                raise IntegrityError(f"Negative GCS object size for gs://{bucket}/{name}: {sz}")
+            raw_ts = entry.get("updated") or entry.get("timeCreated")
+            ts_ms = _parse_gcs_timestamp_ms(raw_ts, f"gs://{bucket}/{name}")
+            by_name[name] = GcsObjectMeta(name=name, size_bytes=sz, updated_ms=ts_ms)
+        return [by_name[k] for k in sorted(by_name)]
+
+    def delete_object(self, bucket: str, object_path: str) -> bool:
+        bkt, obj = _validate_bucket_and_object(bucket, object_path)
+        q_bkt, q_obj = urllib.parse.quote(bkt, safe=""), urllib.parse.quote(obj, safe="")
+        path = self._api_path(f"/storage/v1/b/{q_bkt}/o/{q_obj}")
+
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bool]:
+            if resp.status in (200, 204):
+                if not resp.will_close:
+                    resp.read()
+                return not resp.will_close, True
+            if resp.status == 404:
+                body = resp.read(_MAX_404_BODY_BYTES + 1)
+                _verify_http_404_object_miss(body, f"DELETE gs://{bkt}/{obj}")
+                return (not resp.will_close and len(body) <= _MAX_404_BODY_BYTES), False
+            body = resp.read(256)
+            raise RuntimeError(
+                f"GCS DELETE gs://{bkt}/{obj} failed (HTTP {resp.status}): "
+                f"{body.decode('utf-8', errors='replace')}"
+            )
+
+        return _http_request_with_retry(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            f"DELETE gs://{bkt}/{obj}",
+            "DELETE",
+            path,
+            _handle,
+            extra_headers=self._base_headers or None,
+        )
 
     def close(self) -> None:
         self._pool_finalizer()

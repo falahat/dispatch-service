@@ -20,6 +20,12 @@ from .gcs_http import (
     GcsHttpTransport as GcsHttpTransport,
 )
 from .gcs_http import (
+    GcsObjectMeta as GcsObjectMeta,
+)
+from .gcs_http import (
+    _parse_gcs_timestamp_ms as _parse_gcs_timestamp_ms,
+)
+from .gcs_http import (
     _validate_list_args as _validate_list_args,
 )
 from .gcs_http import (
@@ -114,6 +120,14 @@ class _ClosableTransport(Protocol):
     def close(self) -> None: ...
 
 
+@runtime_checkable
+class GcsGcTransport(Protocol):
+    """Optional metadata-listing and delete surface required for GCS CAS inspection/GC."""
+
+    def list_objects_meta(self, bucket: str, prefix: str) -> list[GcsObjectMeta]: ...
+    def delete_object(self, bucket: str, object_path: str) -> bool: ...
+
+
 class GcsTransport(Protocol):
     """Injectable transport boundary for GCS CAS/AC reads and writes."""
 
@@ -193,6 +207,26 @@ class GoogleCloudStorageTransport:
     def list_objects(self, bucket: str, prefix: str) -> list[str]:
         norm = _validate_list_args(bucket, prefix)
         return sorted(str(blob.name) for blob in self._client.list_blobs(bucket, prefix=norm))
+
+    def list_objects_meta(self, bucket: str, prefix: str) -> list[GcsObjectMeta]:
+        norm = _validate_list_args(bucket, prefix)
+        by_name: dict[str, GcsObjectMeta] = {}
+        for blob in self._client.list_blobs(bucket, prefix=norm):
+            name = str(blob.name)
+            if not name.startswith(norm):
+                continue
+            sz = int(blob.size or 0)
+            dt = getattr(blob, "updated", None) or getattr(blob, "time_created", None)
+            ts_ms = max(0, int(dt.timestamp() * 1000)) if dt is not None else 0
+            by_name[name] = GcsObjectMeta(name=name, size_bytes=sz, updated_ms=ts_ms)
+        return [by_name[k] for k in sorted(by_name)]
+
+    def delete_object(self, bucket: str, object_path: str) -> bool:
+        try:
+            self._blob(bucket, object_path).delete()
+            return True
+        except self._not_found:
+            return False
 
 
 class GcloudCliTransport:
@@ -318,6 +352,49 @@ class GcloudCliTransport:
             if obj.startswith(norm):
                 out.append(obj)
         return sorted(set(out))
+
+    def list_objects_meta(self, bucket: str, prefix: str) -> list[GcsObjectMeta]:
+        norm = _validate_list_args(bucket, prefix)
+        target_uri = f"gs://{bucket}/{norm}**" if norm else f"gs://{bucket}/**"
+        cmd, _ = self._storage_cmd("ls")
+        proc = subprocess.run(
+            [*cmd, "--json", "--", target_uri], capture_output=True, text=True, check=False
+        )
+        if proc.returncode != 0:
+            if is_gcs_not_found(proc.stderr):
+                return []
+            raise RuntimeError(
+                f"gcloud storage ls --json failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        raw = json.loads(proc.stdout or "[]")
+        by_name: dict[str, GcsObjectMeta] = {}
+        for item in raw if isinstance(raw, list) else ():
+            if not isinstance(item, Mapping) or item.get("type") != "cloud_object":
+                continue
+            meta = item.get("metadata")
+            if not isinstance(meta, Mapping) or not isinstance(meta.get("name"), str):
+                continue
+            name = str(meta["name"])
+            if not name.startswith(norm):
+                continue
+            sz = int(meta.get("size") or 0)
+            ts_ms = _parse_gcs_timestamp_ms(
+                meta.get("updated") or meta.get("timeCreated"), f"gs://{bucket}/{name}"
+            )
+            by_name[name] = GcsObjectMeta(name=name, size_bytes=sz, updated_ms=ts_ms)
+        return [by_name[k] for k in sorted(by_name)]
+
+    def delete_object(self, bucket: str, object_path: str) -> bool:
+        cmd, _ = self._storage_cmd("rm")
+        proc = subprocess.run(
+            [*cmd, "--", self._uri(bucket, object_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0:
+            return True
+        if is_gcs_not_found(proc.stderr):
+            return False
+        raise RuntimeError(f"gcloud storage rm failed ({proc.returncode}): {proc.stderr.strip()}")
 
 
 def default_gcs_transport(
@@ -691,6 +768,58 @@ class GcsCasClient:
             if "/" not in rel and _RUN_ID_RE.match(rel):
                 run_ids.append(rel)
         return sorted(set(run_ids))
+
+    def _require_gc_transport(self) -> GcsGcTransport:
+        if not isinstance(self.transport, GcsGcTransport):
+            raise TypeError(
+                f"GCS transport {type(self.transport).__name__} does not support "
+                "metadata listing / deletion"
+            )
+        return self.transport
+
+    def _validate_cas_delete_object(self, object_path: str) -> str:
+        clean = object_path.lstrip("/")
+        cas_pfx = f"{self.cas_prefix}/"
+        if not clean.startswith(cas_pfx) or ".." in clean.split("/"):
+            raise ValueError(
+                f"Refusing GCS delete outside cas_prefix {cas_pfx!r}: {object_path!r}"
+            )
+        for protected in ("weights/", "telemetry/", f"{self.telemetry_prefix}/"):
+            if clean.startswith(protected):
+                raise ValueError(
+                    f"Refusing GCS delete inside protected prefix {protected!r}: {object_path!r}"
+                )
+        return clean
+
+    def list_cas_objects_meta(self) -> list[GcsObjectMeta]:
+        gc_tr = self._require_gc_transport()
+        return gc_tr.list_objects_meta(self.bucket, f"{self.cas_prefix}/")
+
+    def delete_cas_object(self, object_path: str) -> bool:
+        gc_tr = self._require_gc_transport()
+        clean = self._validate_cas_delete_object(object_path)
+        return gc_tr.delete_object(self.bucket, clean)
+
+    def delete_cas_objects(
+        self, object_paths: Sequence[str], *, max_workers: int = 16
+    ) -> int:
+        if isinstance(max_workers, bool) or max_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {max_workers!r}")
+        if not object_paths:
+            return 0
+        gc_tr = self._require_gc_transport()
+        cleaned = [self._validate_cas_delete_object(p) for p in object_paths]
+        workers = min(max_workers, len(cleaned))
+        if workers <= 1:
+            return sum(1 for obj in cleaned if gc_tr.delete_object(self.bucket, obj))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="work-gcs-gc") as pool:
+            futs = [pool.submit(gc_tr.delete_object, self.bucket, obj) for obj in cleaned]
+            try:
+                return sum(1 for fut in futs if fut.result())
+            except BaseException:
+                for pending in futs:
+                    pending.cancel()
+                raise
 
     def close(self) -> None:
         if isinstance(self.transport, _ClosableTransport):

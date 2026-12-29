@@ -654,6 +654,13 @@ def test_reconciler_gcloud_transport_and_auto_reconcile_in_executor(
         calls.append(cmd)
         if cmd[1:4] == ["run", "jobs", "describe"]:
             job_arg = cmd[4]
+            if job_arg == "cannot-find-job":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    "",
+                    "ERROR: (gcloud.run.jobs.describe) Cannot find job [cannot-find-job].",
+                )
             if job_arg in ("missing-job", "quota-test", "billing-job"):
                 return subprocess.CompletedProcess(
                     cmd,
@@ -684,7 +691,7 @@ def test_reconciler_gcloud_transport_and_auto_reconcile_in_executor(
     gc_tr = GcloudRunDeployTransport(gcloud_prefix=("gcloud",), uses_wsl=False)
     assert gc_tr.describe_job_spec_hash(target) == (True, "0123456789abcdef")
 
-    for jname in ("missing-job", "quota-test", "billing-job"):
+    for jname in ("missing-job", "cannot-find-job", "quota-test", "billing-job"):
         mt = CloudRunTargetSpec(name="t-miss", project="p", region="r", job=jname, bucket="b")
         assert gc_tr.describe_job_spec_hash(mt) == (False, None)
 

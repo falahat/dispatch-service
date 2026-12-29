@@ -1422,9 +1422,360 @@ def test_subgraph_background_prefetch_overlaps_future_dir_inputs_and_handles_cap
             )
         time_mod.sleep(0.02)
         assert not any(t.name == "work-subgraph-prefetch" for t in threading.enumerate())
+
+        # 3. Tight WORK_MAX_LOCAL_CAS_GB cap: bg prefetch skips overflow WITHOUT evicting live
+        #    inputs, never hits ENOSPC, and full subgraph succeeds cleanly!
+        #    ingest = 64 KiB; 3 media blobs = 3 * 32 KiB = 96 KiB -> cap at 112 KiB fits ingest
+        #    + manifest + 1 media blob, NOT all 3 media blobs!
+        cap_gb = f"{(112 * 1024) / (1024 ** 3):.12f}"
+        monkeypatch.setenv("WORK_MAX_LOCAL_CAS_GB", cap_gb)
+        backing_cap = tmp_path / "pf_backing_cap"
+        with LocalStore(tmp_path / "pf_seed_cap", backing_dir=backing_cap) as seed_cap:
+            seed_cap.put_bytes(ingest_bytes)
+            seed_cap.put_dir(media_dir)
+        pf_mod.WAIT_SENTINEL = None
+        pf_mod.FAIL_S0 = False
+        spec_cap = backing_cap / "runs" / "pfcap01" / "request.json"
+        spec_cap.parent.mkdir(parents=True, exist_ok=True)
+        spec_cap.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="pfcap01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=_make_steps(),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        cas_cap = tmp_path / "cas_cap"
+        cap_err = io.StringIO()
+        res_cap = execute_run_spec(
+            spec_cap, cas_dir=cas_cap, backing_dir=backing_cap, app_src=app_src, stderr=cap_err
+        )
+        assert res_cap.status == "succeeded"
+        assert res_cap.container_io is not None
+        assert res_cap.container_io.hydrated_bytes >= expected_total
+        # Verify final output blob bytes are intact on backing store!
+        out_art = res_cap.outputs[0]
+        with LocalStore(tmp_path / "cas_cap_verify", backing_dir=backing_cap) as ver_st:
+            assert ver_st.get_bytes(out_art.ref.digest) == (
+                ingest_bytes[:16] + b":geom:2dgs:bake:3:98304"
+            )
     finally:
         sys.path.remove(str(app_src))
         for k in list(sys.modules):
             if k == "pfpkg" or k.startswith("pfpkg."):
+                del sys.modules[k]
+
+
+def test_subgraph_prefetcher_fg_pause_lru_priority_and_corrupt_manifest_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fg pause yields immediately, LRU prioritizes current step, & bad manifests don't crash."""
+    import errno
+    import time as time_mod
+
+    from work import ArtifactRef
+    from work import store as store_mod
+    from work.wire import _SubgraphInputPrefetcher
+
+    backing = tmp_path / "pf_unit_backing"
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 2)
+
+    # 1. Foreground pause cancels in-flight background prefetch immediately & retries after fg ends!
+    big_blob = b"Z" * (chunk_sz * 3 + 123)
+    with LocalStore(tmp_path / "seed_pause", backing_dir=backing) as seed_st:
+        big_ref = seed_st.put_bytes(big_blob)
+
+    orig_read_chunk = store_mod._read_file_chunk
+    bg_entered = threading.Event()
+    saw_cancel = threading.Event()
+    allow_resume = threading.Event()
+
+    def _gated_read(
+        path: Path, offset: int, length: int, *, check_eof: bool = False
+    ) -> bytes:
+        if not bg_entered.is_set():
+            bg_entered.set()
+            assert allow_resume.wait(timeout=5.0)
+        return orig_read_chunk(path, offset, length, check_eof=check_eof)
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _gated_read)
+    with LocalStore(tmp_path / "cas_pause", backing_dir=backing) as st_p:
+        orig_pf = st_p.prefetch_refs
+        calls: list[bool] = []
+
+        def _spy_pf(
+            refs: Any,
+            *,
+            cancel_event: threading.Event | None = None,
+            non_evicting: bool = False,
+            background: bool = False,
+        ) -> tuple[int, int]:
+            res = orig_pf(
+                refs,
+                cancel_event=cancel_event,
+                non_evicting=non_evicting,
+                background=background,
+            )
+            calls.append(bool(cancel_event is not None and cancel_event.is_set()))
+            if cancel_event is not None and cancel_event.is_set():
+                saw_cancel.set()
+            return res
+
+        monkeypatch.setattr(st_p, "prefetch_refs", _spy_pf)
+        pf_err = io.StringIO()
+        pf = _SubgraphInputPrefetcher(st_p, [(), (big_ref,)], stderr=pf_err)
+        pf.start()
+        try:
+            pf.advance_step(0)
+            pf.on_hydrate_start()
+            pf.on_hydrate_end(True)  # Starts background prefetch of step 1's big_ref!
+            assert bg_entered.wait(timeout=5.0)
+            # Foreground hydration begins -> MUST set cancel_event immediately!
+            pf.on_hydrate_start()
+            allow_resume.set()
+            assert saw_cancel.wait(timeout=5.0)
+            # Interrupted ref MUST NOT be permanently marked _done!
+            assert big_ref.digest not in pf._done
+            assert not st_p.blob_path(big_ref.digest).exists()
+            # Once foreground hydration ends, prefetcher automatically resumes & completes big_ref!
+            pf.on_hydrate_end(True)
+            deadline = time_mod.monotonic() + 5.0
+            while big_ref.digest not in pf._done and time_mod.monotonic() < deadline:
+                time_mod.sleep(0.01)
+            assert big_ref.digest in pf._done
+            assert st_p.blob_path(big_ref.digest).read_bytes() == big_blob
+            assert calls[0] is True and calls[-1] is False
+        finally:
+            hb, hn, _ = pf.close()
+        assert (hb, hn) == (len(big_blob), 1)
+    monkeypatch.setattr(store_mod, "_read_file_chunk", orig_read_chunk)
+
+    # 2. Corrupt manifest & transient ENOSPC never crash background thread & log visibly to stderr!
+    bad_json_bytes = b"{not valid utf-8 or json \xff"
+    bad_schema_bytes = json.dumps({"kind": "wrong/v99", "entries": []}).encode("utf-8")
+    enospc_bytes = b"RETRY_AFTER_ENOSPC" * 100
+    with LocalStore(tmp_path / "seed_err", backing_dir=backing) as seed_e:
+        bad_json_raw = seed_e.put_bytes(bad_json_bytes)
+        bad_schema_raw = seed_e.put_bytes(bad_schema_bytes)
+        enospc_ref = seed_e.put_bytes(enospc_bytes)
+    bad_json_ref = ArtifactRef(bad_json_raw.digest, len(bad_json_bytes), "manifest")
+    bad_schema_ref = ArtifactRef(bad_schema_raw.digest, len(bad_schema_bytes), "manifest")
+
+    with LocalStore(tmp_path / "cas_err", backing_dir=backing) as st_e:
+        orig_pf_e = st_e.prefetch_refs
+        enospc_tripped = [False]
+
+        def _flaky_pf(
+            refs: Any,
+            *,
+            cancel_event: threading.Event | None = None,
+            non_evicting: bool = False,
+            background: bool = False,
+        ) -> tuple[int, int]:
+            ref_list = list(refs)
+            if (
+                len(ref_list) == 1
+                and ref_list[0].digest == enospc_ref.digest
+                and not enospc_tripped[0]
+            ):
+                enospc_tripped[0] = True
+                raise OSError(errno.ENOSPC, "temporary scratch full")
+            return orig_pf_e(
+                ref_list,
+                cancel_event=cancel_event,
+                non_evicting=non_evicting,
+                background=background,
+            )
+
+        monkeypatch.setattr(st_e, "prefetch_refs", _flaky_pf)
+        err_log = io.StringIO()
+        pf_e = _SubgraphInputPrefetcher(
+            st_e, [(), (bad_json_ref, bad_schema_ref), (enospc_ref,)], stderr=err_log
+        )
+        pf_e.start()
+        try:
+            pf_e.advance_step(0)
+            pf_e.on_hydrate_start()
+            pf_e.on_hydrate_end(True)
+            deadline = time_mod.monotonic() + 5.0
+            while (
+                not (
+                    bad_json_ref.digest in pf_e._done
+                    and bad_schema_ref.digest in pf_e._done
+                    and enospc_ref.digest in pf_e._skipped_at_step
+                )
+                and time_mod.monotonic() < deadline
+            ):
+                time_mod.sleep(0.01)
+            # Background thread stayed alive (never crashed!), marked corrupt manifests done,
+            # left ENOSPC skipped (NOT permanently done!), and logged visibly!
+            assert pf_e._thread is not None and pf_e._thread.is_alive()
+            assert bad_json_ref.digest in pf_e._done
+            assert bad_schema_ref.digest in pf_e._done
+            assert enospc_ref.digest not in pf_e._done
+            assert enospc_ref.digest in pf_e._skipped_at_step
+            # Advancing step retries the previously ENOSPC-skipped ref and completes it!
+            pf_e.advance_step(1)
+            deadline2 = time_mod.monotonic() + 5.0
+            while enospc_ref.digest not in pf_e._done and time_mod.monotonic() < deadline2:
+                time_mod.sleep(0.01)
+            assert enospc_ref.digest in pf_e._done
+            assert st_e.blob_path(enospc_ref.digest).read_bytes() == enospc_bytes
+        finally:
+            pf_e.close()
+        warn_text = err_log.getvalue()
+        assert "[work] prefetch warning" in warn_text
+        assert "UnicodeDecodeError" in warn_text
+        assert "ValueError" in warn_text
+        assert "temporary scratch full" in warn_text
+
+    # 3. End-to-end LRU priority: step 1's own inputs (ext + step 0 output) outrank step 2's
+    #    speculatively prefetched input in LRU!
+    app_src = tmp_path / "lru_src"
+    pkg = app_src / "lrupkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "from work import File, active_executor, output_dir, stage\n"
+        "WAIT_FUT: Path | None = None\n"
+        "FUT_DIGEST: str = ''\n"
+        "S1_LRU_SNAPSHOT: dict[str, int] = {}\n"
+        "@stage(op='lrupkg.s0')\n"
+        "def s0(a: File[None]) -> File[None]:\n"
+        "    if WAIT_FUT is not None:\n"
+        "        deadline = time.monotonic() + 5.0\n"
+        "        while not WAIT_FUT.is_file() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.01)\n"
+        "    p = output_dir() / 'out0.bin'\n"
+        "    p.write_bytes(b'O0' * (16 * 1024))\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='lrupkg.s1')\n"
+        "def s1(a: File[None], out0: File[None]) -> File[None]:\n"
+        "    ex = active_executor()\n"
+        "    assert ex is not None and a.ref is not None and out0.ref is not None\n"
+        "    lru = ex.store._lru_access\n"
+        "    S1_LRU_SNAPSHOT['a'] = lru.get(a.ref.digest, -1)\n"
+        "    S1_LRU_SNAPSHOT['out0'] = lru.get(out0.ref.digest, -1)\n"
+        "    S1_LRU_SNAPSHOT['fut'] = lru.get(FUT_DIGEST, -1)\n"
+        "    p = output_dir() / 'out1.bin'\n"
+        "    p.write_bytes((a.path.read_bytes()[:8] + out0.path.read_bytes()[:8]) * (3 * 1024))\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='lrupkg.s2')\n"
+        "def s2(out1: File[None], fut: File[None]) -> File[None]:\n"
+        "    p = output_dir() / 'out2.bin'\n"
+        "    p.write_bytes(out1.path.read_bytes()[:16] + b':' + fut.path.read_bytes()[:8])\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+    lru_backing = tmp_path / "lru_backing"
+    a_bytes = b"A" * (40 * 1024)
+    fut_bytes = b"F" * (32 * 1024)
+    with LocalStore(tmp_path / "lru_seed", backing_dir=lru_backing) as lru_seed:
+        a_ref = lru_seed.put_bytes(a_bytes)
+        fut_ref = lru_seed.put_bytes(fut_bytes)
+
+    # Cap at 112 KiB:
+    # - After s0: local has a (40K) + fut (32K, prefetched during s0) + out0 (32K) = 104K <= 112K.
+    # - Before s1: touch_refs puts s1's own inputs (a & out0) strictly ABOVE speculative fut!
+    # - When s1 writes out1 (48K), eviction MUST evict speculative fut BEFORE a or out0!
+    monkeypatch.setenv("WORK_MAX_LOCAL_CAS_GB", f"{(112 * 1024) / (1024 ** 3):.12f}")
+    cas_lru = tmp_path / "cas_lru"
+    fut_hex = fut_ref.digest.split(":", 1)[1]
+    fut_local_p = cas_lru / "blobs" / "sha256" / fut_hex[:2] / fut_hex
+    a_hex = a_ref.digest.split(":", 1)[1]
+    out0_hex = sha256_bytes(b"O0" * (16 * 1024)).split(":", 1)[1]
+
+    orig_unlink = store_mod._unlink_force
+    evicted_data_blobs: list[str] = []
+
+    def _spy_unlink(p: Path) -> None:
+        if p.name in (fut_hex, a_hex, out0_hex):
+            evicted_data_blobs.append(p.name)
+        orig_unlink(p)
+
+    monkeypatch.setattr(store_mod, "_unlink_force", _spy_unlink)
+    sys.path.insert(0, str(app_src))
+    try:
+        lru_mod: Any = __import__(
+            "lrupkg.stages", fromlist=["WAIT_FUT", "FUT_DIGEST", "S1_LRU_SNAPSHOT"]
+        )
+        lru_mod.WAIT_FUT = fut_local_p
+        lru_mod.FUT_DIGEST = fut_ref.digest
+        lru_mod.S1_LRU_SNAPSHOT.clear()
+        a_node = {
+            "__work_type__": "handle",
+            "kind": "file",
+            "ref": a_ref.to_dict(),
+            "filename": "a.bin",
+            "meta": None,
+        }
+        fut_node = {
+            "__work_type__": "handle",
+            "kind": "file",
+            "ref": fut_ref.to_dict(),
+            "filename": "fut.bin",
+            "meta": None,
+        }
+        steps_lru = (
+            SubgraphStepSpec("s0", "lrupkg.stages:s0", {"a": a_node}, {}),
+            SubgraphStepSpec(
+                "s1",
+                "lrupkg.stages:s1",
+                {
+                    "a": a_node,
+                    "out0": {"__work_type__": "step_ref", "step": 0, "path": []},
+                },
+                {},
+            ),
+            SubgraphStepSpec(
+                "s2",
+                "lrupkg.stages:s2",
+                {
+                    "out1": {"__work_type__": "step_ref", "step": 1, "path": []},
+                    "fut": fut_node,
+                },
+                {},
+            ),
+        )
+        spec_lru = lru_backing / "runs" / "lrun01" / "request.json"
+        spec_lru.parent.mkdir(parents=True, exist_ok=True)
+        spec_lru.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="lrun01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=steps_lru,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        res_lru = execute_run_spec(
+            spec_lru, cas_dir=cas_lru, backing_dir=lru_backing, app_src=app_src
+        )
+        assert res_lru.status == "succeeded"
+        # Step 1's own inputs (a and step 0 output out0) MUST outrank speculative fut in LRU!
+        assert lru_mod.S1_LRU_SNAPSHOT["a"] > lru_mod.S1_LRU_SNAPSHOT["fut"] > 0
+        assert lru_mod.S1_LRU_SNAPSHOT["out0"] > lru_mod.S1_LRU_SNAPSHOT["fut"] > 0
+        # First data blob evicted MUST be speculative fut, NOT s1's own a or out0!
+        assert evicted_data_blobs and evicted_data_blobs[0] == fut_hex
+    finally:
+        monkeypatch.setattr(store_mod, "_unlink_force", orig_unlink)
+        sys.path.remove(str(app_src))
+        for k in list(sys.modules):
+            if k == "lrupkg" or k.startswith("lrupkg."):
                 del sys.modules[k]
 

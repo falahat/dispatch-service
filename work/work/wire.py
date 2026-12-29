@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import importlib
 import json
 import math
@@ -50,6 +51,7 @@ from .store import (
     BackingBlobBackend,
     LocalStore,
     _entry_target,
+    _HydrationCancelled,
     _validate_manifest,
     _write_atomic_bytes,
     format_transfer_rate,
@@ -915,14 +917,18 @@ class _SubgraphInputPrefetcher:
         self,
         store: LocalStore,
         step_ext_refs: Sequence[tuple[ArtifactRef, ...]],
+        *,
+        stderr: TextIO | None = None,
     ) -> None:
         self._store = store
         self._step_ext_refs = tuple(step_ext_refs)
+        self._stderr = stderr if stderr is not None else sys.stderr
         self._cond = threading.Condition()
         self._fg_active = 0
         self._current_step = -1
         self._started = False
         self._stop = threading.Event()
+        self._active_cancel: threading.Event | None = None
         self._done: set[str] = set()
         self._skipped_at_step: dict[str, int] = {}
         self._hydrated_bytes = 0
@@ -948,6 +954,9 @@ class _SubgraphInputPrefetcher:
     def on_hydrate_start(self) -> None:
         with self._cond:
             self._fg_active += 1
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            self._cond.notify_all()
 
     def on_hydrate_end(self, succeeded: bool) -> None:
         with self._cond:
@@ -986,29 +995,75 @@ class _SubgraphInputPrefetcher:
                         picked = self._next_pending_ref_locked()
                         if picked is not None:
                             nxt, picked_step = picked
+                            call_cancel = threading.Event()
+                            self._active_cancel = call_cancel
                             break
-                    self._cond.wait(timeout=0.5)
+                    self._cond.wait()
                 else:
                     return
             t0 = time.monotonic()
+            hb = 0
+            hn = 0
+            dt = 0.0
+            fully_local = False
+            paused = False
             try:
-                hb, hn = self._store.prefetch_refs(
-                    [nxt], cancel_event=self._stop, non_evicting=True, background=True
-                )
-            except (OSError, RuntimeError, CasMissError, IntegrityError):
-                # Never abort an earlier stage; foreground hydration of the owning step fails loud.
+                try:
+                    hb, hn = self._store.prefetch_refs(
+                        [nxt],
+                        cancel_event=call_cancel,
+                        non_evicting=True,
+                        background=True,
+                    )
+                    dt = max(0.0, time.monotonic() - t0)
+                    if self._stop.is_set():
+                        return
+                    paused = call_cancel.is_set()
+                    if not paused:
+                        fully_local = self._ref_fully_local(self._store, nxt)
+                except _HydrationCancelled:
+                    if self._stop.is_set():
+                        return
+                    paused = True
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    CasMissError,
+                    IntegrityError,
+                ) as exc:
+                    if self._stop.is_set():
+                        return
+                    paused = call_cancel.is_set()
+                    if not paused:
+                        self._stderr.write(
+                            f"[work] prefetch warning ({nxt.digest[:19]}): "
+                            f"{type(exc).__name__}: {exc}\n"
+                        )
+                        self._stderr.flush()
+                    with self._cond:
+                        if paused:
+                            pass
+                        elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                            self._skipped_at_step[nxt.digest] = picked_step
+                        else:
+                            # Never abort an earlier stage; foreground owning step fails loud.
+                            self._done.add(nxt.digest)
+                    continue
+            finally:
                 with self._cond:
-                    self._done.add(nxt.digest)
-                continue
-            if self._stop.is_set():
-                return
-            dt = max(0.0, time.monotonic() - t0)
-            fully_local = self._ref_fully_local(self._store, nxt)
+                    if self._active_cancel is call_cancel:
+                        self._active_cancel = None
             with self._cond:
                 if hb > 0:
                     self._hydrated_bytes += hb
                     self._hydrated_blobs += hn
                     self._wall_s += dt
+                if paused:
+                    # Yielded to foreground hydration; retry once foreground finishes.
+                    continue
                 if fully_local:
                     self._done.add(nxt.digest)
                     self._skipped_at_step.pop(nxt.digest, None)
@@ -1019,6 +1074,8 @@ class _SubgraphInputPrefetcher:
     def close(self) -> tuple[int, int, float]:
         self._stop.set()
         with self._cond:
+            if self._active_cancel is not None:
+                self._active_cancel.set()
             self._cond.notify_all()
         if self._thread is not None:
             self._thread.join()
@@ -1763,6 +1820,7 @@ def execute_run_spec(
             if spec.steps:
                 step_ext_digests: list[set[str]] = []
                 step_ext_refs: list[tuple[ArtifactRef, ...]] = []
+                step_dep_indices: list[frozenset[int]] = []
                 last_consumer: dict[int, int] = {}
                 for idx, st_spec in enumerate(spec.steps):
                     dset: set[str] = set()
@@ -1782,10 +1840,14 @@ def execute_run_spec(
                     refs_here: set[int] = set()
                     _collect_wire_step_refs(st_spec.inputs, refs_here)
                     _collect_wire_step_refs(st_spec.params, refs_here)
+                    step_dep_indices.append(frozenset(refs_here))
                     for ref_i in refs_here:
                         last_consumer[ref_i] = max(last_consumer.get(ref_i, -1), idx)
 
-                prefetcher = _SubgraphInputPrefetcher(store, step_ext_refs)
+                eff_stderr_pf = stderr or sys.stderr
+                prefetcher = _SubgraphInputPrefetcher(
+                    store, step_ext_refs, stderr=eff_stderr_pf
+                )
                 ex = LocalInProcExecutor(
                     store,
                     env_compat_key=spec.env_compat_key,
@@ -1802,11 +1864,12 @@ def execute_run_spec(
                     release_backed_inputs=True,
                     on_hydrate_start=prefetcher.on_hydrate_start,
                     on_hydrate_end=prefetcher.on_hydrate_end,
-                    stderr=stderr or sys.stderr,
+                    stderr=eff_stderr_pf,
                 )
 
                 step_values: list[Any] = []
                 step_out_digests: list[set[str]] = []
+                step_out_refs: list[tuple[ArtifactRef, ...]] = []
                 step_results: list[StepRunResult] = []
                 all_out_artifacts: list[OutputArtifact] = []
                 last_stage_outputs: dict[str, dict[str, Any]] = {}
@@ -1824,13 +1887,22 @@ def execute_run_spec(
                                     "must resolve to a @stage"
                                 )
                             live_future: set[str] = set()
+                            touch_order: list[ArtifactRef] = []
                             for fut_i in range(idx + 1, len(spec.steps)):
                                 live_future.update(step_ext_digests[fut_i])
+                                touch_order.extend(step_ext_refs[fut_i])
                             for prev_i in range(idx):
                                 if last_consumer.get(prev_i, -1) > idx:
                                     live_future.update(step_out_digests[prev_i])
+                                    touch_order.extend(step_out_refs[prev_i])
+                            # Current step's own external inputs and prior-step inputs are touched
+                            # LAST so speculative future prefetches can never outrank them in LRU.
+                            touch_order.extend(step_ext_refs[idx])
+                            for prev_i in range(idx):
+                                if prev_i in step_dep_indices[idx]:
+                                    touch_order.extend(step_out_refs[prev_i])
                             ex.set_keep_backed_digests(live_future)
-                            store.touch_digests(live_future)
+                            store.touch_refs(touch_order)
 
                             def _resolve_ref(
                                 ref_idx: int,
@@ -1856,12 +1928,15 @@ def execute_run_spec(
                                 )
                             val = st_obj.run(**st_kwargs)
                             step_values.append(val)
-                            out_d = {
-                                h.ref.digest
-                                for _, h in collect_output_handles(val)
-                                if h.ref is not None
-                            }
-                            step_out_digests.append(out_d)
+                            out_refs = tuple(
+                                dict.fromkeys(
+                                    h.ref
+                                    for _, h in collect_output_handles(val)
+                                    if h.ref is not None
+                                )
+                            )
+                            step_out_refs.append(out_refs)
+                            step_out_digests.append({r.digest for r in out_refs})
                             st_outputs, st_meta = serialize_stage_output(val, store)
                             st_prov = (
                                 ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
@@ -1898,7 +1973,6 @@ def execute_run_spec(
                 finally:
                     pf_bytes, pf_blobs, pf_wall_s = prefetcher.close()
                 if pf_bytes > 0:
-                    eff_stderr_pf = stderr or sys.stderr
                     pf_s = max(1e-6, pf_wall_s)
                     pf_stats = store.backing_stats()
                     eff_stderr_pf.write(

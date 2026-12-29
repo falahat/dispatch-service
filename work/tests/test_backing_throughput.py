@@ -805,9 +805,11 @@ def test_r1_verified_local_rejects_group_and_other_write_bits(
             monkeypatch.undo()
 
 
-def test_prefetch_non_evicting_touch_digests_and_cancel_coalescing(
+def test_prefetch_non_evicting_touch_refs_and_cancel_coalescing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from work import ArtifactRef
+
     backing = tmp_path / "backing_ne"
     b1 = _deterministic_bytes(4096, seed=1)
     b2 = _deterministic_bytes(4096, seed=2)
@@ -829,14 +831,103 @@ def test_prefetch_non_evicting_touch_digests_and_cancel_coalescing(
         assert st.blob_path(d2).is_file()  # Fitting blob prefetched!
         assert not st.blob_path(d3).exists()  # Overflow blob skipped cleanly (zero ENOSPC)!
 
-        # 2. touch_digests refreshes LRU order so dead d1 is evicted BEFORE live d2!
-        # Read d1 again so d1 becomes newer than d2, then touch_digests([d2]) to protect d2.
+        # 1b. Atomic non_evicting check inside _reserve_local_capacity NEVER evicts or blocks!
+        flush_calls = 0
+        orig_flush = st.flush
+
+        def _spy_flush() -> None:
+            nonlocal flush_calls
+            flush_calls += 1
+            orig_flush()
+
+        monkeypatch.setattr(st, "flush", _spy_flush)
+        t0 = time.monotonic()
+        with pytest.raises(store_mod._PrefetchSkippedNoSpace):
+            st._require_blob(d3, expected_size=len(b3), non_evicting=True)
+        assert time.monotonic() - t0 < 0.5
+        assert flush_calls == 0
+        assert st.blob_path(d1).is_file() and st.blob_path(d2).is_file()
+        assert not st.blob_path(d3).exists()
+
+        # Even if free headroom vanishes concurrently AFTER prefetch_blobs pre-check (TOCTOU),
+        # _reserve_local_capacity(non_evicting=True) skips cleanly without evicting live blobs!
+        st.release_mirrored_blobs([d2])
+        orig_iter = st._iter_local_blobs
+        injected_race = False
+
+        def _racy_iter() -> list[store_mod._LocalBlobEntry]:
+            nonlocal injected_race
+            res = orig_iter()
+            if not injected_race:
+                injected_race = True
+                # After pre-filter sees d1 only (4096 bytes), reserve 4500 bytes concurrently!
+                st._reserved_bytes += 4500
+            return res
+
+        monkeypatch.setattr(st, "_iter_local_blobs", _racy_iter)
+        try:
+            assert st.prefetch_blobs([d2], size_hints={d2: len(b2)}, non_evicting=True) == (0, 0)
+            assert st.blob_path(d1).is_file()  # Live blob d1 NOT evicted!
+            assert not st.blob_path(d2).exists()
+        finally:
+            monkeypatch.setattr(st, "_iter_local_blobs", orig_iter)
+            with st._evict_cond:
+                st._reserved_bytes -= 4500
+                st._evict_cond.notify_all()
+        assert st.get_bytes(d2) == b2
+
+        # 1c. _reserve_local_capacity respects cancel_event and never stalls 5s!
+        cancel_res = threading.Event()
+        with st._evict_cond:
+            st._reserved_bytes += 5000
+        try:
+            threading.Timer(0.05, cancel_res.set).start()
+            t_c = time.monotonic()
+            with pytest.raises(store_mod._HydrationCancelled):
+                with st._reserve_local_capacity(4096, cancel_event=cancel_res):
+                    pass
+            assert time.monotonic() - t_c < 1.0
+        finally:
+            with st._evict_cond:
+                st._reserved_bytes -= 5000
+                st._evict_cond.notify_all()
+
+        # 2. touch_refs refreshes LRU WITHOUT reading/hashing data blobs (zero OOM/re-hash bomb)!
+        # Re-hydrate d2 and d1 so both are on disk (d1 newer than d2), then touch_refs([d2])!
+        assert st.get_bytes(d2) == b2
         assert st.get_bytes(d1) == b1
-        st.touch_digests([d2])
+        assert st.blob_path(d1).is_file() and st.blob_path(d2).is_file()
+        read_local_calls: list[str] = []
+        orig_read_local = st.read_local_bytes_if_present
+
+        def _spy_read_local(digest: str) -> bytes | None:
+            read_local_calls.append(digest)
+            return orig_read_local(digest)
+
+        monkeypatch.setattr(st, "read_local_bytes_if_present", _spy_read_local)
+        st.touch_refs([ArtifactRef(d2, len(b2), "blob")])
+        assert read_local_calls == [], f"touch_refs must NEVER read blob bytes: {read_local_calls}"
         assert st.get_bytes(d3) == b3  # Forces 1 eviction -> MUST evict d1, NOT protected d2!
         assert not st.blob_path(d1).exists()
         assert st.blob_path(d2).is_file()
         assert st.blob_path(d3).is_file()
+
+        # Manifest ref in touch_refs reads ONLY the tiny manifest JSON, NEVER its child blobs!
+        manifest_bytes = json.dumps(
+            {
+                "kind": "manifest/v0",
+                "entries": [{"path": "part.bin", "address": d2, "size": len(b2)}],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        m_ref = st.put_bytes(manifest_bytes, media_type=store_mod._MANIFEST_MT)
+        m_ref = ArtifactRef(m_ref.digest, len(manifest_bytes), "manifest")
+        read_local_calls.clear()
+        st.touch_refs([m_ref])
+        assert read_local_calls == [m_ref.digest]
+        assert d2 not in read_local_calls
+        monkeypatch.setattr(st, "read_local_bytes_if_present", orig_read_local)
 
     # 3. Cancelled background hydration yields cleanly to a coalesced foreground reader!
     chunk_sz = 16 * 1024
@@ -889,6 +980,46 @@ def test_prefetch_non_evicting_touch_digests_and_cancel_coalescing(
         assert not t_bg.is_alive() and not t_fg.is_alive()
         assert fg_res == [big_data]
         assert not list(st_c.blobs_dir.glob(".hyd.*"))
+
+
+def test_single_chunk_fuse_hydration_size_hint_mismatch_raises_integrity_error(
+    tmp_path: Path,
+) -> None:
+    """Single-chunk FUSE hydration MUST verify exact `bytes_read == size` and raise IntegrityError."""
+    backing = tmp_path / "backing_sz"
+    payload = _deterministic_bytes(4096, seed=55)
+    digest = _seed_backing_blob(backing, payload)
+    h_hex = digest.split(":", 1)[1]
+    bp = backing / "blobs" / "sha256" / h_hex[:2] / h_hex
+
+    # Direct _hydrate_backing_blob checks: undersize, oversize, and zero hints all fail loud!
+    for bad_size in (0, len(payload) - 1, len(payload) - 500, len(payload) + 1, len(payload) + 500):
+        tmp_f = tmp_path / f"tmp_{bad_size}.bin"
+        with pytest.raises(IntegrityError, match="size mismatch"):
+            store_mod._hydrate_backing_blob(bp, tmp_f, bad_size)
+
+    # Exact size succeeds cleanly!
+    ok_tmp = tmp_path / "tmp_ok.bin"
+    assert store_mod._hydrate_backing_blob(bp, ok_tmp, len(payload)) == digest
+    assert ok_tmp.read_bytes() == payload
+
+    # End-to-end via LocalStore.prefetch_blobs / _require_blob with wrong size_hints:
+    with LocalStore(tmp_path / "cas_sz", backing_dir=backing) as st:
+        with pytest.raises(IntegrityError, match="size mismatch"):
+            st.prefetch_blobs([digest], size_hints={digest: len(payload) - 16})
+        assert not st.blob_path(digest).exists()
+        assert not list(st.blobs_dir.glob(".hyd.*"))
+        assert digest not in st._confirmed_mirrored
+
+        with pytest.raises(IntegrityError, match="size mismatch"):
+            st._require_blob(digest, expected_size=len(payload) + 16)
+        assert not st.blob_path(digest).exists()
+        assert not list(st.blobs_dir.glob(".hyd.*"))
+        assert digest not in st._confirmed_mirrored
+
+        # Correct hint commits cleanly!
+        assert st.prefetch_blobs([digest], size_hints={digest: len(payload)}) == (len(payload), 1)
+        assert st.blob_path(digest).read_bytes() == payload
 
 
 def test_posix_decoupled_pwrite_eliminates_hol_stall_and_joins_before_close(

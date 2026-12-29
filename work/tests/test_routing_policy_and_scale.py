@@ -2273,6 +2273,8 @@ def test_r2_local_store_gcs_upload_pin_eviction_errors_and_sync_no_double_count(
             *,
             protect_digests: frozenset[str] = frozenset(),
             target_digest: str | None = None,
+            non_evicting: bool = False,
+            cancel_event: threading.Event | None = None,
         ) -> Iterator[bool]:
             if self.intercept and target_digest == toctou_digest:
                 self.intercept = False
@@ -2283,6 +2285,8 @@ def test_r2_local_store_gcs_upload_pin_eviction_errors_and_sync_no_double_count(
                     incoming_bytes,
                     protect_digests=protect_digests,
                     target_digest=target_digest,
+                    non_evicting=non_evicting,
+                    cancel_event=cancel_event,
                 ) as already_present:
                     self.saw_already_present = already_present
                     # Now evict `D` from local disk by writing a 60 B sibling BEFORE yielding!
@@ -2295,6 +2299,8 @@ def test_r2_local_store_gcs_upload_pin_eviction_errors_and_sync_no_double_count(
                 incoming_bytes,
                 protect_digests=protect_digests,
                 target_digest=target_digest,
+                non_evicting=non_evicting,
+                cancel_event=cancel_event,
             ) as already_present:
                 yield already_present
 

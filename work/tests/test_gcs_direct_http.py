@@ -205,12 +205,12 @@ class _MockGcsServer:
                 if parsed.path == list_path:
                     qs = urllib.parse.parse_qs(parsed.query)
                     pfx = qs.get("prefix", [""])[0]
-                    tok = qs.get("pageToken", [None])[0]
+                    page_tok = qs.get("pageToken", [None])[0]
                     with parent.lock:
                         parent.list_requests += 1
                         matched = sorted(k for k in parent.objects if k.startswith(pfx))
                         page_sz = parent.list_page_size
-                    start_idx = int(tok) if tok is not None else 0
+                    start_idx = int(page_tok) if page_tok is not None else 0
                     if page_sz is not None and page_sz > 0:
                         page = matched[start_idx : start_idx + page_sz]
                         next_tok = (
@@ -1502,9 +1502,9 @@ def test_gcs_http_transport_crud_list_404_allowlist_and_token_providers(
     # _GcloudCliTokenProvider: TTL caching, 401 eviction on failed refresh, and bad bounds!
     for bad_val in (0, -1.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="ttl_s"):
-            _GcloudCliTokenProvider(gcloud_prefix=("gcloud",), ttl_s=bad_val)  # type: ignore[arg-type]
+            _GcloudCliTokenProvider(gcloud_prefix=("gcloud",), ttl_s=bad_val)
         with pytest.raises(ValueError, match="timeout_s"):
-            _GcloudCliTokenProvider(gcloud_prefix=("gcloud",), timeout_s=bad_val)  # type: ignore[arg-type]
+            _GcloudCliTokenProvider(gcloud_prefix=("gcloud",), timeout_s=bad_val)
 
     now = [100.0]
     calls = [0]
@@ -1726,6 +1726,9 @@ def test_deterministic_transport_lifecycle_cleanup(tmp_path: Path) -> None:
             targets={"cloudrun-blackwell": cr_t},
         )
 
+        def _pool_closed(tr: GcsHttpTransport) -> bool:
+            return tr._pool._closed
+
         # 2. CloudRunPushExecutor.__enter__ preserves Self typing & closes transport on exit!
         tr2 = GcsHttpTransport(
             api_base_url=srv.base_url, metadata_token_url=srv.token_url, retry_base_delay_s=0.002
@@ -1738,8 +1741,8 @@ def test_deterministic_transport_lifecycle_cleanup(tmp_path: Path) -> None:
             cas_client=GcsCasClient("demo-bucket", "staging/cas", transport=tr2),
         ) as cr_ex:
             assert cr_ex.budget_usd == Decimal("1.00")
-            assert tr2._pool._closed is False
-        assert tr2._pool._closed is True
+            assert not _pool_closed(tr2)
+        assert _pool_closed(tr2)
 
         # 3. DryRunPlanExecutor closes cached target cache clients on exit.
         tr3 = GcsHttpTransport(
@@ -1761,8 +1764,8 @@ def test_deterministic_transport_lifecycle_cleanup(tmp_path: Path) -> None:
                 ),
             ) as planner:
                 planner._get_cloudrun_executor(cr_t)
-                assert tr3._pool._closed is False
-            assert tr3._pool._closed is True
+                assert not _pool_closed(tr3)
+            assert _pool_closed(tr3)
 
         # 4. AutoRoutingExecutor closes both race-loser and winner executors deterministically!
         created_trs: list[GcsHttpTransport] = []
@@ -1827,10 +1830,10 @@ def test_deterministic_transport_lifecycle_cleanup(tmp_path: Path) -> None:
                     owns_cloudrun_executors=False,
                 ) as borrow_planner:
                     borrow_planner._get_cloudrun_executor(cr_t)
-                assert tr_borrowed._pool._closed is False
+                assert not _pool_closed(tr_borrowed)
         finally:
             borrowed_ex.close()
-        assert tr_borrowed._pool._closed is True
+        assert _pool_closed(tr_borrowed)
 
         # 6. AutoRoutingExecutor concurrent close() during off-lock factory closes late transport!
         in_factory = threading.Event()

@@ -702,11 +702,11 @@ def test_auto_workflow_coalescing_e2e_dec20_mixed_cold_multienv_and_dynamic(
 
             # 1. Exact DP plan on 18 GB inputs in pose-bw-c1: coalesces ALL 3 into 1 BW container
             #    under BOTH `fastest` AND `cheapest`!
-            big_ing = File(
+            big_ing: File[None] = File(
                 ref=ing_ref.__class__(ing_ref.digest, 8_500_000_000, "blob"),
                 filename="ingest.bin",
             )
-            big_geo = File(
+            big_geo: File[None] = File(
                 ref=geo_ref.__class__(geo_ref.digest, 9_500_000_000, "blob"),
                 filename="geom.bin",
             )
@@ -1348,7 +1348,7 @@ def test_subgraph_background_prefetch_overlaps_future_dir_inputs_and_handles_cap
 
     sys.path.insert(0, str(app_src))
     try:
-        pf_mod = __import__(
+        pf_mod: Any = __import__(
             "pfpkg.stages", fromlist=["WAIT_SENTINEL", "SENTINEL_READY_IN_S0", "FAIL_S0"]
         )
         pf_mod.WAIT_SENTINEL = last_media_blob

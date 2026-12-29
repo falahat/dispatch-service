@@ -19,7 +19,7 @@ from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, TextIO, TypeVar
 
-from .config import CloudRunTargetSpec, EnvLock, PlatformConfig
+from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, VpcEgressMode
 from .gcs import _win_to_wsl_path, resolve_gcloud_command
 from .hashing import canonical_json, sha256_bytes
 from .stage import Stage, Workflow, output_dir, stage
@@ -391,9 +391,12 @@ class CloudRunJobSpec:
     max_retries: int
     env_vars: dict[str, str]
     volumes: tuple[CloudRunVolumeSpec, ...]
+    vpc_network: str | None = None
+    vpc_subnet: str | None = None
+    vpc_egress: VpcEgressMode | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "kind": "work_cloudrun_job_spec/v1",
             "project": self.project,
             "region": self.region,
@@ -411,6 +414,15 @@ class CloudRunJobSpec:
             "env_vars": dict(sorted(self.env_vars.items())),
             "volumes": [v.to_dict() for v in self.volumes],
         }
+        if (
+            self.vpc_network is not None
+            or self.vpc_subnet is not None
+            or self.vpc_egress is not None
+        ):
+            d["vpc_network"] = self.vpc_network
+            d["vpc_subnet"] = self.vpc_subnet
+            d["vpc_egress"] = self.vpc_egress
+        return d
 
     @property
     def spec_hash(self) -> str:
@@ -470,6 +482,17 @@ class CloudRunJobSpec:
         for vol in self.volumes:
             cmd.append(vol.add_volume_flag())
             cmd.append(vol.add_volume_mount_flag())
+        if self.vpc_egress is not None and self.vpc_network is None and self.vpc_subnet is None:
+            raise ValueError("Cloud Run job spec vpc_egress requires vpc_network or vpc_subnet")
+        if self.vpc_network is not None or self.vpc_subnet is not None:
+            if self.vpc_network is not None:
+                cmd.append(f"--network={self.vpc_network}")
+            if self.vpc_subnet is not None:
+                cmd.append(f"--subnet={self.vpc_subnet}")
+            if self.vpc_egress is not None:
+                cmd.append(f"--vpc-egress={self.vpc_egress}")
+        elif action == "update":
+            cmd.append("--clear-network")
         cmd.append("--quiet")
         return cmd
 
@@ -582,6 +605,9 @@ def build_cloudrun_job_spec(
         max_retries=0,
         env_vars=env_vars,
         volumes=volumes,
+        vpc_network=target.vpc_network,
+        vpc_subnet=target.vpc_subnet,
+        vpc_egress=target.vpc_egress,
     )
 
 

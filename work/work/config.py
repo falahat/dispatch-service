@@ -21,6 +21,7 @@ from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
 RoutingPolicy = Literal["cheapest", "fastest"]
+VpcEgressMode = Literal["private-ranges-only", "all-traffic"]
 
 _TARGET_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GCP_IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
@@ -142,6 +143,9 @@ class CloudRunTargetSpec:
     gcs_cas_mount: str = "/gcs/cas"
     gcs_bandwidth_mb_s: float | None = None
     cold_start_s: float | None = None
+    vpc_network: str | None = None
+    vpc_subnet: str | None = None
+    vpc_egress: VpcEgressMode | None = None
 
     def __post_init__(self) -> None:
         if not _TARGET_NAME_RE.match(self.name) or self.name in ("auto", "local"):
@@ -216,6 +220,35 @@ class CloudRunTargetSpec:
                     f"cold_start_s must be a finite number >= 0 or None, got {self.cold_start_s!r}"
                 )
             object.__setattr__(self, "cold_start_s", float(self.cold_start_s))
+        for fname in ("vpc_network", "vpc_subnet"):
+            raw_v = getattr(self, fname)
+            if raw_v is not None:
+                if not isinstance(raw_v, str):
+                    raise ValueError(f"Invalid Cloud Run target {fname}: {raw_v!r}")
+                cleaned_v = raw_v.strip()
+                if not cleaned_v:
+                    object.__setattr__(self, fname, None)
+                else:
+                    _validate_gcp_ident(fname, cleaned_v)
+                    object.__setattr__(self, fname, cleaned_v)
+        if self.vpc_egress is not None:
+            if not isinstance(self.vpc_egress, str):
+                raise ValueError(f"Invalid Cloud Run target vpc_egress: {self.vpc_egress!r}")
+            cleaned_ve = self.vpc_egress.strip()
+            if not cleaned_ve:
+                object.__setattr__(self, "vpc_egress", None)
+            elif cleaned_ve not in ("private-ranges-only", "all-traffic"):
+                raise ValueError(
+                    f"Invalid Cloud Run target vpc_egress: {self.vpc_egress!r}; "
+                    "expected 'private-ranges-only' or 'all-traffic'"
+                )
+            else:
+                object.__setattr__(self, "vpc_egress", cleaned_ve)
+        if self.vpc_egress is not None and self.vpc_network is None and self.vpc_subnet is None:
+            raise ValueError(
+                f"Cloud Run target {self.name!r} sets vpc_egress={self.vpc_egress!r} "
+                "without vpc_network or vpc_subnet"
+            )
 
 
 @dataclass(frozen=True)
@@ -371,6 +404,33 @@ def load_platform_config(path: Path) -> PlatformConfig:
             raise ValueError(
                 f"[targets.{name}] cold_start_s must be a number, got {raw_cold_s!r}"
             )
+        raw_vpc_net = t.get("vpc_network")
+        if raw_vpc_net is not None and not isinstance(raw_vpc_net, str):
+            raise ValueError(
+                f"[targets.{name}] vpc_network must be a string, got {raw_vpc_net!r}"
+            )
+        raw_vpc_sub = t.get("vpc_subnet")
+        if raw_vpc_sub is not None and not isinstance(raw_vpc_sub, str):
+            raise ValueError(
+                f"[targets.{name}] vpc_subnet must be a string, got {raw_vpc_sub!r}"
+            )
+        raw_vpc_eg = t.get("vpc_egress")
+        if raw_vpc_eg is not None and not isinstance(raw_vpc_eg, str):
+            raise ValueError(
+                f"[targets.{name}] vpc_egress must be a string, got {raw_vpc_eg!r}"
+            )
+        vpc_eg_typed: VpcEgressMode | None
+        if raw_vpc_eg is None or not raw_vpc_eg.strip():
+            vpc_eg_typed = None
+        elif raw_vpc_eg.strip() == "all-traffic":
+            vpc_eg_typed = "all-traffic"
+        elif raw_vpc_eg.strip() == "private-ranges-only":
+            vpc_eg_typed = "private-ranges-only"
+        else:
+            raise ValueError(
+                f"[targets.{name}] invalid vpc_egress {raw_vpc_eg!r}; "
+                "expected 'private-ranges-only' or 'all-traffic'"
+            )
         targets[name] = CloudRunTargetSpec(
             name=name,
             kind="cloudrun",
@@ -392,6 +452,9 @@ def load_platform_config(path: Path) -> PlatformConfig:
             gcs_cas_mount=str(t.get("gcs_cas_mount", "/gcs/cas")),
             gcs_bandwidth_mb_s=float(raw_gcs_bw) if raw_gcs_bw is not None else None,
             cold_start_s=float(raw_cold_s) if raw_cold_s is not None else None,
+            vpc_network=raw_vpc_net,
+            vpc_subnet=raw_vpc_sub,
+            vpc_egress=vpc_eg_typed,
         )
     raw_policy = proj.get("default_policy", "cheapest")
     if not isinstance(raw_policy, str) or raw_policy not in ("cheapest", "fastest"):

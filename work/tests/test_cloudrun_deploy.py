@@ -1338,3 +1338,67 @@ def test_reconcile_runs_before_gcs_uploads_and_remote_hydrates_local_cas(
         # Neither router.run nor cr_ok.run hit GCS for the overflowed __meta_ref__ blob!
         meta_hex = meta_ref.digest.split(":", 1)[1]
         assert not any(meta_hex in r for r in rec_gcs.reads[reads_before:])
+
+
+def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path) -> None:
+    plat = tmp_path / "vpc_platform.toml"
+    plat.write_text(
+        '[project]\nname = "pose-estimation"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "pose/pose-work"\nbase_abi = "cu130"\n'
+        '[targets.cloudrun-blackwell]\n'
+        'kind = "cloudrun"\nproject = "double-folio-329121"\nregion = "us-central1"\n'
+        'job = "pose-stage-blackwell"\nbucket = "double-folio-329121-pose-bw-c1"\n'
+        'cpu = 20\nram_mb = 81920\ngpu_type = "nvidia-rtx-pro-6000"\nvram_mb = 91136\n'
+        'scratch_gb = 46\ncost_usd_per_hour = "3.19"\n'
+        'vpc_network = "default"\nvpc_subnet = "default"\nvpc_egress = "all-traffic"\n',
+        encoding="utf-8",
+    )
+    cfg = load_platform_config(plat)
+    bw = cfg.target_for("cloudrun-blackwell")
+    assert (bw.vpc_network, bw.vpc_subnet, bw.vpc_egress) == (
+        "default",
+        "default",
+        "all-traffic",
+    )
+
+    base_t, base_plat, base_lock = _make_platform_and_lock()
+    base_spec = build_cloudrun_job_spec(base_t, base_plat, base_lock)
+    vpc_spec = build_cloudrun_job_spec(bw, cfg, base_lock)
+    assert vpc_spec.spec_hash != base_spec.spec_hash
+
+    create_args = vpc_spec.build_gcloud_args("create")
+    assert "--network=default" in create_args
+    assert "--subnet=default" in create_args
+    assert "--vpc-egress=all-traffic" in create_args
+    assert "--clear-network" not in create_args
+
+    # Target without VPC omits --network/--clear-network on create, emits --clear-network on update!
+    base_create = base_spec.build_gcloud_args("create")
+    assert not any(a.startswith(("--network", "--subnet", "--vpc-egress")) for a in base_create)
+    assert "--clear-network" not in base_create
+    base_update = base_spec.build_gcloud_args("update")
+    assert "--clear-network" in base_update
+
+    # Fail-loud validation on invalid VPC fields and vpc_egress without network/subnet!
+    for bad_kw in (
+        {"vpc_egress": "all-traffic"},
+        {"vpc_network": "default", "vpc_egress": "invalid-mode"},
+        {"vpc_network": "--bad-flag"},
+        {"vpc_subnet": "bad subnet"},
+    ):
+        with pytest.raises(ValueError):
+            CloudRunTargetSpec(
+                name="bad-vpc", project="p", region="r", job="j", bucket="b", **bad_kw
+            )
+
+    bad_toml = tmp_path / "bad_vpc.toml"
+    bad_toml.write_text(
+        '[project]\nname = "demo"\ndefault_env = "pose"\n'
+        '[envs.pose]\nimage = "img"\nbase_abi = "cu130"\n'
+        '[targets.t]\nkind = "cloudrun"\nproject = "p"\nregion = "r"\njob = "j"\nbucket = "b"\n'
+        'vpc_network = 123\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="vpc_network must be a string"):
+        load_platform_config(bad_toml)
+

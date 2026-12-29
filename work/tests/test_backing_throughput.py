@@ -891,3 +891,162 @@ def test_prefetch_non_evicting_touch_digests_and_cancel_coalescing(
         assert not list(st_c.blobs_dir.glob(".hyd.*"))
 
 
+def test_posix_decoupled_pwrite_eliminates_hol_stall_and_joins_before_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX `_hydrate_chunks_to_temp` never stalls on HOL chunk 0 and safely closes FD."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    chunk_sz = 16 * 1024
+    n_chunks = 10
+    payload = _deterministic_bytes(chunk_sz * (n_chunks - 1) + 777, seed=314)
+    expected_digest = sha256_bytes(payload)
+
+    # Thread-safe simulated POSIX FD table so this exact code path is verified on Windows too!
+    fd_lock = threading.Lock()
+    next_fd = 5000
+    open_fds: dict[int, tuple[Path, bytearray]] = {}
+    closed_fds: set[int] = set()
+    pwrite_offsets: list[int] = []
+    pread_offsets: list[int] = []
+    use_after_close: list[int] = []
+
+    def _fake_open(path_str: str, flags: int, mode: int = 0o600) -> int:
+        nonlocal next_fd
+        assert flags & os.O_RDWR
+        p = Path(path_str)
+        if p.exists():
+            raise FileExistsError(path_str)
+        p.write_bytes(b"")
+        with fd_lock:
+            fd = next_fd
+            next_fd += 1
+            open_fds[fd] = (p, bytearray())
+            return fd
+
+    def _fake_ftruncate(fd: int, length: int) -> None:
+        with fd_lock:
+            p, buf = open_fds[fd]
+            buf[:] = bytearray(length)
+            open_fds[fd] = (p, buf)
+
+    def _fake_pwrite_all(wfd: int, data: bytes, offset: int) -> None:
+        with fd_lock:
+            if wfd not in open_fds:
+                use_after_close.append(wfd)
+                raise OSError("EBADF: pwrite after close")
+            _, buf = open_fds[wfd]
+            buf[offset : offset + len(data)] = data
+            pwrite_offsets.append(offset)
+
+    def _fake_pread_all(rfd: int, length: int, offset: int) -> bytes:
+        with fd_lock:
+            if rfd not in open_fds:
+                use_after_close.append(rfd)
+                raise OSError("EBADF: pread after close")
+            _, buf = open_fds[rfd]
+            pread_offsets.append(offset)
+            return bytes(buf[offset : offset + length])
+
+    def _fake_close(fd: int) -> None:
+        with fd_lock:
+            p, buf = open_fds.pop(fd)
+            closed_fds.add(fd)
+        p.write_bytes(bytes(buf))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "open", _fake_open)
+    monkeypatch.setattr(os, "ftruncate", _fake_ftruncate)
+    monkeypatch.setattr(os, "close", _fake_close)
+    monkeypatch.setattr(store_mod, "_pwrite_all", _fake_pwrite_all)
+    monkeypatch.setattr(store_mod, "_pread_all", _fake_pread_all)
+
+    # 1. Chunk 0 waits until chunk 8 (past max_inflight_cap=4!) has been read & written!
+    #    A strict in-order window would deadlock here; decoupled pwrite completes cleanly!
+    chunk8_done = threading.Event()
+
+    def _hol_read(offset: int, length: int, _is_last: bool) -> bytes:
+        idx = offset // chunk_sz
+        if idx == 0:
+            assert chunk8_done.wait(timeout=5.0), (
+                "HOL stall: chunk 8 never ran while chunk 0 waited"
+            )
+        data = payload[offset : offset + length]
+        if idx == 8:
+            chunk8_done.set()
+        return data
+
+    out_tmp = tmp_path / "decoupled.tmp"
+    actual = store_mod._hydrate_chunks_to_temp(
+        out_tmp,
+        len(payload),
+        chunk_bytes=chunk_sz,
+        max_workers=3,
+        max_inflight_cap=4,
+        read_chunk=_hol_read,
+    )
+    assert actual == expected_digest
+    assert out_tmp.read_bytes() == payload
+    # Chunks >= mem_cap (4) spilled to disk and were hashed via _pread_all!
+    assert any(off >= 4 * chunk_sz for off in pread_offsets)
+    assert len(pwrite_offsets) == n_chunks
+    assert not open_fds and use_after_close == []
+
+    # 2. Error on chunk 1 with a SHARED chunk_pool joins running chunk 0 BEFORE closing wfd!
+    chunk0_in_flight = threading.Event()
+    allow_chunk0_finish = threading.Event()
+
+    def _err_read(offset: int, length: int, _is_last: bool) -> bytes:
+        idx = offset // chunk_sz
+        if idx == 0:
+            chunk0_in_flight.set()
+            assert allow_chunk0_finish.wait(timeout=5.0)
+            return payload[offset : offset + length]
+        if idx == 1:
+            assert chunk0_in_flight.wait(timeout=5.0)
+            threading.Timer(0.05, allow_chunk0_finish.set).start()
+            raise IntegrityError("simulated chunk 1 failure")
+        return payload[offset : offset + length]
+
+    err_tmp = tmp_path / "err_shared.tmp"
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="test-shared-hyd") as shared_pool:
+        with pytest.raises(IntegrityError, match="simulated chunk 1 failure"):
+            store_mod._hydrate_chunks_to_temp(
+                err_tmp,
+                len(payload),
+                chunk_bytes=chunk_sz,
+                max_workers=3,
+                max_inflight_cap=4,
+                read_chunk=_err_read,
+                chunk_pool=shared_pool,
+            )
+    assert not open_fds
+    assert use_after_close == []
+
+    # 3. Cancellation mid-flight on POSIX path raises _HydrationCancelled with 0 leaked FDs!
+    cancel_ev = threading.Event()
+    c_started = threading.Event()
+
+    def _cancel_read(offset: int, length: int, _is_last: bool) -> bytes:
+        if offset == 0:
+            c_started.set()
+            cancel_ev.set()
+        else:
+            c_started.wait(timeout=5.0)
+        return payload[offset : offset + length]
+
+    with pytest.raises(store_mod._HydrationCancelled):
+        store_mod._hydrate_chunks_to_temp(
+            tmp_path / "cancel_posix.tmp",
+            len(payload),
+            chunk_bytes=chunk_sz,
+            max_workers=3,
+            max_inflight_cap=4,
+            read_chunk=_cancel_read,
+            cancel_event=cancel_ev,
+        )
+    assert not open_fds
+    assert use_after_close == []
+
+
+

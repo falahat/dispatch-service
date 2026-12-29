@@ -160,6 +160,20 @@ def _pwrite_all(wfd: int, data: bytes, offset: int) -> None:
         raise RuntimeError("_pwrite_all is POSIX-only")
 
 
+def _pread_all(rfd: int, length: int, offset: int) -> bytes:
+    if sys.platform != "win32":
+        parts: list[bytes] = []
+        got = 0
+        while got < length:
+            part = os.pread(rfd, length - got, offset + got)
+            if not part:
+                raise OSError(errno.EIO, f"Short pread at offset {offset + got}")
+            parts.append(part)
+            got += len(part)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+    raise RuntimeError("_pread_all is POSIX-only")
+
+
 def _hydrate_chunks_to_temp(
     tmp: Path,
     size: int,
@@ -184,53 +198,114 @@ def _hydrate_chunks_to_temp(
         offset = idx * chunk_bytes
         return offset, min(chunk_bytes, size - offset), idx == n_chunks - 1
 
-    def _run_window(
-        fetch_fn: Callable[[int], bytes], commit_fn: Callable[[bytes], None]
-    ) -> None:
-        pool_cm: Any = (
-            nullcontext(chunk_pool)
-            if chunk_pool is not None
-            else ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix="work-cas-hyd")
-        )
-        with pool_cm as pool:
-            inflight: dict[int, Future[bytes]] = {}
-            next_submit = 0
-            try:
-                while next_submit < max_inflight:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise _HydrationCancelled()
-                    inflight[next_submit] = pool.submit(fetch_fn, next_submit)
-                    next_submit += 1
-                for idx in range(n_chunks):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise _HydrationCancelled()
-                    data = inflight.pop(idx).result()
-                    commit_fn(data)
-                    del data
-                    if next_submit < n_chunks:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise _HydrationCancelled()
-                        inflight[next_submit] = pool.submit(fetch_fn, next_submit)
-                        next_submit += 1
-            except BaseException:
-                for pending in inflight.values():
-                    pending.cancel()
-                raise
-
     if sys.platform != "win32":
-        wfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        wfd = os.open(str(tmp), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.ftruncate(wfd, size)
+            # Decouple out-of-order `pwrite` workers from in-order SHA-256:
+            # - Workers immediately advance to `next_submit` whenever ANY chunk finishes (no HOL
+            #   stall if an earlier chunk hits a retry/slow tail).
+            # - Keep at most `mem_cap` out-of-order chunks in RAM for zero-copy SHA-256; further
+            #   ahead chunks are already `pwrite`n into NVMe/page cache, freed immediately, and
+            #   read back via `_pread_all` when `next_hash_idx` catches up.
+            mem_cap = min(max_inflight, max(4, eff_workers // 2))
+            cond = threading.Condition()
+            ready_mem: dict[int, bytes] = {}
+            ready_disk: set[int] = set()
+            next_hash_idx = 0
+            active_count = 0
+            first_error: BaseException | None = None
+            pending: dict[int, Future[None]] = {}
 
-            def _fetch_pwrite(idx: int) -> bytes:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise _HydrationCancelled()
-                offset, length, is_last = _chunk_bounds(idx)
-                data = read_chunk(offset, length, is_last)
-                _pwrite_all(wfd, data, offset)
-                return data
+            def _fetch_pwrite(idx: int) -> None:
+                nonlocal active_count, first_error
+                try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _HydrationCancelled()
+                    offset, length, is_last = _chunk_bounds(idx)
+                    data = read_chunk(offset, length, is_last)
+                    _pwrite_all(wfd, data, offset)
+                except BaseException as exc:
+                    with cond:
+                        if first_error is None:
+                            first_error = exc
+                        active_count -= 1
+                        pending.pop(idx, None)
+                        cond.notify_all()
+                    return
+                with cond:
+                    if first_error is None and idx < next_hash_idx + mem_cap:
+                        ready_mem[idx] = data
+                    else:
+                        ready_disk.add(idx)
+                    active_count -= 1
+                    pending.pop(idx, None)
+                    cond.notify_all()
 
-            _run_window(_fetch_pwrite, h.update)
+            pool_cm: Any = (
+                nullcontext(chunk_pool)
+                if chunk_pool is not None
+                else ThreadPoolExecutor(
+                    max_workers=eff_workers, thread_name_prefix="work-cas-hyd"
+                )
+            )
+            with pool_cm as pool:
+                next_submit = 0
+                try:
+                    while True:
+                        to_hash: list[tuple[int, bytes | None]] = []
+                        with cond:
+                            while (
+                                first_error is None
+                                and active_count < eff_workers
+                                and next_submit < n_chunks
+                            ):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise _HydrationCancelled()
+                                idx_sub = next_submit
+                                fut = pool.submit(_fetch_pwrite, idx_sub)
+                                active_count += 1
+                                pending[idx_sub] = fut
+                                next_submit += 1
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise _HydrationCancelled()
+                            if first_error is not None:
+                                raise first_error
+                            while next_hash_idx in ready_mem or next_hash_idx in ready_disk:
+                                if next_hash_idx in ready_mem:
+                                    to_hash.append(
+                                        (next_hash_idx, ready_mem.pop(next_hash_idx))
+                                    )
+                                else:
+                                    ready_disk.remove(next_hash_idx)
+                                    to_hash.append((next_hash_idx, None))
+                                next_hash_idx += 1
+                            if not to_hash:
+                                if next_hash_idx >= n_chunks:
+                                    break
+                                cond.wait(timeout=0.05 if cancel_event is not None else None)
+                                continue
+                        for h_idx, h_data in to_hash:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise _HydrationCancelled()
+                            if h_data is None:
+                                off, ln, _ = _chunk_bounds(h_idx)
+                                h_data = _pread_all(wfd, ln, off)
+                            h.update(h_data)
+                            del h_data
+                except BaseException:
+                    with cond:
+                        to_cancel = list(pending.values())
+                        ready_mem.clear()
+                    for fut in to_cancel:
+                        fut.cancel()
+                    # Join already-running workers BEFORE closing `wfd` (shared pool safety!).
+                    for fut in to_cancel:
+                        try:
+                            fut.result()
+                        except BaseException:
+                            pass
+                    raise
         finally:
             os.close(wfd)
     else:
@@ -241,11 +316,38 @@ def _hydrate_chunks_to_temp(
                 offset, length, is_last = _chunk_bounds(idx)
                 return read_chunk(offset, length, is_last)
 
-            def _commit_seq(data: bytes) -> None:
-                h.update(data)
-                wfh.write(data)
-
-            _run_window(_fetch_read, _commit_seq)
+            pool_cm_w: Any = (
+                nullcontext(chunk_pool)
+                if chunk_pool is not None
+                else ThreadPoolExecutor(
+                    max_workers=eff_workers, thread_name_prefix="work-cas-hyd"
+                )
+            )
+            with pool_cm_w as pool:
+                inflight: dict[int, Future[bytes]] = {}
+                next_submit = 0
+                try:
+                    while next_submit < max_inflight:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _HydrationCancelled()
+                        inflight[next_submit] = pool.submit(_fetch_read, next_submit)
+                        next_submit += 1
+                    for idx in range(n_chunks):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _HydrationCancelled()
+                        data = inflight.pop(idx).result()
+                        h.update(data)
+                        wfh.write(data)
+                        del data
+                        if next_submit < n_chunks:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise _HydrationCancelled()
+                            inflight[next_submit] = pool.submit(_fetch_read, next_submit)
+                            next_submit += 1
+                except BaseException:
+                    for pending_w in inflight.values():
+                        pending_w.cancel()
+                    raise
     return "sha256:" + h.hexdigest()
 
 

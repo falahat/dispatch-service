@@ -204,6 +204,7 @@ def test_parallel_hydrate_corrupt_middle_chunk_truncation_and_concurrent_readers
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
         mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: store_mod._ReadyMemBudget | None = None,
     ) -> str:
         nonlocal hydrate_calls
         with hyd_lock:
@@ -216,6 +217,7 @@ def test_parallel_hydrate_corrupt_middle_chunk_truncation_and_concurrent_readers
             max_workers=max_workers,
             cancel_event=cancel_event,
             mem_sem=mem_sem,
+            ready_budget=ready_budget,
         )
 
     monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _spy_hyd)
@@ -1358,7 +1360,6 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
             self._tlock = threading.Lock()
             self.in_use = 0
             self.peak = 0
-            self.spills = 0
 
         def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
             ok = super().acquire(blocking=blocking, timeout=timeout)
@@ -1366,10 +1367,6 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
                 if ok:
                     self.in_use += 1
                     self.peak = max(self.peak, self.in_use)
-                elif not blocking:
-                    self.spills += 1
-                    if self.spills >= 2:
-                        spilled_ev.set()
             return ok
 
         def release(self, n: int = 1) -> None:
@@ -1377,13 +1374,38 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
                 self.in_use -= n
             super().release(n)
 
+    class _TrackedReadyBudget(store_mod._ReadyMemBudget):
+        def __init__(self, cap: int) -> None:
+            super().__init__(cap)
+            self._track_lock = threading.Lock()
+            self.peak_held = 0
+            self.spills = 0
+
+        def try_acquire(self) -> bool:
+            ok = super().try_acquire()
+            with self._track_lock:
+                if ok:
+                    self.peak_held = max(self.peak_held, self.held)
+                else:
+                    self.spills += 1
+                    if self.spills >= 2:
+                        spilled_ev.set()
+            return ok
+
     created_sems: list[_TrackedSem] = []
+    created_budgets: list[_TrackedReadyBudget] = []
     orig_bsem = threading.BoundedSemaphore
+    orig_budget_cls = store_mod._ReadyMemBudget
 
     def _make_sem(val: int = 1) -> _TrackedSem:
         s = _TrackedSem(val)
         created_sems.append(s)
         return s
+
+    def _make_budget(cap: int) -> _TrackedReadyBudget:
+        b = _TrackedReadyBudget(cap)
+        created_budgets.append(b)
+        return b
 
     backing = tmp_path / "backing_ram"
     blobs = [_deterministic_bytes(chunk_sz * (n_chunks - 1) + 512 + i, seed=500 + i) for i in range(n_blobs)]
@@ -1397,21 +1419,25 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
     monkeypatch.setattr(store_mod, "_pwrite_all", _fake_pwrite_all)
     monkeypatch.setattr(store_mod, "_pread_all", _fake_pread_all)
 
-    # Stall chunk 0 of each blob briefly so chunks 1..N race for ready_mem permits across blobs!
+    # Stall chunk 0 of 2 blobs (< max_cap - ready_cap) so chunks 1..N fill ready_budget & spill!
     orig_read_chunk = store_mod._read_file_chunk
     blobs_by_hex = {d.split(":", 1)[1]: b for d, b in zip(digests, blobs, strict=True)}
+    stalled_hexes = {digests[0].split(":", 1)[1], digests[2].split(":", 1)[1]}
 
     def _staggered_read(path: Path, offset: int, length: int, *, check_eof: bool = False) -> bytes:
-        if offset == 0:
-            assert spilled_ev.wait(timeout=5.0), "Expected concurrent blobs to hit shared mem_sem cap"
+        if offset == 0 and path.name in stalled_hexes:
+            assert spilled_ev.wait(timeout=5.0), (
+                "Expected concurrent blobs to hit shared ready_budget cap and spill"
+            )
         raw = blobs_by_hex[path.name]
         return raw[offset : offset + length]
 
     monkeypatch.setattr(store_mod, "_read_file_chunk", _staggered_read)
     monkeypatch.setattr(threading, "BoundedSemaphore", _make_sem)
+    monkeypatch.setattr(store_mod, "_ReadyMemBudget", _make_budget)
     try:
         with LocalStore(tmp_path / "cas_ram", backing_dir=backing) as st:
-            # Two CONCURRENT prefetch_blobs calls share ONE store-wide semaphore (peak <= max_cap)!
+            # Two CONCURRENT prefetch_blobs calls share ONE store-wide semaphore & ready_budget!
             res_a: list[tuple[int, int]] = []
             res_b: list[tuple[int, int]] = []
             ta = threading.Thread(
@@ -1434,14 +1460,20 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
             assert stats_ram.hydrated_bytes == sum(len(b) for b in blobs)
             for d, b in zip(digests, blobs, strict=True):
                 assert st.blob_path(d).read_bytes() == b
-        assert len(created_sems) == 1, f"Expected 1 store-wide mem_sem across concurrent calls"
+        assert len(created_sems) == 1, "Expected 1 store-wide mem_sem across concurrent calls"
+        assert len(created_budgets) == 1, "Expected 1 store-wide ready_budget across calls"
         shared = created_sems[0]
+        shared_budget = created_budgets[0]
         assert 0 < shared.peak <= max_cap
-        assert shared.spills > 0, "Expected over-budget chunks to spill cleanly to disk"
+        assert shared_budget.cap == max_cap // 2 < max_cap
+        assert shared_budget.peak_held <= shared_budget.cap
+        assert shared_budget.spills > 0, "Expected over-budget chunks to spill cleanly to disk"
+        assert shared_budget.held == 0, f"Leaked ready_budget slots: {shared_budget.held}"
         assert shared.in_use == 0, f"Leaked semaphore permits: {shared.in_use}"
 
         # Windows path ALSO enforces the exact same store-wide RAM cap + disk spill + 0 HOL stall!
         win_sem = _TrackedSem(4)
+        win_budget = _TrackedReadyBudget(2)
         win_chunk7_done = threading.Event()
         monkeypatch.setattr(sys, "platform", "win32")
 
@@ -1468,17 +1500,21 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
                 max_inflight_cap=4,
                 read_chunk=_win_staggered_read,
                 mem_sem=win_sem,
+                ready_budget=win_budget,
             )
             == digests[0]
         )
         assert win_out.read_bytes() == blobs[0]
         assert 0 < win_sem.peak <= 4
-        assert win_sem.spills >= 1
+        assert win_budget.peak_held <= 2
+        assert win_budget.spills >= 1
+        assert win_budget.held == 0
         assert win_sem.in_use == 0
         monkeypatch.setattr(sys, "platform", "linux")
 
         # Also verify zero permit leaks on mid-flight cancellation!
         cancel_sem = _TrackedSem(max_cap)
+        cancel_budget = _TrackedReadyBudget(max_cap // 2)
         cancel_ev = threading.Event()
         got_permit = threading.Event()
 
@@ -1501,11 +1537,14 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
                 read_chunk=_read_then_cancel,
                 cancel_event=cancel_ev,
                 mem_sem=cancel_sem,
+                ready_budget=cancel_budget,
             )
         assert cancel_sem.in_use == 0, f"Leaked semaphore permits on cancel: {cancel_sem.in_use}"
+        assert cancel_budget.held == 0, f"Leaked ready_budget on cancel: {cancel_budget.held}"
         assert not open_fds
     finally:
         monkeypatch.setattr(threading, "BoundedSemaphore", orig_bsem)
+        monkeypatch.setattr(store_mod, "_ReadyMemBudget", orig_budget_cls)
         monkeypatch.setattr(store_mod, "_read_file_chunk", orig_read_chunk)
 
 
@@ -1646,6 +1685,7 @@ def test_background_hydration_failure_never_poisons_coalesced_foreground_demand(
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
         mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: store_mod._ReadyMemBudget | None = None,
     ) -> str:
         if first_call[0]:
             first_call[0] = False
@@ -1658,6 +1698,7 @@ def test_background_hydration_failure_never_poisons_coalesced_foreground_demand(
             max_workers=max_workers,
             cancel_event=cancel_event,
             mem_sem=mem_sem,
+            ready_budget=ready_budget,
         )
 
     monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _gated_hyd)
@@ -1705,6 +1746,7 @@ def test_background_hydration_failure_never_poisons_coalesced_foreground_demand(
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
         mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: store_mod._ReadyMemBudget | None = None,
     ) -> str:
         nonlocal fg_hyd_calls
         fg_hyd_calls += 1
@@ -1717,6 +1759,7 @@ def test_background_hydration_failure_never_poisons_coalesced_foreground_demand(
             max_workers=max_workers,
             cancel_event=cancel_event,
             mem_sem=mem_sem,
+            ready_budget=ready_budget,
         )
 
     monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _fg_corrupt_hyd)
@@ -1778,6 +1821,7 @@ def test_mixed_size_prefetch_avoids_small_blob_starvation_and_drops_conflicting_
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
         mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: store_mod._ReadyMemBudget | None = None,
     ) -> str:
         nonlocal small_done_count
         if bp.name in large_hexes:
@@ -1791,6 +1835,7 @@ def test_mixed_size_prefetch_avoids_small_blob_starvation_and_drops_conflicting_
             max_workers=max_workers,
             cancel_event=cancel_event,
             mem_sem=mem_sem,
+            ready_budget=ready_budget,
         )
         if bp.name in small_hexes:
             with small_lock:
@@ -1845,4 +1890,403 @@ def test_mixed_size_prefetch_avoids_small_blob_starvation_and_drops_conflicting_
         assert hn2 == 3
         assert hb2 == len(m1_bytes) + len(m2_bytes) + 5
         assert st_c2.blob_path(d5).read_bytes() == b5
+
+
+def test_hydrate_chunks_deadlock_free_single_and_multi_blob_stress(
+    tmp_path: Path,
+) -> None:
+    """R4 P0 regression: single-blob (M=3, W=3, N=6) & multi-blob shared-sem stress never deadlock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    chunk_sz = 16 * 1024
+    n_chunks = 6
+
+    class _StrictTrackedSem(threading.BoundedSemaphore):
+        def __init__(self, value: int) -> None:
+            super().__init__(value)
+            self._lock = threading.Lock()
+            self.in_use = 0
+            self.peak = 0
+
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            ok = super().acquire(blocking=blocking, timeout=timeout)
+            if ok:
+                with self._lock:
+                    self.in_use += 1
+                    self.peak = max(self.peak, self.in_use)
+            return ok
+
+        def release(self, n: int = 1) -> None:
+            with self._lock:
+                self.in_use -= n
+            super().release(n)
+
+    # 1. Exact R4 single-blob repro (M=3, eff_workers=3, n_chunks=6) plus extreme M=2 and M=1:
+    #    - For M=3 (ready_cap=1): hold chunk 0 until chunk 5 finishes (filling ready_mem AND
+    #      spilling chunks 2..5 to ready_disk while 1 permit still drives downloads).
+    #    - For M=2 (ready_cap=1): hold chunk 0 until chunk 1 finishes (saturating ready_mem with
+    #      1/2 permits while chunk 0 holds the remaining active permit), then chunk 0 spills to
+    #      ready_disk and main thread hashes ready_disk chunk 0 without acquiring mem_sem.
+    #    - For M=1 (ready_cap=0): every chunk spills cleanly with 0 deadlock.
+    for sem_cap in (3, 2, 1):
+        payload = _deterministic_bytes(chunk_sz * (n_chunks - 1) + 555 + sem_cap, seed=700 + sem_cap)
+        expected = sha256_bytes(payload)
+        sem = _StrictTrackedSem(sem_cap)
+        budget = store_mod._ReadyMemBudget(sem_cap // 2)
+        target_idx = n_chunks - 1 if sem_cap >= 3 else 1
+        target_done = threading.Event()
+        chunk0_released = threading.Event()
+
+        def _adv_read(
+            offset: int,
+            length: int,
+            _is_last: bool,
+            _payload: bytes = payload,
+            _td: threading.Event = target_done,
+            _c0: threading.Event = chunk0_released,
+            _cap: int = sem_cap,
+            _tidx: int = target_idx,
+        ) -> bytes:
+            idx = offset // chunk_sz
+            if idx == 0 and _cap >= 2:
+                assert _td.wait(timeout=5.0), (
+                    f"Deadlock waiting for chunk {_tidx} with M={_cap}"
+                )
+                _c0.set()
+            elif idx == 2:
+                time.sleep(0.01)
+            data = _payload[offset : offset + length]
+            if idx == _tidx:
+                _td.set()
+            return data
+
+        out_p = tmp_path / f"r4_single_m{sem_cap}.tmp"
+        got_digest = store_mod._hydrate_chunks_to_temp(
+            out_p,
+            len(payload),
+            chunk_bytes=chunk_sz,
+            max_workers=sem_cap,
+            max_inflight_cap=sem_cap,
+            read_chunk=_adv_read,
+            mem_sem=sem,
+            ready_budget=budget,
+        )
+        assert got_digest == expected
+        assert out_p.read_bytes() == payload
+        assert 0 < sem.peak <= sem_cap
+        assert sem.in_use == 0
+        assert budget.held == 0
+        if sem_cap >= 2:
+            assert chunk0_released.is_set()
+
+    # 2. Multi-blob deadlock stress: 4 concurrent blobs sharing ONE semaphore (M=3 and M=2),
+    #    ONE ready_budget (cap = M // 2), and ONE shared 6-worker chunk pool with staggered delays.
+    n_blobs = 4
+    blobs = [
+        _deterministic_bytes(chunk_sz * (n_chunks - 1) + 321 + i, seed=850 + i)
+        for i in range(n_blobs)
+    ]
+    expected_digests = [sha256_bytes(b) for b in blobs]
+    for m_shared in (3, 2):
+        shared_sem = _StrictTrackedSem(m_shared)
+        shared_budget = store_mod._ReadyMemBudget(m_shared // 2)
+        results: list[str | None] = [None] * n_blobs
+        errors: list[BaseException] = []
+        err_lock = threading.Lock()
+        start_bar = threading.Barrier(n_blobs, timeout=5.0)
+
+        with ThreadPoolExecutor(
+            max_workers=6, thread_name_prefix=f"test-r4-shared-m{m_shared}"
+        ) as shared_pool:
+            def _run_blob(blob_i: int, _m: int = m_shared) -> None:
+                data_i = blobs[blob_i]
+                out_i = tmp_path / f"r4_multi_m{_m}_{blob_i}.tmp"
+
+                def _read_i(offset: int, length: int, _is_last: bool) -> bytes:
+                    idx = offset // chunk_sz
+                    if idx == 0:
+                        time.sleep(0.03 + 0.01 * blob_i)
+                    elif idx == 1:
+                        time.sleep(0.015)
+                    return data_i[offset : offset + length]
+
+                try:
+                    start_bar.wait()
+                    results[blob_i] = store_mod._hydrate_chunks_to_temp(
+                        out_i,
+                        len(data_i),
+                        chunk_bytes=chunk_sz,
+                        max_workers=_m,
+                        max_inflight_cap=_m,
+                        read_chunk=_read_i,
+                        chunk_pool=shared_pool,
+                        mem_sem=shared_sem,
+                        ready_budget=shared_budget,
+                    )
+                except BaseException as exc:
+                    with err_lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=_run_blob, args=(i,)) for i in range(n_blobs)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+                assert not t.is_alive(), (
+                    f"Deadlock detected in multi-blob shared-sem hydration (M={m_shared})!"
+                )
+        assert errors == []
+        assert results == expected_digests
+        for i, b in enumerate(blobs):
+            assert (tmp_path / f"r4_multi_m{m_shared}_{i}.tmp").read_bytes() == b
+        assert 0 < shared_sem.peak <= m_shared
+        assert shared_sem.in_use == 0
+        assert shared_budget.held == 0
+
+
+def test_fuse_single_stream_uses_full_chunk_read_without_cancel_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocker 3: cancel_event=None reads full chunk_bytes in one read; cancelable polls chunks."""
+    chunk_sz = 1 << 20  # 1 MiB
+    poll_sz = 64 << 10  # 64 KiB
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_STREAM_READ_CHUNK", poll_sz)
+
+    payload = _deterministic_bytes(512 << 10, seed=911)
+    expected = sha256_bytes(payload)
+    src = tmp_path / "src.bin"
+    src.write_bytes(payload)
+
+    read_sizes: list[int] = []
+    orig_open = Path.open
+
+    class _SpyReader:
+        def __init__(self, inner: object, cancel_on_first: threading.Event | None) -> None:
+            self._inner = inner
+            self._cancel_on_first = cancel_on_first
+
+        def read(self, n: int = -1) -> bytes:
+            read_sizes.append(n)
+            data: bytes = self._inner.read(n)  # type: ignore[attr-defined]
+            if self._cancel_on_first is not None and data:
+                self._cancel_on_first.set()
+            return data
+
+        def __enter__(self) -> _SpyReader:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.close()  # type: ignore[attr-defined]
+
+    cancel_trigger: list[threading.Event | None] = [None]
+
+    def _spy_open(self: Path, mode: str = "r", *a: object, **kw: object) -> object:
+        fh = orig_open(self, mode, *a, **kw)  # type: ignore[call-overload]
+        if self == src and mode == "rb":
+            return _SpyReader(fh, cancel_trigger[0])
+        return fh
+
+    monkeypatch.setattr(Path, "open", _spy_open)
+
+    # 1. Foreground (cancel_event=None): reads full len(payload) (<= chunk_bytes), NOT poll_sz!
+    out_fg = tmp_path / "fg.tmp"
+    assert store_mod._hydrate_backing_blob(src, out_fg, len(payload)) == expected
+    assert out_fg.read_bytes() == payload
+    assert read_sizes == [len(payload), len(payload)]  # 1 full read + 1 EOF read!
+
+    # 2. Cancelable background (cancel_event != None): reads poll_sz chunks and aborts promptly!
+    read_sizes.clear()
+    ev = threading.Event()
+    cancel_trigger[0] = ev
+    with pytest.raises(store_mod._HydrationCancelled):
+        store_mod._hydrate_backing_blob(
+            src, tmp_path / "bg_cancel.tmp", len(payload), cancel_event=ev
+        )
+    assert read_sizes == [poll_sz]
+
+
+def test_fuse_preserves_small_medium_large_scheduler_and_direct_gcs_bounds_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocker 4: FUSE keeps small/medium/large batching (zero 1-worker downgrade or 48 threads)."""
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 16)
+
+    backing = tmp_path / "backing_sched"
+    small_blobs = [_deterministic_bytes(1024 + i, seed=1000 + i) for i in range(4)]
+    medium_blobs = [_deterministic_bytes(chunk_sz * 2 + 13 + i, seed=1100 + i) for i in range(16)]
+    large_blobs = [_deterministic_bytes(chunk_sz * 16 + 7 + i, seed=1200 + i) for i in range(2)]
+
+    small_d = [_seed_backing_blob(backing, b) for b in small_blobs]
+    medium_d = [_seed_backing_blob(backing, b) for b in medium_blobs]
+    large_d = [_seed_backing_blob(backing, b) for b in large_blobs]
+    small_hex = {d.split(":", 1)[1] for d in small_d}
+    medium_hex = {d.split(":", 1)[1] for d in medium_d}
+    large_hex = {d.split(":", 1)[1] for d in large_d}
+
+    orig_hyd = store_mod._hydrate_backing_blob
+    rec_lock = threading.Lock()
+    order_events: list[str] = []
+    medium_workers_seen: list[int | None] = []
+    large_workers_seen: list[int | None] = []
+    active_medium = 0
+    peak_medium_outer = 0
+    peak_medium_total_workers = 0
+    active_large = 0
+    peak_large_outer = 0
+
+    def _spy_fuse_hyd(
+        bp: Path,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: store_mod._ReadyMemBudget | None = None,
+    ) -> str:
+        nonlocal active_medium, peak_medium_outer, peak_medium_total_workers
+        nonlocal active_large, peak_large_outer
+        is_med = bp.name in medium_hex
+        is_lg = bp.name in large_hex
+        with rec_lock:
+            if bp.name in small_hex:
+                order_events.append("small")
+            elif is_med:
+                order_events.append("medium")
+                medium_workers_seen.append(max_workers)
+                active_medium += 1
+                peak_medium_outer = max(peak_medium_outer, active_medium)
+                peak_medium_total_workers = max(
+                    peak_medium_total_workers, active_medium * (max_workers or 1)
+                )
+            elif is_lg:
+                order_events.append("large")
+                large_workers_seen.append(max_workers)
+                active_large += 1
+                peak_large_outer = max(peak_large_outer, active_large)
+        try:
+            if is_med:
+                time.sleep(0.01)
+            return orig_hyd(
+                bp,
+                tmp,
+                size,
+                max_workers=max_workers,
+                cancel_event=cancel_event,
+                mem_sem=mem_sem,
+                ready_budget=ready_budget,
+            )
+        finally:
+            with rec_lock:
+                if is_med:
+                    active_medium -= 1
+                elif is_lg:
+                    active_large -= 1
+
+    monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _spy_fuse_hyd)
+    all_d = [*large_d, *medium_d, *small_d]
+    hints = {
+        **{d: len(b) for d, b in zip(small_d, small_blobs, strict=True)},
+        **{d: len(b) for d, b in zip(medium_d, medium_blobs, strict=True)},
+        **{d: len(b) for d, b in zip(large_d, large_blobs, strict=True)},
+    }
+    with LocalStore(tmp_path / "cas_fuse_sched", backing_dir=backing) as st_fuse:
+        hb, hn = st_fuse.prefetch_blobs(all_d, size_hints=hints)
+        assert hn == len(all_d)
+        assert hb == sum(hints.values())
+
+    # 1. Exact small -> medium -> large phase ordering!
+    assert order_events[:4] == ["small"] * 4
+    assert order_events[4:20] == ["medium"] * 16
+    assert order_events[20:] == ["large"] * 2
+    # 2. Medium blobs keep per_w=4 (NEVER downgraded to 1!) and outer*per_w <= 16 (zero 48-thread)!
+    assert medium_workers_seen == [4] * 16
+    assert peak_medium_outer <= 4
+    assert peak_medium_total_workers <= 16
+    # 3. Large blobs run sequentially with full 16 workers!
+    assert large_workers_seen == [16, 16]
+    assert peak_large_outer == 1
+
+    # 4. Direct GCS backend uses interleaved small-blob priority with bounded outer pool!
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 4)
+    gcs_large = [_deterministic_bytes(chunk_sz * 2 + i, seed=1300 + i) for i in range(6)]
+    gcs_small = [_deterministic_bytes(512 + i, seed=1400 + i) for i in range(4)]
+    gcs_map: dict[str, bytes] = {sha256_bytes(b): b for b in [*gcs_large, *gcs_small]}
+    gcs_large_d = [sha256_bytes(b) for b in gcs_large]
+    gcs_small_d = [sha256_bytes(b) for b in gcs_small]
+    gcs_small_done = 0
+    gcs_all_small_done = threading.Event()
+    gcs_lock = threading.Lock()
+    gcs_active_outer = 0
+    gcs_peak_outer = 0
+    gcs_multi_workers: list[int | None] = []
+
+    class _FakeGcsBackend:
+        @property
+        def transport_label(self) -> str:
+            return "gcs-http"
+
+        def blob_size(
+            self, digest: str, *, cancel_event: threading.Event | None = None
+        ) -> int | None:
+            raw = gcs_map.get(digest)
+            return None if raw is None else len(raw)
+
+        def hydrate_blob_to_temp(
+            self,
+            digest: str,
+            tmp: Path,
+            size: int,
+            *,
+            max_workers: int | None = None,
+            cancel_event: threading.Event | None = None,
+            mem_sem: threading.BoundedSemaphore | None = None,
+            ready_budget: store_mod._ReadyMemBudget | None = None,
+        ) -> str:
+            nonlocal gcs_small_done, gcs_active_outer, gcs_peak_outer
+            is_lg = digest in gcs_large_d
+            with gcs_lock:
+                gcs_active_outer += 1
+                gcs_peak_outer = max(gcs_peak_outer, gcs_active_outer)
+                if is_lg:
+                    gcs_multi_workers.append(max_workers)
+            try:
+                if is_lg:
+                    assert gcs_all_small_done.wait(timeout=5.0), (
+                        "Direct GCS small blobs starved behind large blobs!"
+                    )
+                raw = gcs_map[digest]
+                tmp.write_bytes(raw)
+                if not is_lg:
+                    with gcs_lock:
+                        gcs_small_done += 1
+                        if gcs_small_done == len(gcs_small_d):
+                            gcs_all_small_done.set()
+                return digest
+            finally:
+                with gcs_lock:
+                    gcs_active_outer -= 1
+
+        def upload_blob_write_once(self, local_blob: Path, digest: str, size: int) -> bool:
+            return False
+
+        def close(self) -> None:
+            return None
+
+    with LocalStore(
+        tmp_path / "cas_gcs_sched",
+        backing_dir=backing,
+        backing_gcs=_FakeGcsBackend(),
+    ) as st_gcs:
+        gcs_all = [*gcs_large_d, *gcs_small_d]
+        gcs_hints = {d: len(gcs_map[d]) for d in gcs_all}
+        hb_g, hn_g = st_gcs.prefetch_blobs(gcs_all, size_hints=gcs_hints)
+        assert hn_g == len(gcs_all)
+        assert hb_g == sum(gcs_hints.values())
+    assert gcs_all_small_done.is_set()
+    assert gcs_peak_outer <= 4
+    assert gcs_multi_workers == [4] * len(gcs_large_d)
 

@@ -1401,7 +1401,8 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     assert not any(a.startswith(("--subnet", "--vpc-egress")) for a in net_only_create)
     net_only_update = net_only_spec.build_gcloud_args("update")
     assert "--network=default" in net_only_update
-    assert not any(a.startswith(("--subnet", "--vpc-egress")) for a in net_only_update)
+    assert "--vpc-egress=private-ranges-only" in net_only_update
+    assert not any(a.startswith("--subnet") for a in net_only_update)
     assert "--clear-network" not in net_only_update
 
     sub_only_spec = CloudRunJobSpec(
@@ -1409,7 +1410,8 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     )
     sub_only_update = sub_only_spec.build_gcloud_args("update")
     assert "--subnet=my-sub" in sub_only_update
-    assert not any(a.startswith(("--network", "--vpc-egress")) for a in sub_only_update)
+    assert "--vpc-egress=private-ranges-only" in sub_only_update
+    assert not any(a.startswith("--network") for a in sub_only_update)
     assert "--clear-network" not in sub_only_update
 
     net_all_egress_spec = CloudRunJobSpec(
@@ -1587,3 +1589,177 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     )
     with pytest.raises(ValueError, match="vpc_network must be a string"):
         load_platform_config(bad_toml)
+
+
+def test_direct_vpc_declarative_update_transitions_reset_egress_and_clear_stale_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker 2: Direct VPC updates reset egress & clear stale subnet/network declaratively."""
+    clear_reconcile_cache()
+    base_t, base_plat, base_lock = _make_platform_and_lock()
+
+    def _target_with_vpc(
+        vpc_network: str | None,
+        vpc_subnet: str | None,
+        vpc_egress: Any,
+    ) -> tuple[CloudRunTargetSpec, PlatformConfig]:
+        t = CloudRunTargetSpec(
+            name=base_t.name,
+            project=base_t.project,
+            region=base_t.region,
+            job=base_t.job,
+            bucket=base_t.bucket,
+            cas_prefix=base_t.cas_prefix,
+            weights_prefix=base_t.weights_prefix,
+            cpu=base_t.cpu,
+            gpu_type=base_t.gpu_type,
+            scratch_gb=base_t.scratch_gb,
+            vram_mb=base_t.vram_mb,
+            ram_mb=base_t.ram_mb,
+            cost_usd_per_hour=base_t.cost_usd_per_hour,
+            max_timeout_s=base_t.max_timeout_s,
+            vpc_network=vpc_network,
+            vpc_subnet=vpc_subnet,
+            vpc_egress=vpc_egress,
+        )
+        plat = PlatformConfig(
+            project_name=base_plat.project_name,
+            default_env=base_plat.default_env,
+            envs=base_plat.envs,
+            targets={t.name: t},
+        )
+        return t, plat
+
+    # 1. Transition `all-traffic` -> `None` with (network+subnet): single update explicitly
+    #    emits `--vpc-egress=private-ranges-only` (ZERO drift!) and NO extra `--clear-network`.
+    t_all, p_all = _target_with_vpc("default", "my-sub", "all-traffic")
+    t_def, p_def = _target_with_vpc("default", "my-sub", None)
+    spec_all = build_cloudrun_job_spec(t_all, p_all, base_lock)
+    spec_def = build_cloudrun_job_spec(t_def, p_def, base_lock)
+    assert spec_all.spec_hash != spec_def.spec_hash
+
+    live_payload: dict[str, Any] = {
+        "metadata": {"labels": {CLOUDRUN_SPEC_HASH_LABEL: spec_all.spec_hash}},
+        "spec": {
+            "template": {
+                "metadata": {
+                    "annotations": {
+                        "run.googleapis.com/network-interfaces": json.dumps(
+                            [{"network": "default", "subnetwork": "my-sub"}]
+                        ),
+                        "run.googleapis.com/vpc-access-egress": "all-traffic",
+                    }
+                }
+            }
+        },
+    }
+    recorded: list[list[str]] = []
+    fail_clear_once = [False]
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        recorded.append(cmd)
+        if cmd[1:4] == ["run", "jobs", "describe"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(live_payload), "")
+        if "--clear-network" in cmd and fail_clear_once[0]:
+            fail_clear_once[0] = False
+            return subprocess.CompletedProcess(cmd, 1, "", "transient clear error")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    tr = GcloudRunDeployTransport(gcloud_prefix=("gcloud",), uses_wsl=False)
+    res_egress = reconcile_cloudrun_job(
+        t_def, p_def, base_lock, transport=tr, use_cache=False
+    )
+    assert res_egress.action == "updated"
+    assert len(recorded) == 2  # describe + 1 update (no --clear-network needed)
+    upd1 = recorded[1]
+    assert "--network=default" in upd1
+    assert "--subnet=my-sub" in upd1
+    assert "--vpc-egress=private-ranges-only" in upd1
+    assert "--clear-network" not in upd1
+
+    # 2. Transition (network+subnet) -> (network-only): MUST run `--clear-network` first
+    #    (without stamping spec_hash), then `update` with `--network=default` & default egress!
+    recorded.clear()
+    t_net_only, p_net_only = _target_with_vpc("default", None, None)
+    spec_net_only = build_cloudrun_job_spec(t_net_only, p_net_only, base_lock)
+    res_net = reconcile_cloudrun_job(
+        t_net_only, p_net_only, base_lock, transport=tr, use_cache=False
+    )
+    assert res_net.action == "updated"
+    assert len(recorded) == 3  # describe + clear-network + update
+    clear_cmd, upd2 = recorded[1], recorded[2]
+    assert "--clear-network" in clear_cmd
+    assert not any(a.startswith("--labels=") for a in clear_cmd)
+    assert "--network=default" in upd2
+    assert "--vpc-egress=private-ranges-only" in upd2
+    assert not any(a.startswith("--subnet=") for a in upd2)
+    assert f"--labels={CLOUDRUN_SPEC_HASH_LABEL}={spec_net_only.spec_hash}" in upd2
+
+    # 3. Transition (network+subnet) -> (subnet-only) with Cloud Run v2 describe JSON:
+    #    MUST also run `--clear-network` first to drop the stale network!
+    recorded.clear()
+    live_payload = {
+        "labels": {CLOUDRUN_SPEC_HASH_LABEL: spec_all.spec_hash},
+        "template": {
+            "template": {
+                "vpcAccess": {
+                    "networkInterfaces": [{"network": "default", "subnetwork": "my-sub"}]
+                }
+            }
+        },
+    }
+    t_sub_only, p_sub_only = _target_with_vpc(None, "other-sub", None)
+    res_sub = reconcile_cloudrun_job(
+        t_sub_only, p_sub_only, base_lock, transport=tr, use_cache=False
+    )
+    assert res_sub.action == "updated"
+    assert len(recorded) == 3
+    assert "--clear-network" in recorded[1]
+    assert "--subnet=other-sub" in recorded[2]
+    assert "--vpc-egress=private-ranges-only" in recorded[2]
+    assert not any(a.startswith("--network=") for a in recorded[2])
+
+    # 4. Live job has NO VPC -> (network-only): single update (no redundant --clear-network)!
+    recorded.clear()
+    live_payload = {"metadata": {"labels": {CLOUDRUN_SPEC_HASH_LABEL: "0000000000000000"}}}
+    res_novpc = reconcile_cloudrun_job(
+        t_net_only, p_net_only, base_lock, transport=tr, use_cache=False
+    )
+    assert res_novpc.action == "updated"
+    assert len(recorded) == 2
+    assert "--network=default" in recorded[1]
+    assert "--vpc-egress=private-ranges-only" in recorded[1]
+    assert "--clear-network" not in recorded[1]
+
+    # 5. Failure during pre-update `--clear-network` fails loud & never runs Step 2!
+    recorded.clear()
+    live_payload = {
+        "metadata": {"labels": {CLOUDRUN_SPEC_HASH_LABEL: spec_all.spec_hash}},
+        "spec": {
+            "template": {
+                "metadata": {
+                    "annotations": {
+                        "run.googleapis.com/network-interfaces": json.dumps(
+                            [{"network": "default", "subnetwork": "my-sub"}]
+                        )
+                    }
+                }
+            }
+        },
+    }
+    fail_clear_once[0] = True
+    with pytest.raises(RuntimeError, match="clear-network failed"):
+        reconcile_cloudrun_job(
+            t_net_only, p_net_only, base_lock, transport=tr, use_cache=False
+        )
+    assert len(recorded) == 2  # describe + failed clear-network; Step 2 NEVER ran!
+
+    # 6. Direct upsert_job(exists=True) without prior describe conservatively clears first
+    #    for partial VPC specs so unknown stale fields can never survive.
+    recorded.clear()
+    fresh_tr = GcloudRunDeployTransport(gcloud_prefix=("gcloud",), uses_wsl=False)
+    fresh_tr.upsert_job(spec_net_only, exists=True)
+    assert len(recorded) == 2
+    assert "--clear-network" in recorded[0]
+    assert "--network=default" in recorded[1]

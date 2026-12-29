@@ -32,6 +32,7 @@ from .config import _validate_gcp_ident, _validate_gcs_prefix
 from .store import (
     _hydrate_chunks_to_temp,
     _HydrationCancelled,
+    _ReadyMemBudget,
     _replace_path_retry,
     _unlink_force,
 )
@@ -1011,12 +1012,17 @@ class GcsDirectBlobBackend:
                 )
             h = hashlib.sha256()
             got = 0
-            read_sz = min(max(size, 1), _DIRECT_STREAM_READ_CHUNK)
+            read_sz = min(
+                max(size, 1),
+                _DIRECT_UPLOAD_STREAM_CHUNK
+                if cancel_event is None
+                else _DIRECT_STREAM_READ_CHUNK,
+            )
             with tmp.open("wb") as wfh:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise _HydrationCancelled()
-                    chunk = resp.read1(read_sz)
+                    chunk = resp.read(read_sz) if cancel_event is None else resp.read1(read_sz)
                     if not chunk:
                         break
                     if cancel_event is not None and cancel_event.is_set():
@@ -1109,16 +1115,29 @@ class GcsDirectBlobBackend:
                     f"Backing CAS blob range Content-Length mismatch for {digest} "
                     f"({range_hdr}): expected {length}, got {cl_val}"
                 )
+            if cancel_event is None:
+                data = resp.read(length + 1)
+                if len(data) > length:
+                    raise IntegrityError(
+                        f"Oversize GCS range for {digest} ({range_hdr}): "
+                        f"expected {length} bytes, received > {length} bytes"
+                    )
+                if len(data) < length:
+                    raise _RetryableHttpError(
+                        f"Truncated GCS range for {digest} ({range_hdr}): "
+                        f"expected {length} bytes, got {len(data)}"
+                    )
+                return not resp.will_close, data
             chunks: list[bytes] = []
             got = 0
             limit = length + 1
             while got < limit:
-                if cancel_event is not None and cancel_event.is_set():
+                if cancel_event.is_set():
                     raise _HydrationCancelled()
                 part = resp.read1(min(_DIRECT_STREAM_READ_CHUNK, limit - got))
                 if not part:
                     break
-                if cancel_event is not None and cancel_event.is_set():
+                if cancel_event.is_set():
                     raise _HydrationCancelled()
                 chunks.append(part)
                 got += len(part)
@@ -1159,6 +1178,7 @@ class GcsDirectBlobBackend:
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
         mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: _ReadyMemBudget | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise _HydrationCancelled()
@@ -1183,6 +1203,7 @@ class GcsDirectBlobBackend:
                 chunk_pool=shared_pool,
                 cancel_event=cancel_event,
                 mem_sem=mem_sem,
+                ready_budget=ready_budget,
             )
 
     def _upload_file_slice(

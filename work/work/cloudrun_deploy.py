@@ -526,19 +526,42 @@ class CloudRunJobSpec:
         for vol in self.volumes:
             cmd.append(vol.add_volume_flag())
             cmd.append(vol.add_volume_mount_flag())
-        # Declarative Direct VPC contract: emit only explicitly configured flags (never empty
-        # `--network=` / `--subnet=`), and `--clear-network` on update when Direct VPC is omitted.
+        # Declarative Direct VPC contract: emit only explicitly configured `--network`/`--subnet`
+        # flags (never empty `--network=` / `--subnet=`), ALWAYS emit `--vpc-egress` on update
+        # (defaulting to `private-ranges-only`) so clearing `all-traffic` resets the live job,
+        # and emit `--clear-network` on update when Direct VPC is omitted completely.
         if self.vpc_network is not None or self.vpc_subnet is not None:
             if self.vpc_network is not None:
                 cmd.append(f"--network={self.vpc_network}")
             if self.vpc_subnet is not None:
                 cmd.append(f"--subnet={self.vpc_subnet}")
-            if self.vpc_egress is not None:
+            if action == "update":
+                cmd.append(f"--vpc-egress={self.vpc_egress or 'private-ranges-only'}")
+            elif self.vpc_egress is not None:
                 cmd.append(f"--vpc-egress={self.vpc_egress}")
         elif action == "update":
             cmd.append("--clear-network")
         cmd.append("--quiet")
         return cmd
+
+    def build_clear_network_args(
+        self, *, gcloud_prefix: Sequence[str] = ("gcloud",)
+    ) -> list[str]:
+        """Build a pre-update `--clear-network` command (without stamping `spec_hash`)."""
+        return [
+            *gcloud_prefix,
+            "beta",
+            "run",
+            "jobs",
+            "update",
+            self.job,
+            "--project",
+            self.project,
+            "--region",
+            self.region,
+            "--clear-network",
+            "--quiet",
+        ]
 
 
 def build_cloudrun_job_spec(
@@ -725,6 +748,63 @@ class CloudRunDeployTransport(Protocol):
     ) -> None: ...
 
 
+def _extract_live_vpc_fields(payload: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return `(has_network, has_subnet)` from a Cloud Run `jobs describe --format=json` payload."""
+    has_network = False
+    has_subnet = False
+
+    def _scan_interfaces(raw_list: Any) -> None:
+        nonlocal has_network, has_subnet
+        if not isinstance(raw_list, list):
+            return
+        for item in raw_list:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("network"):
+                has_network = True
+            if item.get("subnetwork") or item.get("subnet"):
+                has_subnet = True
+
+    # Knative v1 format returned by `gcloud run jobs describe --format=json`.
+    spec = payload.get("spec")
+    template = spec.get("template") if isinstance(spec, Mapping) else None
+    t_meta = template.get("metadata") if isinstance(template, Mapping) else None
+    annotations = t_meta.get("annotations") if isinstance(t_meta, Mapping) else None
+    if isinstance(annotations, Mapping):
+        raw_ni = annotations.get("run.googleapis.com/network-interfaces")
+        if isinstance(raw_ni, str) and raw_ni.strip():
+            _scan_interfaces(json.loads(raw_ni))
+        elif isinstance(raw_ni, list):
+            _scan_interfaces(raw_ni)
+
+    # Cloud Run Admin v2 format (`template.template.vpcAccess.networkInterfaces`).
+    v2_outer = payload.get("template")
+    v2_inner = v2_outer.get("template") if isinstance(v2_outer, Mapping) else None
+    vpc_access = v2_inner.get("vpcAccess") if isinstance(v2_inner, Mapping) else None
+    if isinstance(vpc_access, Mapping):
+        _scan_interfaces(vpc_access.get("networkInterfaces"))
+
+    return has_network, has_subnet
+
+
+def _needs_clear_network_before_update(
+    spec: CloudRunJobSpec, live_vpc: tuple[bool, bool] | None
+) -> bool:
+    """Return True iff updating `spec` requires `--clear-network` first to drop stale VPC fields."""
+    if spec.vpc_network is None and spec.vpc_subnet is None:
+        return False
+    if spec.vpc_network is not None and spec.vpc_subnet is not None:
+        return False
+    if live_vpc is None:
+        return True
+    live_has_network, live_has_subnet = live_vpc
+    if spec.vpc_subnet is None and live_has_subnet:
+        return True
+    if spec.vpc_network is None and live_has_network:
+        return True
+    return False
+
+
 class GcloudRunDeployTransport:
     """Direct `gcloud beta run jobs` + `gcloud storage buckets update` reconciler transport."""
 
@@ -738,6 +818,8 @@ class GcloudRunDeployTransport:
         self._uses_wsl: bool | None = (
             (False if gcloud_prefix is not None else None) if uses_wsl is None else uses_wsl
         )
+        self._vpc_lock = threading.Lock()
+        self._described_vpc: dict[_JobKey, tuple[bool, bool]] = {}
 
     def _cmd_base(self) -> tuple[tuple[str, ...], bool]:
         if self._prefix is None:
@@ -749,6 +831,7 @@ class GcloudRunDeployTransport:
 
     def describe_job_spec_hash(self, target: CloudRunTargetSpec) -> tuple[bool, str | None]:
         prefix, _ = self._cmd_base()
+        job_key: _JobKey = (target.project, target.region, target.job)
         proc = subprocess.run(
             [
                 *prefix,
@@ -770,23 +853,48 @@ class GcloudRunDeployTransport:
             if _is_run_job_not_found(
                 proc.stderr, project=target.project, region=target.region, job=target.job
             ):
+                with self._vpc_lock:
+                    self._described_vpc.pop(job_key, None)
                 return False, None
             raise RuntimeError(
                 f"gcloud run jobs describe failed ({proc.returncode}): {proc.stderr.strip()}"
             )
         payload = json.loads(proc.stdout) or {}
+        if isinstance(payload, Mapping):
+            live_vpc = _extract_live_vpc_fields(payload)
+            with self._vpc_lock:
+                self._described_vpc[job_key] = live_vpc
         labels = (payload.get("metadata") or {}).get("labels") or payload.get("labels") or {}
         raw_hash = labels.get(CLOUDRUN_SPEC_HASH_LABEL) if isinstance(labels, Mapping) else None
         return True, (str(raw_hash) if raw_hash else None)
 
     def upsert_job(self, spec: CloudRunJobSpec, *, exists: bool) -> None:
         prefix, _ = self._cmd_base()
+        job_key: _JobKey = (spec.project, spec.region, spec.job)
         action: Literal["create", "update"] = "update" if exists else "create"
+        if exists:
+            with self._vpc_lock:
+                live_vpc = self._described_vpc.get(job_key)
+            if _needs_clear_network_before_update(spec, live_vpc):
+                clear_cmd = spec.build_clear_network_args(gcloud_prefix=prefix)
+                clear_proc = subprocess.run(clear_cmd, capture_output=True, text=True, check=False)
+                if clear_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"gcloud beta run jobs update --clear-network failed "
+                        f"({clear_proc.returncode}): {clear_proc.stderr.strip()}"
+                    )
+                with self._vpc_lock:
+                    self._described_vpc[job_key] = (False, False)
         cmd = spec.build_gcloud_args(action, gcloud_prefix=prefix)
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"gcloud beta run jobs {action} failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        with self._vpc_lock:
+            self._described_vpc[job_key] = (
+                spec.vpc_network is not None,
+                spec.vpc_subnet is not None,
             )
 
     def apply_bucket_lifecycle(

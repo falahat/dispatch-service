@@ -2489,3 +2489,120 @@ def test_direct_gcs_close_drains_whole_blob_download_and_upload_and_cancels_http
             srv.on_drip_chunk_sent = None
         finally:
             backend_c.close()
+
+
+def test_direct_gcs_foreground_uses_full_read_and_cancelable_uses_read1_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocker 3: cancel_event=None uses fast full resp.read; cancelable uses resp.read1 polling."""
+    from work.store import _HydrationCancelled
+
+    chunk_sz = 128 * 1024
+    poll_sz = 16 * 1024
+    whole_read_sz = 4 << 20
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_STREAM_READ_CHUNK", poll_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_UPLOAD_STREAM_CHUNK", whole_read_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_WORKERS", 2)
+
+    with _MockGcsServer("demo-bucket") as srv:
+        cas_prefix = "staging/cas"
+        whole_data = _pattern_bytes(64 * 1024, seed=221)
+        whole_digest = srv.seed_blob(cas_prefix, whole_data)
+        range_data = _pattern_bytes(chunk_sz * 2 + 17, seed=222)
+        range_digest = srv.seed_blob(cas_prefix, range_data)
+
+        orig_read = http.client.HTTPResponse.read
+        orig_read1 = http.client.HTTPResponse.read1
+        spy_lock = threading.Lock()
+        read_calls: list[int | None] = []
+        read1_calls: list[int | None] = []
+
+        def _spy_read(self: http.client.HTTPResponse, amt: int | None = None) -> bytes:
+            with spy_lock:
+                read_calls.append(amt)
+            return orig_read(self, amt)
+
+        def _spy_read1(self: http.client.HTTPResponse, n: int = -1) -> bytes:
+            with spy_lock:
+                read1_calls.append(n)
+            return orig_read1(self, n)
+
+        monkeypatch.setattr(http.client.HTTPResponse, "read", _spy_read)
+        monkeypatch.setattr(http.client.HTTPResponse, "read1", _spy_read1)
+
+        backend = GcsDirectBlobBackend(
+            "demo-bucket",
+            cas_prefix,
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        )
+        try:
+            # Prime token so token HTTP read does not pollute download assertions.
+            backend._get_token(None)
+
+            # 1. Foreground whole-blob (cancel_event=None): uses resp.read(size), ZERO read1!
+            read_calls.clear()
+            read1_calls.clear()
+            out_whole = tmp_path / "fg_whole.tmp"
+            assert (
+                backend.hydrate_blob_to_temp(whole_digest, out_whole, len(whole_data))
+                == whole_digest
+            )
+            assert out_whole.read_bytes() == whole_data
+            assert read1_calls == []
+            assert len(whole_data) in read_calls
+
+            # 2. Foreground multi-chunk range (cancel_event=None): uses single resp.read(len + 1),
+            #    ZERO read1!
+            read_calls.clear()
+            read1_calls.clear()
+            out_range = tmp_path / "fg_range.tmp"
+            assert (
+                backend.hydrate_blob_to_temp(range_digest, out_range, len(range_data))
+                == range_digest
+            )
+            assert out_range.read_bytes() == range_data
+            assert read1_calls == []
+            assert all(n is not None for n in read_calls)
+            assert sorted(n for n in read_calls if n is not None) == [
+                18,
+                chunk_sz + 1,
+                chunk_sz + 1,
+            ]
+
+            # 3. Cancelable range (cancel_event != None): uses resp.read1(<= poll_sz) & aborts!
+            read_calls.clear()
+            read1_calls.clear()
+            cancel_ev = threading.Event()
+            out_cancel = tmp_path / "bg_range.tmp"
+            assert (
+                backend.hydrate_blob_to_temp(
+                    range_digest, out_cancel, len(range_data), cancel_event=cancel_ev
+                )
+                == range_digest
+            )
+            assert out_cancel.read_bytes() == range_data
+            assert read_calls == []
+            assert read1_calls and all(n is not None and n <= poll_sz for n in read1_calls)
+
+            # Mid-stream cancel on whole-blob with cancel_event still aborts promptly!
+            cancel_mid = threading.Event()
+            srv.drip_chunk_bytes = 2048
+            srv.drip_chunk_delay_s = 0.04
+            srv.on_drip_chunk_sent = lambda sent: cancel_mid.set() if sent >= 2048 else None
+            t0 = time.monotonic()
+            with pytest.raises(_HydrationCancelled):
+                backend.hydrate_blob_to_temp(
+                    whole_digest,
+                    tmp_path / "bg_whole_cancel.tmp",
+                    len(whole_data),
+                    cancel_event=cancel_mid,
+                )
+            assert (time.monotonic() - t0) < 1.0
+            srv.drip_chunk_bytes = 0
+            srv.drip_chunk_delay_s = 0.0
+            srv.on_drip_chunk_sent = None
+        finally:
+            backend.close()

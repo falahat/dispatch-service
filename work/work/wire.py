@@ -53,7 +53,6 @@ from .store import (
     LocalStore,
     _entry_target,
     _HydrationCancelled,
-    _validate_manifest,
     _write_atomic_bytes,
     format_transfer_rate,
     manifest_payload_stats,
@@ -957,20 +956,8 @@ class _SubgraphInputPrefetcher:
             return True
         if ref.kind != "manifest":
             return False
-        try:
-            raw = store.read_local_bytes_if_present(ref.digest)
-            if raw is None:
-                return False
-            entries = _validate_manifest(json.loads(raw.decode("utf-8")))
-        except (
-            IntegrityError,
-            UnicodeDecodeError,
-            json.JSONDecodeError,
-            ValueError,
-            OSError,
-        ):
-            return False
-        return any(str(e["address"]) in needed_digests for e in entries)
+        children = store.expand_local_manifest_digests(ref.digest, ignore_corrupt=True)
+        return children is not None and any(cd in needed_digests for cd in children)
 
     def on_hydrate_start(self, needed_digests: AbstractSet[str] | None = None) -> None:
         with self._cond:
@@ -1014,20 +1001,9 @@ class _SubgraphInputPrefetcher:
             manifest_children.get(ref.digest) if manifest_children is not None else None
         )
         if children is None:
-            try:
-                raw = store.read_local_bytes_if_present(ref.digest)
-                if raw is None:
-                    return False
-                entries = _validate_manifest(json.loads(raw.decode("utf-8")))
-            except (
-                IntegrityError,
-                UnicodeDecodeError,
-                json.JSONDecodeError,
-                ValueError,
-                OSError,
-            ):
+            children = store.expand_local_manifest_digests(ref.digest, ignore_corrupt=True)
+            if children is None:
                 return False
-            children = tuple(str(e["address"]) for e in entries)
             if manifest_children is not None:
                 manifest_children[ref.digest] = children
         return all(store.blob_path(cd).is_file() for cd in children)
@@ -1985,7 +1961,7 @@ def execute_run_spec(
                             prefetcher.advance_step(
                                 idx,
                                 all_inputs_local=not store.missing_ref_digests(
-                                    current_step_refs
+                                    current_step_refs, ignore_corrupt_manifests=True
                                 ),
                             )
 

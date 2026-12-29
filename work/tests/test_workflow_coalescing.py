@@ -2053,6 +2053,7 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
             max_workers: int | None = None,
             cancel_event: threading.Event | None = None,
             mem_sem: threading.BoundedSemaphore | None = None,
+            ready_budget: store_mod._ReadyMemBudget | None = None,
         ) -> str:
             nonlocal target_hyd_calls_1, target_cancel_seen_1
             if bp.name == t_hex:
@@ -2066,6 +2067,7 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
                         max_workers=max_workers,
                         cancel_event=cancel_event,
                         mem_sem=mem_sem,
+                        ready_budget=ready_budget,
                     )
                 except store_mod._HydrationCancelled:
                     with c_lock:
@@ -2078,6 +2080,7 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
                 max_workers=max_workers,
                 cancel_event=cancel_event,
                 mem_sem=mem_sem,
+                ready_budget=ready_budget,
             )
 
         def _gated_read_1(
@@ -2153,6 +2156,7 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
             max_workers: int | None = None,
             cancel_event: threading.Event | None = None,
             mem_sem: threading.BoundedSemaphore | None = None,
+            ready_budget: store_mod._ReadyMemBudget | None = None,
         ) -> str:
             nonlocal target_hyd_calls_2, target_cancel_seen_2
             if bp.name == t_hex:
@@ -2166,6 +2170,7 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
                         max_workers=max_workers,
                         cancel_event=cancel_event,
                         mem_sem=mem_sem,
+                        ready_budget=ready_budget,
                     )
                 except store_mod._HydrationCancelled:
                     with c_lock:
@@ -2178,6 +2183,7 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
                 max_workers=max_workers,
                 cancel_event=cancel_event,
                 mem_sem=mem_sem,
+                ready_budget=ready_budget,
             )
 
         def _gated_read_2(
@@ -2329,19 +2335,30 @@ def test_sha_corrupted_future_manifest_on_disk_never_aborts_earlier_stage(
         os.chmod(m_local, stat.S_IWRITE | stat.S_IREAD)
         m_local.write_bytes(b"CORRUPTED-SHA-ON-DISK!")
 
-        # 1. Default touch_refs fails loud with IntegrityError; ignore_corrupt_manifests skips it!
+        # 1. Canonical expand_local_manifest_digests: None if absent, raises loud by default,
+        #    and returns None on corrupt payloads ONLY when ignore_corrupt=True!
+        assert pre_st.expand_local_manifest_digests(a_ref.digest) is None
+        with pytest.raises(IntegrityError):
+            pre_st.expand_local_manifest_digests(bad_m_ref.digest)
+        assert pre_st.expand_local_manifest_digests(bad_m_ref.digest, ignore_corrupt=True) is None
+        # 2. Default touch_refs fails loud with IntegrityError; ignore_corrupt_manifests skips it!
         with pytest.raises(IntegrityError):
             pre_st.touch_refs([bad_m_ref], ignore_corrupt_manifests=False)
         pre_st.touch_refs([bad_m_ref], ignore_corrupt_manifests=True)
-        # 2. _ref_overlaps_digests returns False cleanly instead of crashing foreground thread!
+        # 3. _ref_overlaps_digests returns False cleanly instead of crashing foreground thread!
         assert (
             _SubgraphInputPrefetcher._ref_overlaps_digests(
                 pre_st, bad_m_ref, frozenset({a_ref.digest})
             )
             is False
         )
-        # 3. missing_ref_digests skips corrupt local manifest so earlier steps don't abort!
-        assert pre_st.missing_ref_digests([bad_m_ref]) == frozenset()
+        # 4. Default missing_ref_digests fails loud (matching touch_refs);
+        #    ignore_corrupt_manifests=True skips corrupt local manifest cleanly!
+        with pytest.raises(IntegrityError):
+            pre_st.missing_ref_digests([bad_m_ref])
+        assert (
+            pre_st.missing_ref_digests([bad_m_ref], ignore_corrupt_manifests=True) == frozenset()
+        )
 
     monkeypatch.setenv("WORK_MAX_LOCAL_CAS_GB", "0.01")
     sys.path.insert(0, str(app_src))

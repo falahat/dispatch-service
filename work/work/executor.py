@@ -1174,13 +1174,6 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             digest_only=digest_only,
         )
 
-    def _expand_local_manifest_digests(self, manifest_digest: str) -> set[str]:
-        raw = self.store.read_local_bytes_if_present(manifest_digest)
-        if raw is None:
-            return set()
-        entries = _validate_manifest(json.loads(raw.decode("utf-8")))
-        return {str(item["address"]) for item in entries}
-
     def set_keep_backed_refs(self, refs: Iterable[ArtifactRef]) -> None:
         """Protect typed `refs` (and local manifest children) from post-stage backed release."""
         with self._state_lock:
@@ -1196,7 +1189,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                 continue
             digests.add(addr)
             if desc.get("kind") == "manifest":
-                digests.update(self._expand_local_manifest_digests(addr))
+                if (children := self.store.expand_local_manifest_digests(addr)) is not None:
+                    digests.update(children)
         with self._state_lock:
             keep_refs = self._keep_backed_refs
         protected: set[str] = set()
@@ -1205,22 +1199,21 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             protected.add(ref.digest)
             if ref.kind == "manifest" and ref.digest not in seen_keep_manifests:
                 seen_keep_manifests.add(ref.digest)
-                try:
-                    protected.update(self._expand_local_manifest_digests(ref.digest))
-                except (
-                    IntegrityError,
-                    UnicodeDecodeError,
-                    json.JSONDecodeError,
-                    ValueError,
-                    OSError,
-                ):
-                    pass
+                if (
+                    children := self.store.expand_local_manifest_digests(
+                        ref.digest, ignore_corrupt=True
+                    )
+                ) is not None:
+                    protected.update(children)
         for _, h in extract_handles_with_paths(exclude_from):
             if h.ref is None:
                 continue
             protected.add(h.ref.digest)
             if h.ref.kind == "manifest":
-                protected.update(self._expand_local_manifest_digests(h.ref.digest))
+                if (
+                    children := self.store.expand_local_manifest_digests(h.ref.digest)
+                ) is not None:
+                    protected.update(children)
         return digests - protected
 
     def _has_output_entry(self, entry: Mapping[str, Any]) -> bool:

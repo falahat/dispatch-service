@@ -27,7 +27,12 @@ from pathlib import Path
 from typing import Any, BinaryIO, Self, TypeVar
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
-from .store import _hydrate_chunks_to_temp, _replace_path_retry, _unlink_force
+from .store import (
+    _hydrate_chunks_to_temp,
+    _HydrationCancelled,
+    _replace_path_retry,
+    _unlink_force,
+)
 from .types import CasMissError, IntegrityError, validate_digest
 
 __all__ = [
@@ -71,12 +76,13 @@ _CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+|\*)\Z")
 # Direct GCS transfer execution hints (zero semantic or cache-key effect).
 _DIRECT_DOWNLOAD_CHUNK_BYTES = 16 << 20
 _DIRECT_DOWNLOAD_WORKERS = 16
-_DIRECT_DOWNLOAD_MAX_INFLIGHT = 20
+_DIRECT_DOWNLOAD_MAX_INFLIGHT = 32
 _DIRECT_COMPOSE_MIN_BYTES = 64 << 20
-_DIRECT_COMPOSE_MAX_PARTS = 16
+_DIRECT_COMPOSE_MAX_PARTS = 32
 _DIRECT_UPLOAD_WORKERS = 16
 _DIRECT_UPLOAD_STREAM_CHUNK = 4 << 20
-_POOL_MAX_IDLE = 32
+_HTTP_BLOCKSIZE = 256 << 10
+_POOL_MAX_IDLE = 64
 _GCLOUD_TOKEN_TTL_S = 2700.0
 _GCLOUD_TOKEN_TIMEOUT_S = 30.0
 _MAX_404_BODY_BYTES = 4096
@@ -505,6 +511,46 @@ def _jittered_backoff_sleep(base_delay_s: float, attempt: int) -> None:
         time.sleep(base_delay_s * (2**attempt) * random.uniform(0.5, 1.0))
 
 
+def _configure_tcp_socket(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _TunedHTTPConnection(http.client.HTTPConnection):
+    """`HTTPConnection` with large send blocksize and `TCP_NODELAY`."""
+
+    def __init__(self, host: str, port: int | None = None, *, timeout: float | None = None) -> None:
+        super().__init__(host, port, timeout=timeout, blocksize=_HTTP_BLOCKSIZE)
+
+    def connect(self) -> None:
+        super().connect()
+        _configure_tcp_socket(self.sock)
+
+
+class _TunedHTTPSConnection(http.client.HTTPSConnection):
+    """`HTTPSConnection` with large send blocksize and `TCP_NODELAY`."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        timeout: float | None = None,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(
+            host, port, timeout=timeout, context=context, blocksize=_HTTP_BLOCKSIZE
+        )
+
+    def connect(self) -> None:
+        super().connect()
+        _configure_tcp_socket(self.sock)
+
+
 class _HttpConnPool:
     """Thread-safe keep-alive `http.client` connection pool with idle-TTL eviction."""
 
@@ -529,10 +575,10 @@ class _HttpConnPool:
 
     def _new_conn(self) -> http.client.HTTPConnection:
         if self.scheme == "https":
-            return http.client.HTTPSConnection(
+            return _TunedHTTPSConnection(
                 self.host, self.port, timeout=self._timeout_s, context=self._ssl_ctx
             )
-        return http.client.HTTPConnection(self.host, self.port, timeout=self._timeout_s)
+        return _TunedHTTPConnection(self.host, self.port, timeout=self._timeout_s)
 
     def acquire(self, *, fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
         """Return `(conn, reused)`, evicting idle sockets older than `idle_ttl_s`."""
@@ -695,6 +741,19 @@ class _StaleConnectionError(RuntimeError):
     """Internal signal for a pooled keep-alive socket closed by peer before response."""
 
 
+def _close_backend_resources(
+    pool: _HttpConnPool,
+    dl_pool_lock: threading.Lock,
+    dl_pool_holder: list[ThreadPoolExecutor | None],
+) -> None:
+    with dl_pool_lock:
+        dl_pool = dl_pool_holder[0]
+        dl_pool_holder[0] = None
+    if dl_pool is not None:
+        dl_pool.shutdown(wait=True)
+    pool.close()
+
+
 class GcsDirectBlobBackend:
     """Direct parallel HTTPS GCS blob hydration & composite upload backend."""
 
@@ -719,7 +778,16 @@ class GcsDirectBlobBackend:
         self._pool = _HttpConnPool(
             api_base_url, timeout_s=timeout_s, idle_ttl_s=idle_ttl_s, clock=clock
         )
-        self._pool_finalizer = weakref.finalize(self, self._pool.close)
+        self._dl_pool_lock = threading.Lock()
+        self._dl_pool_holder: list[ThreadPoolExecutor | None] = [None]
+        self._dl_pool_workers: int = max(1, _DIRECT_DOWNLOAD_WORKERS)
+        self._pool_finalizer = weakref.finalize(
+            self,
+            _close_backend_resources,
+            self._pool,
+            self._dl_pool_lock,
+            self._dl_pool_holder,
+        )
         self._retry_base_delay_s = max(0.0, float(retry_base_delay_s))
         self._upload_sem = threading.BoundedSemaphore(_DIRECT_UPLOAD_WORKERS)
         if token_provider is not None:
@@ -731,6 +799,16 @@ class GcsDirectBlobBackend:
                 retry_base_delay_s=self._retry_base_delay_s,
             )
             self._get_token = lambda stale: provider.get_token(stale_token=stale)
+
+    def _get_download_pool(self) -> ThreadPoolExecutor:
+        with self._dl_pool_lock:
+            pool = self._dl_pool_holder[0]
+            if pool is None:
+                pool = ThreadPoolExecutor(
+                    max_workers=self._dl_pool_workers, thread_name_prefix="work-gcs-dl"
+                )
+                self._dl_pool_holder[0] = pool
+            return pool
 
     def blob_object(self, digest: str) -> str:
         h = validate_digest(digest)
@@ -780,7 +858,17 @@ class GcsDirectBlobBackend:
             self._pool, self._get_token, self._retry_base_delay_s, f"stat {obj}", "GET", path, _handle
         )
 
-    def _download_whole_to_temp(self, obj: str, digest: str, tmp: Path, size: int) -> str:
+    def _download_whole_to_temp(
+        self,
+        obj: str,
+        digest: str,
+        tmp: Path,
+        size: int,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         q_obj = urllib.parse.quote(obj, safe="")
         path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?alt=media")
 
@@ -807,6 +895,8 @@ class GcsDirectBlobBackend:
             read_sz = min(max(size, 1), _DIRECT_UPLOAD_STREAM_CHUNK)
             with tmp.open("wb") as wfh:
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _HydrationCancelled()
                     chunk = resp.read(read_sz)
                     if not chunk:
                         break
@@ -832,8 +922,17 @@ class GcsDirectBlobBackend:
         return res
 
     def _download_range(
-        self, obj: str, digest: str, offset: int, length: int, *, total_size: int
+        self,
+        obj: str,
+        digest: str,
+        offset: int,
+        length: int,
+        *,
+        total_size: int,
+        cancel_event: threading.Event | None = None,
     ) -> bytes:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         q_obj = urllib.parse.quote(obj, safe="")
         path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?alt=media")
         end_byte = offset + length - 1
@@ -910,13 +1009,28 @@ class GcsDirectBlobBackend:
         return res
 
     def hydrate_blob_to_temp(
-        self, digest: str, tmp: Path, size: int, *, max_workers: int | None = None
+        self,
+        digest: str,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         obj = self.blob_object(digest)
         chunk_bytes = _DIRECT_DOWNLOAD_CHUNK_BYTES
         eff_max_workers = _DIRECT_DOWNLOAD_WORKERS if max_workers is None else max_workers
         if size <= chunk_bytes or eff_max_workers <= 1:
-            return self._download_whole_to_temp(obj, digest, tmp, size)
+            return self._download_whole_to_temp(
+                obj, digest, tmp, size, cancel_event=cancel_event
+            )
+        shared_pool = (
+            self._get_download_pool()
+            if eff_max_workers >= self._dl_pool_workers
+            else None
+        )
         return _hydrate_chunks_to_temp(
             tmp,
             size,
@@ -924,8 +1038,10 @@ class GcsDirectBlobBackend:
             max_workers=eff_max_workers,
             max_inflight_cap=_DIRECT_DOWNLOAD_MAX_INFLIGHT,
             read_chunk=lambda off, ln, _last: self._download_range(
-                obj, digest, off, ln, total_size=size
+                obj, digest, off, ln, total_size=size, cancel_event=cancel_event
             ),
+            chunk_pool=shared_pool,
+            cancel_event=cancel_event,
         )
 
     def _upload_file_slice(
@@ -950,11 +1066,16 @@ class GcsDirectBlobBackend:
             sem=self._upload_sem,
         )
 
-    def _compose_write_once(self, source_objects: list[str], dest_object: str) -> bool:
+    def _compose_objects(
+        self,
+        source_objects: Sequence[str],
+        dest_object: str,
+        *,
+        if_not_exists: bool,
+    ) -> bool:
         q_dest = urllib.parse.quote(dest_object, safe="")
-        path = self._api_path(
-            f"/storage/v1/b/{self._quoted_bucket}/o/{q_dest}/compose?ifGenerationMatch=0"
-        )
+        query = "?ifGenerationMatch=0" if if_not_exists else ""
+        path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_dest}/compose{query}")
         payload = json.dumps(
             {
                 "sourceObjects": [{"name": name} for name in source_objects],
@@ -964,7 +1085,7 @@ class GcsDirectBlobBackend:
         ).encode("utf-8")
 
         def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bool]:
-            if resp.status == 412:
+            if resp.status == 412 and if_not_exists:
                 if not resp.will_close:
                     resp.read()
                     return True, False
@@ -994,6 +1115,9 @@ class GcsDirectBlobBackend:
                 "Content-Length": str(len(payload)),
             },
         )
+
+    def _compose_write_once(self, source_objects: Sequence[str], dest_object: str) -> bool:
+        return self._compose_objects(source_objects, dest_object, if_not_exists=True)
 
     def _delete_object_best_effort(self, object_name: str) -> None:
         """Single-attempt best-effort DELETE (no backoff stalls during outages)."""
@@ -1042,17 +1166,14 @@ class GcsDirectBlobBackend:
                 )
             return False
 
-        n_parts = min(
-            _DIRECT_COMPOSE_MAX_PARTS,
-            max(2, (size + compose_min - 1) // compose_min),
-        )
+        n_parts = max(2, (size + compose_min - 1) // compose_min)
         base, rem = divmod(size, n_parts)
         nonce = uuid.uuid4().hex
         parts: list[tuple[int, int, str]] = []
         offset = 0
         for idx in range(n_parts):
             part_len = base + (1 if idx < rem else 0)
-            parts.append((offset, part_len, f"{self.cas_prefix}/tmp_compose/{nonce}/p{idx:02d}"))
+            parts.append((offset, part_len, f"{self.cas_prefix}/tmp_compose/{nonce}/p{idx:04d}"))
             offset += part_len
 
         part_names = [name for _, _, name in parts]
@@ -1082,7 +1203,42 @@ class GcsDirectBlobBackend:
                     for pending in futs:
                         pending.cancel()
                     raise
-            created = self._compose_write_once(part_names, dest_obj)
+            max_compose = max(2, _DIRECT_COMPOSE_MAX_PARTS)
+            current_objs: list[str] = part_names
+            level = 0
+            while len(current_objs) > max_compose:
+                batches = [
+                    current_objs[i : i + max_compose]
+                    for i in range(0, len(current_objs), max_compose)
+                ]
+
+                def _compose_level_batch(
+                    b_idx: int, batch: list[str], _lvl: int = level
+                ) -> str:
+                    if len(batch) == 1:
+                        return batch[0]
+                    inter = f"{self.cas_prefix}/tmp_compose/{nonce}/c{_lvl}_{b_idx:03d}"
+                    with started_lock:
+                        started_parts.append(inter)
+                    self._compose_objects(batch, inter, if_not_exists=False)
+                    return inter
+
+                with ThreadPoolExecutor(
+                    max_workers=min(len(batches), _DIRECT_UPLOAD_WORKERS),
+                    thread_name_prefix="work-gcs-cmp",
+                ) as cmp_pool:
+                    cmp_futs: list[Future[str]] = [
+                        cmp_pool.submit(_compose_level_batch, b_idx, batch)
+                        for b_idx, batch in enumerate(batches)
+                    ]
+                    try:
+                        current_objs = [cmp_fut.result() for cmp_fut in cmp_futs]
+                    except BaseException:
+                        for pending_cmp in cmp_futs:
+                            pending_cmp.cancel()
+                        raise
+                level += 1
+            created = self._compose_write_once(current_objs, dest_obj)
             if not created:
                 self._verify_existing_size_on_precond(digest, size)
             return created

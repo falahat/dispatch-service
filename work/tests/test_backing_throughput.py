@@ -804,3 +804,90 @@ def test_r1_verified_local_rejects_group_and_other_write_bits(
             assert ref.digest not in st._verified_local
             monkeypatch.undo()
 
+
+def test_prefetch_non_evicting_touch_digests_and_cancel_coalescing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backing = tmp_path / "backing_ne"
+    b1 = _deterministic_bytes(4096, seed=1)
+    b2 = _deterministic_bytes(4096, seed=2)
+    b3 = _deterministic_bytes(4096, seed=3)
+    d1 = _seed_backing_blob(backing, b1)
+    d2 = _seed_backing_blob(backing, b2)
+    d3 = _seed_backing_blob(backing, b3)
+
+    # 1. non_evicting=True fits only prefix within free headroom, NEVER evicts live blobs!
+    with LocalStore(
+        tmp_path / "cas_ne", backing_dir=backing, max_local_bytes=9000
+    ) as st:
+        assert st.get_bytes(d1) == b1  # 4096 bytes used -> 4904 bytes free headroom
+        hb, hn = st.prefetch_blobs(
+            [d2, d3], size_hints={d2: len(b2), d3: len(b3)}, non_evicting=True
+        )
+        assert (hb, hn) == (len(b2), 1)
+        assert st.blob_path(d1).is_file()  # Live blob untouched!
+        assert st.blob_path(d2).is_file()  # Fitting blob prefetched!
+        assert not st.blob_path(d3).exists()  # Overflow blob skipped cleanly (zero ENOSPC)!
+
+        # 2. touch_digests refreshes LRU order so dead d1 is evicted BEFORE live d2!
+        # Read d1 again so d1 becomes newer than d2, then touch_digests([d2]) to protect d2.
+        assert st.get_bytes(d1) == b1
+        st.touch_digests([d2])
+        assert st.get_bytes(d3) == b3  # Forces 1 eviction -> MUST evict d1, NOT protected d2!
+        assert not st.blob_path(d1).exists()
+        assert st.blob_path(d2).is_file()
+        assert st.blob_path(d3).is_file()
+
+    # 3. Cancelled background hydration yields cleanly to a coalesced foreground reader!
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 2)
+    big_data = _deterministic_bytes(chunk_sz * 4 + 99, seed=77)
+    big_d = _seed_backing_blob(backing, big_data)
+    orig_read = store_mod._read_file_chunk
+    cancel_ev = threading.Event()
+    first_chunk_entered = threading.Event()
+    fg_waiting = threading.Event()
+
+    def _gated_read(
+        path: Path, offset: int, length: int, *, check_eof: bool = False
+    ) -> bytes:
+        if offset == 0 and not first_chunk_entered.is_set():
+            first_chunk_entered.set()
+            assert fg_waiting.wait(timeout=5.0)
+            cancel_ev.set()
+        return orig_read(path, offset, length, check_eof=check_eof)
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _gated_read)
+    with LocalStore(tmp_path / "cas_cancel", backing_dir=backing) as st_c:
+        bg_res: list[tuple[int, int]] = []
+        fg_res: list[bytes] = []
+
+        def _bg() -> None:
+            bg_res.append(
+                st_c.prefetch_blobs(
+                    [big_d], size_hints={big_d: len(big_data)}, cancel_event=cancel_ev
+                )
+            )
+
+        def _fg() -> None:
+            assert first_chunk_entered.wait(timeout=5.0)
+            # Small sleep ensures _fg enters _in_flight_hydrations wait before cancel fires.
+            def _notify_soon() -> None:
+                time.sleep(0.05)
+                fg_waiting.set()
+
+            threading.Thread(target=_notify_soon, daemon=True).start()
+            fg_res.append(st_c.get_bytes(big_d))
+
+        t_bg = threading.Thread(target=_bg)
+        t_fg = threading.Thread(target=_fg)
+        t_bg.start()
+        t_fg.start()
+        t_bg.join(timeout=10.0)
+        t_fg.join(timeout=10.0)
+        assert not t_bg.is_alive() and not t_fg.is_alive()
+        assert fg_res == [big_data]
+        assert not list(st_c.blobs_dir.glob(".hyd.*"))
+
+

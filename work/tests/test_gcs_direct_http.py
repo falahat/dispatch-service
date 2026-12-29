@@ -1981,3 +1981,154 @@ def test_gcs_cas_client_parallel_manifest_upload_and_integrity(tmp_path: Path) -
                     cas.upload_from_local_store(bad_m_ref, st, max_workers=4)
                 assert not cas.has_blob(bad_digest)
                 assert not cas.has_blob(bad_m_ref.digest)
+
+
+def test_hierarchical_multi_level_compose_and_gc_on_success_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    part_sz = 32 * 1024
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_COMPOSE_MIN_BYTES", part_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_COMPOSE_MAX_PARTS", 4)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_UPLOAD_WORKERS", 4)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_UPLOAD_STREAM_CHUNK", 16 * 1024)
+
+    with _MockGcsServer("demo-bucket") as srv:
+        backend = GcsDirectBlobBackend(
+            "demo-bucket",
+            "staging/cas",
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        )
+        try:
+            # 1. 2-level compose: 11 parts -> 3 intermediates ([4, 4, 3]) -> 1 final compose = 4!
+            data = _pattern_bytes(part_sz * 10 + 137, seed=101)
+            digest = sha256_bytes(data)
+            src = tmp_path / "tree2.bin"
+            src.write_bytes(data)
+            assert backend.upload_blob_write_once(src, digest, len(data)) is True
+            assert srv.objects[backend.blob_object(digest)] == data
+            assert srv.compose_requests == 4
+            assert srv.delete_requests == 11 + 3
+            assert not any("/tmp_compose/" in k for k in srv.objects)
+
+            # 2. 3-level compose (max_parts=2, 5 parts -> [2,2,1] -> [2,1] -> final [2])!
+            monkeypatch.setattr(gcs_http_mod, "_DIRECT_COMPOSE_MAX_PARTS", 2)
+            data3 = _pattern_bytes(part_sz * 4 + 55, seed=202)
+            digest3 = sha256_bytes(data3)
+            src3 = tmp_path / "tree3.bin"
+            src3.write_bytes(data3)
+            cmp_before = srv.compose_requests
+            del_before = srv.delete_requests
+            assert backend.upload_blob_write_once(src3, digest3, len(data3)) is True
+            assert srv.objects[backend.blob_object(digest3)] == data3
+            # Level 0: 2 intermediates (+1 carry), Level 1: 1 intermediate (+1 carry), Final: 1 = 4!
+            assert srv.compose_requests - cmp_before == 4
+            assert srv.delete_requests - del_before == 5 + 3
+            assert not any("/tmp_compose/" in k for k in srv.objects)
+
+            # 3. Failure on compose cleans up all started leaves + intermediates cleanly!
+            monkeypatch.setattr(gcs_http_mod, "_DIRECT_COMPOSE_MAX_PARTS", 4)
+            srv.fail_compose_always = True
+            data_f = _pattern_bytes(part_sz * 5 + 11, seed=303)
+            digest_f = sha256_bytes(data_f)
+            src_f = tmp_path / "tree_fail.bin"
+            src_f.write_bytes(data_f)
+            with pytest.raises(RuntimeError, match="GCS compose"):
+                backend.upload_blob_write_once(src_f, digest_f, len(data_f))
+            assert not any("/tmp_compose/" in k for k in srv.objects)
+            assert backend.blob_object(digest_f) not in srv.objects
+            srv.fail_compose_always = False
+        finally:
+            backend.close()
+
+
+def test_prefetch_refs_skips_pre_stat_and_overlaps_multi_blob_shared_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from work import ArtifactRef
+
+    chunk_sz = 32 * 1024
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_WORKERS", 6)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_MAX_INFLIGHT", 12)
+    from work import store as store_mod
+
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 6)
+
+    with _MockGcsServer("demo-bucket") as srv:
+        cas_prefix = "staging/cas"
+        blobs = [_pattern_bytes(chunk_sz * 4 + 77, seed=10 + i) for i in range(3)]
+        digests = [srv.seed_blob(cas_prefix, b) for b in blobs]
+        manifest_obj = {
+            "kind": "manifest/v0",
+            "entries": [
+                {"path": f"vid_{i}.mp4", "address": digests[i], "size": len(blobs[i])}
+                for i in range(3)
+            ],
+        }
+        m_bytes = json.dumps(manifest_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        m_digest = srv.seed_blob(cas_prefix, m_bytes)
+        m_ref = ArtifactRef(
+            m_digest,
+            len(m_bytes),
+            "manifest",
+            "application/vnd.dispatch.manifest+json",
+            payload_bytes=sum(len(b) for b in blobs),
+            file_count=3,
+        )
+
+        # Prove >= 2 distinct large blobs overlap concurrently via the shared download pool!
+        active_offsets: list[int] = []
+        overlap_bar = threading.Barrier(2, timeout=5.0)
+        overlap_hit = [False]
+        ov_lock = threading.Lock()
+
+        def _on_range(start: int) -> None:
+            if start != 0:
+                return
+            with ov_lock:
+                active_offsets.append(start)
+                do_wait = not overlap_hit[0] and len(active_offsets) <= 2
+            if do_wait:
+                try:
+                    overlap_bar.wait()
+                    with ov_lock:
+                        overlap_hit[0] = True
+                except threading.BrokenBarrierError:
+                    pass
+
+        srv.on_range_start = _on_range
+        backend = GcsDirectBlobBackend(
+            "demo-bucket",
+            cas_prefix,
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        )
+        backing_dir = tmp_path / "empty_backing"
+        backing_dir.mkdir()
+        with LocalStore(
+            tmp_path / "cas_multi", backing_dir=backing_dir, backing_gcs=backend
+        ) as st:
+            hyd_b, hyd_n = st.prefetch_refs([m_ref])
+            assert hyd_n == 4
+            assert hyd_b == len(m_bytes) + sum(len(b) for b in blobs)
+            # ZERO pre-flight stat requests because sizes came from ArtifactRef + manifest!
+            assert srv.stat_requests == 0
+            assert overlap_hit[0], "Multi-blob large hydration did not overlap concurrently"
+            assert backend._dl_pool_holder[0] is not None
+            for d, b in zip(digests, blobs, strict=True):
+                assert st.blob_path(d).read_bytes() == b
+
+            # Hinted missing blob is skipped gracefully by prefetch_refs and still raises on demand.
+            ghost_d = "sha256:" + "f" * 64
+            ghost_ref = ArtifactRef(ghost_d, 128, "blob")
+            assert st.prefetch_refs([ghost_ref]) == (0, 0)
+            with pytest.raises(CasMissError):
+                st.get_bytes(ghost_d)
+        # Closing LocalStore deterministically closed BOTH HTTP pool and shared download pool!
+        assert backend._pool._closed is True
+        assert backend._dl_pool_holder[0] is None
+

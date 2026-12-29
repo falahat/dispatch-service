@@ -7,7 +7,6 @@ import importlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import uuid
@@ -17,6 +16,12 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
+from .gcs_http import (
+    _validate_list_args as _validate_list_args,
+)
+from .gcs_http import (
+    resolve_gcloud_command as resolve_gcloud_command,
+)
 from .hashing import canonical_json, sha256_bytes, sha256_file
 from .io import check_manifest_relpath, walk_regular_files
 from .store import (
@@ -58,23 +63,6 @@ def _win_to_wsl_path(path: Path | str) -> str:
     drive = m.group("drive").lower()
     rest = m.group("rest").replace("\\", "/").lstrip("/")
     return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
-
-
-def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
-    """Return `(command_prefix, uses_wsl)` for `gcloud`, supporting Windows WSL fallback."""
-    if (native := shutil.which("gcloud")) is not None:
-        return (native,), False
-    if os.name == "nt" and (wsl := shutil.which("wsl")) is not None:
-        for cand in ("/snap/bin/gcloud", "/usr/bin/gcloud"):
-            if subprocess.run([wsl, "-e", "test", "-x", cand], capture_output=True).returncode == 0:
-                return (wsl, "-e", cand), True
-        probe = subprocess.run([wsl, "-e", "which", "gcloud"], capture_output=True, text=True)
-        if probe.returncode == 0 and (found := probe.stdout.strip()).startswith("/"):
-            return (wsl, "-e", found), True
-    raise FileNotFoundError(
-        "gcloud CLI not found on PATH (and no WSL gcloud found on Windows). "
-        "Install Google Cloud SDK or google-cloud-storage."
-    )
 
 
 _GS_URI_RE = re.compile(r"gs://\S+", re.IGNORECASE)
@@ -197,25 +185,6 @@ class GoogleCloudStorageTransport:
     def list_objects(self, bucket: str, prefix: str) -> list[str]:
         norm = _validate_list_args(bucket, prefix)
         return sorted(str(blob.name) for blob in self._client.list_blobs(bucket, prefix=norm))
-
-
-def _validate_list_args(bucket: str, prefix: str) -> str:
-    """Validate GCS bucket and list prefix (reject '/', glob metacharacters, and control chars)."""
-    if (
-        not isinstance(bucket, str)
-        or not bucket
-        or "/" in bucket
-        or any(ch in "*?[]" or ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in bucket)
-    ):
-        raise ValueError(f"Invalid GCS bucket: {bucket!r}")
-    if not isinstance(prefix, str):
-        raise ValueError(f"Invalid GCS prefix: {prefix!r}")
-    norm = prefix.lstrip("/")
-    if ".." in norm.split("/") or any(
-        ch in "*?[]" or ord(ch) < 32 or ord(ch) == 127 for ch in norm
-    ):
-        raise ValueError(f"Invalid GCS prefix: {prefix!r}")
-    return norm
 
 
 class GcloudCliTransport:

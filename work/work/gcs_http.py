@@ -10,8 +10,10 @@ import os
 import queue
 import random
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -20,7 +22,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
 from .store import _hydrate_chunks_to_temp
@@ -30,6 +32,8 @@ __all__ = [
     "GcsDirectBlobBackend",
     "backing_gcs_from_env",
 ]
+
+_T = TypeVar("_T")
 
 _DEFAULT_API_BASE_URL = "https://storage.googleapis.com"
 _DEFAULT_METADATA_TOKEN_URL = (
@@ -70,6 +74,285 @@ _DIRECT_COMPOSE_MAX_PARTS = 16
 _DIRECT_UPLOAD_WORKERS = 16
 _DIRECT_UPLOAD_STREAM_CHUNK = 4 << 20
 _POOL_MAX_IDLE = 32
+
+
+def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
+    """Return `(command_prefix, uses_wsl)` for `gcloud`, supporting Windows WSL lookup."""
+    if (native := shutil.which("gcloud")) is not None:
+        return (native,), False
+    if os.name == "nt" and (wsl := shutil.which("wsl")) is not None:
+        for cand in ("/snap/bin/gcloud", "/usr/bin/gcloud"):
+            if subprocess.run([wsl, "-e", "test", "-x", cand], capture_output=True).returncode == 0:
+                return (wsl, "-e", cand), True
+        probe = subprocess.run([wsl, "-e", "which", "gcloud"], capture_output=True, text=True)
+        if probe.returncode == 0 and (found := probe.stdout.strip()).startswith("/"):
+            return (wsl, "-e", found), True
+    raise FileNotFoundError(
+        "gcloud CLI not found on PATH (and no WSL gcloud found on Windows). "
+        "Install Google Cloud SDK or google-cloud-storage."
+    )
+
+
+def _validate_list_args(bucket: str, prefix: str) -> str:
+    """Validate GCS bucket and list prefix (reject '/', glob metacharacters, and control chars)."""
+    if (
+        not isinstance(bucket, str)
+        or not bucket
+        or "/" in bucket
+        or any(ch in "*?[]" or ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in bucket)
+    ):
+        raise ValueError(f"Invalid GCS bucket: {bucket!r}")
+    if not isinstance(prefix, str):
+        raise ValueError(f"Invalid GCS prefix: {prefix!r}")
+    norm = prefix.lstrip("/")
+    if ".." in norm.split("/") or any(
+        ch in "*?[]" or ord(ch) < 32 or ord(ch) == 127 for ch in norm
+    ):
+        raise ValueError(f"Invalid GCS prefix: {prefix!r}")
+    return norm
+
+
+def _parse_content_length(cl_hdr: str | None, label: str) -> int | None:
+    if cl_hdr is None:
+        return None
+    try:
+        cl_val = int(cl_hdr.strip())
+    except ValueError as exc:
+        raise IntegrityError(f"Malformed Content-Length for {label}: {cl_hdr!r}") from exc
+    if cl_val < 0:
+        raise IntegrityError(f"Negative Content-Length for {label}: {cl_val}")
+    return cl_val
+
+
+def _run_http_with_retry(
+    op_label: str,
+    get_token: Callable[[str | None], str],
+    retry_base_delay_s: float,
+    fn: Callable[[bool, str], tuple[bool, _T]],
+) -> _T:
+    """Execute `fn(fresh, token) -> (done, result)` with free stale retry & 401 coalescing."""
+    stale_token: str | None = None
+    auth_refreshed = False
+    transient_attempt = 0
+    force_fresh = False
+    while True:
+        token = get_token(stale_token)
+        stale_token = None
+        use_fresh = force_fresh or transient_attempt > 0
+        force_fresh = False
+        try:
+            done, result = fn(use_fresh, token)
+            if done:
+                return result
+            if auth_refreshed:
+                raise RuntimeError(f"GCS {op_label} failed with HTTP 401 after token refresh")
+            auth_refreshed = True
+            stale_token = token
+            force_fresh = True
+        except _StaleConnectionError:
+            force_fresh = True
+        except (_RetryableHttpError, *_TRANSIENT_IO_ERRORS) as exc:
+            if transient_attempt >= _MAX_RETRIES - 1:
+                raise RuntimeError(
+                    f"GCS {op_label} failed after {_MAX_RETRIES} attempts: {exc}"
+                ) from exc
+            _jittered_backoff_sleep(retry_base_delay_s, transient_attempt)
+            transient_attempt += 1
+
+
+def _http_request_with_retry(
+    pool: _HttpConnPool,
+    get_token: Callable[[str | None], str],
+    retry_base_delay_s: float,
+    op_label: str,
+    method: str,
+    path: str,
+    on_response: Callable[[http.client.HTTPResponse], tuple[bool, _T]],
+    *,
+    body: bytes | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+) -> _T:
+    """Run an HTTP request with pooling, stale-socket retry, 401 refresh, and 429/5xx backoff."""
+
+    def _once(fresh: bool, token: str) -> tuple[bool, _T]:
+        conn, reused = pool.acquire(fresh=fresh)
+        reusable = False
+        try:
+            hdrs = {"Authorization": f"Bearer {token}"}
+            if extra_headers:
+                hdrs.update(extra_headers)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+            except _STALE_REUSE_ERRORS as exc:
+                if reused:
+                    raise _StaleConnectionError(str(exc)) from exc
+                raise
+            if resp.status == 401:
+                return False, None  # type: ignore[return-value]
+            if resp.status in _RETRY_STATUSES:
+                snippet = resp.read(256)
+                raise _RetryableHttpError(f"HTTP {resp.status}: {snippet!r}")
+            reusable, val = on_response(resp)
+            return True, val
+        finally:
+            pool.release(conn, reusable=reusable)
+
+    return _run_http_with_retry(op_label, get_token, retry_base_delay_s, _once)
+
+
+def _stream_request_http(
+    conn: http.client.HTTPConnection,
+    reused: bool,
+    method: str,
+    path: str,
+    token: str,
+    *,
+    data: bytes | None = None,
+    fh: BinaryIO | None = None,
+    src_label: Path | None = None,
+    offset: int = 0,
+    total_len: int = 0,
+    extra_headers: Mapping[str, str] | None = None,
+    allow_post_send_stale_retry: bool = True,
+) -> tuple[http.client.HTTPResponse, bool]:
+    """Send headers + streamed body and read HTTP response, returning `(resp, send_aborted)`."""
+    try:
+        conn.putrequest(method, path)
+        conn.putheader("Authorization", f"Bearer {token}")
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(total_len))
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                conn.putheader(hk, hv)
+        conn.endheaders()
+    except _STALE_REUSE_ERRORS as exc:
+        if reused:
+            raise _StaleConnectionError(str(exc)) from exc
+        raise
+    send_aborted = False
+    if data is not None:
+        if data:
+            try:
+                conn.send(data)
+            except (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                ssl.SSLEOFError,
+            ):
+                send_aborted = True
+    elif fh is not None:
+        rem = total_len
+        while rem > 0:
+            buf = fh.read(min(_DIRECT_UPLOAD_STREAM_CHUNK, rem))
+            if not buf:
+                raise IntegrityError(
+                    f"Unexpected local EOF reading {src_label} at offset "
+                    f"{offset + (total_len - rem)}"
+                )
+            try:
+                conn.send(buf)
+            except (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                ssl.SSLEOFError,
+            ):
+                send_aborted = True
+                break
+            rem -= len(buf)
+    try:
+        resp = conn.getresponse()
+    except _STALE_REUSE_ERRORS as exc:
+        if reused and allow_post_send_stale_retry:
+            raise _StaleConnectionError(str(exc)) from exc
+        raise
+    return resp, send_aborted
+
+
+def _upload_media_http(
+    pool: _HttpConnPool,
+    get_token: Callable[[str | None], str],
+    retry_base_delay_s: float,
+    bucket: str,
+    object_name: str,
+    *,
+    data: bytes | None = None,
+    src: Path | None = None,
+    offset: int = 0,
+    length: int = 0,
+    if_not_exists: bool = False,
+    extra_headers: Mapping[str, str] | None = None,
+    sem: threading.BoundedSemaphore | None = None,
+) -> bool:
+    """Upload bytes or a file slice via GCS JSON media upload with keep-alive + retry."""
+    q_bucket = urllib.parse.quote(bucket, safe="")
+    q_name = urllib.parse.quote(object_name, safe="")
+    query = f"uploadType=media&name={q_name}"
+    if if_not_exists:
+        query += "&ifGenerationMatch=0"
+    path = f"{pool.base_path}/upload/storage/v1/b/{q_bucket}/o?{query}"
+    total_len = len(data) if data is not None else length
+
+    def _once(fresh: bool, token: str) -> tuple[bool, bool]:
+        file_cm: Any = (
+            src.open("rb")
+            if (data is None and src is not None and total_len > 0)
+            else nullcontext(None)
+        )
+        with file_cm as fh_raw:
+            fh: BinaryIO | None = fh_raw
+            if fh is not None:
+                fh.seek(offset)
+            conn, reused = pool.acquire(fresh=fresh)
+            reusable = False
+            try:
+                resp, send_aborted = _stream_request_http(
+                    conn,
+                    reused,
+                    "POST",
+                    path,
+                    token,
+                    data=data,
+                    fh=fh,
+                    src_label=src,
+                    offset=offset,
+                    total_len=total_len,
+                    extra_headers=extra_headers,
+                )
+                if resp.status == 401:
+                    return False, False
+                if resp.status == 412 and if_not_exists:
+                    if not send_aborted and not resp.will_close:
+                        resp.read()
+                        reusable = True
+                    return True, False
+                if resp.status in _RETRY_STATUSES:
+                    body = resp.read(256)
+                    raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
+                if resp.status not in (200, 201):
+                    body = resp.read(256)
+                    raise RuntimeError(
+                        f"GCS upload {object_name} failed (HTTP {resp.status}): "
+                        f"{body.decode('utf-8', errors='replace')}"
+                    )
+                if send_aborted:
+                    raise _RetryableHttpError(
+                        f"GCS upload {object_name} returned HTTP {resp.status} after aborted send"
+                    )
+                if not resp.will_close:
+                    resp.read()
+                    reusable = True
+                return True, True
+            finally:
+                pool.release(conn, reusable=reusable)
+
+    guard: Any = sem if sem is not None else nullcontext()
+    with guard:
+        return _run_http_with_retry(
+            f"upload {object_name}", get_token, retry_base_delay_s, _once
+        )
 
 
 def _parse_http_base(url: str) -> tuple[str, str, int, str]:
@@ -318,170 +601,97 @@ class GcsDirectBlobBackend:
     def _api_path(self, suffix: str) -> str:
         return f"{self._pool.base_path}{suffix}"
 
-    def _sleep_backoff(self, attempt: int) -> None:
-        _jittered_backoff_sleep(self._retry_base_delay_s, attempt)
-
-    def _run_with_retry(
-        self, op_label: str, fn: Callable[[bool, str], tuple[bool, Any]]
-    ) -> Any:
-        """Execute `fn(fresh, token) -> (done, result)` with free stale retry & 401 coalescing."""
-        stale_token: str | None = None
-        auth_refreshed = False
-        transient_attempt = 0
-        force_fresh = False
-        while True:
-            token = self._get_token(stale_token)
-            stale_token = None
-            use_fresh = force_fresh or transient_attempt > 0
-            force_fresh = False
-            try:
-                done, result = fn(use_fresh, token)
-                if done:
-                    return result
-                if auth_refreshed:
-                    raise RuntimeError(f"GCS {op_label} failed with HTTP 401 after token refresh")
-                auth_refreshed = True
-                stale_token = token
-                force_fresh = True
-            except _StaleConnectionError:
-                force_fresh = True
-            except (_RetryableHttpError, *_TRANSIENT_IO_ERRORS) as exc:
-                if transient_attempt >= _MAX_RETRIES - 1:
-                    raise RuntimeError(
-                        f"GCS {op_label} failed after {_MAX_RETRIES} attempts: {exc}"
-                    ) from exc
-                self._sleep_backoff(transient_attempt)
-                transient_attempt += 1
-
     def blob_size(self, digest: str) -> int | None:
         obj = self.blob_object(digest)
         q_obj = urllib.parse.quote(obj, safe="")
         path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?fields=size")
 
-        def _once(fresh: bool, token: str) -> tuple[bool, int | None]:
-            conn, reused = self._pool.acquire(fresh=fresh)
-            reusable = False
-            try:
-                try:
-                    conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
-                    resp = conn.getresponse()
-                except _STALE_REUSE_ERRORS as exc:
-                    if reused:
-                        raise _StaleConnectionError(str(exc)) from exc
-                    raise
-                if resp.status == 401:
-                    return False, None
-                if resp.status == 404:
-                    if not resp.will_close:
-                        resp.read()
-                        reusable = True
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, int | None]:
+            if resp.status == 404:
+                if not resp.will_close:
+                    resp.read()
                     return True, None
-                if resp.status in _RETRY_STATUSES:
-                    body = resp.read(256)
-                    raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
-                if resp.status != 200:
-                    body = resp.read(256)
-                    raise RuntimeError(
-                        f"GCS metadata GET {obj} failed (HTTP {resp.status}): "
-                        f"{body.decode('utf-8', errors='replace')}"
-                    )
-                body = resp.read()
-                reusable = not resp.will_close
-                try:
-                    raw = json.loads(body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise IntegrityError(
-                        f"Malformed GCS metadata JSON for {digest}: {exc}"
-                    ) from exc
-                raw_sz = raw.get("size") if isinstance(raw, Mapping) else None
-                if isinstance(raw_sz, bool) or not isinstance(raw_sz, int | str):
-                    raise IntegrityError(f"Malformed GCS object size for {digest}: {raw!r}")
-                try:
-                    sz = int(raw_sz)
-                except ValueError as exc:
-                    raise IntegrityError(
-                        f"Non-integer GCS object size for {digest}: {raw_sz!r}"
-                    ) from exc
-                if sz < 0:
-                    raise IntegrityError(f"Negative GCS object size for {digest}: {sz}")
-                return True, sz
-            finally:
-                self._pool.release(conn, reusable=reusable)
+                return False, None
+            if resp.status != 200:
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS metadata GET {obj} failed (HTTP {resp.status}): "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            body = resp.read()
+            try:
+                raw = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise IntegrityError(
+                    f"Malformed GCS metadata JSON for {digest}: {exc}"
+                ) from exc
+            raw_sz = raw.get("size") if isinstance(raw, Mapping) else None
+            if isinstance(raw_sz, bool) or not isinstance(raw_sz, int | str):
+                raise IntegrityError(f"Malformed GCS object size for {digest}: {raw!r}")
+            try:
+                sz = int(raw_sz)
+            except ValueError as exc:
+                raise IntegrityError(
+                    f"Non-integer GCS object size for {digest}: {raw_sz!r}"
+                ) from exc
+            if sz < 0:
+                raise IntegrityError(f"Negative GCS object size for {digest}: {sz}")
+            return not resp.will_close, sz
 
-        val: int | None = self._run_with_retry(f"stat {obj}", _once)
-        return val
+        return _http_request_with_retry(
+            self._pool, self._get_token, self._retry_base_delay_s, f"stat {obj}", "GET", path, _handle
+        )
 
     def _download_whole_to_temp(self, obj: str, digest: str, tmp: Path, size: int) -> str:
         q_obj = urllib.parse.quote(obj, safe="")
         path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?alt=media")
 
-        def _once(fresh: bool, token: str) -> tuple[bool, str]:
-            conn, reused = self._pool.acquire(fresh=fresh)
-            reusable = False
-            try:
-                try:
-                    conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
-                    resp = conn.getresponse()
-                except _STALE_REUSE_ERRORS as exc:
-                    if reused:
-                        raise _StaleConnectionError(str(exc)) from exc
-                    raise
-                if resp.status == 401:
-                    return False, ""
-                if resp.status == 404:
-                    if not resp.will_close:
-                        resp.read()
-                        reusable = True
-                    raise CasMissError(digest)
-                if resp.status in _RETRY_STATUSES:
-                    body = resp.read(256)
-                    raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
-                if resp.status != 200:
-                    body = resp.read(256)
-                    raise RuntimeError(
-                        f"GCS GET {obj} failed (HTTP {resp.status}): "
-                        f"{body.decode('utf-8', errors='replace')}"
-                    )
-                cl_hdr = resp.getheader("Content-Length")
-                if cl_hdr is not None:
-                    try:
-                        cl_val = int(cl_hdr.strip())
-                    except ValueError as exc:
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, str | None]:
+            if resp.status == 404:
+                if not resp.will_close:
+                    resp.read()
+                    return True, None
+                return False, None
+            if resp.status != 200:
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS GET {obj} failed (HTTP {resp.status}): "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            cl_val = _parse_content_length(resp.getheader("Content-Length"), digest)
+            if cl_val is not None and cl_val != size:
+                raise IntegrityError(
+                    f"Backing CAS blob size mismatch for {digest}: "
+                    f"expected {size}, got Content-Length {cl_val}"
+                )
+            h = hashlib.sha256()
+            got = 0
+            read_sz = min(max(size, 1), _DIRECT_UPLOAD_STREAM_CHUNK)
+            with tmp.open("wb") as wfh:
+                while True:
+                    chunk = resp.read(read_sz)
+                    if not chunk:
+                        break
+                    if got + len(chunk) > size:
                         raise IntegrityError(
-                            f"Malformed Content-Length for {digest}: {cl_hdr!r}"
-                        ) from exc
-                    if cl_val != size:
-                        raise IntegrityError(
-                            f"Backing CAS blob size mismatch for {digest}: "
-                            f"expected {size}, got Content-Length {cl_val}"
+                            f"Oversize GCS GET for {digest}: "
+                            f"expected {size} bytes, received > {size} bytes"
                         )
-                h = hashlib.sha256()
-                got = 0
-                read_sz = min(max(size, 1), _DIRECT_UPLOAD_STREAM_CHUNK)
-                with tmp.open("wb") as wfh:
-                    while True:
-                        chunk = resp.read(read_sz)
-                        if not chunk:
-                            break
-                        if got + len(chunk) > size:
-                            raise IntegrityError(
-                                f"Oversize GCS GET for {digest}: "
-                                f"expected {size} bytes, received > {size} bytes"
-                            )
-                        h.update(chunk)
-                        wfh.write(chunk)
-                        got += len(chunk)
-                if got < size:
-                    raise _RetryableHttpError(
-                        f"Truncated GCS GET for {digest}: expected {size} bytes, got {got}"
-                    )
-                reusable = not resp.will_close
-                return True, "sha256:" + h.hexdigest()
-            finally:
-                self._pool.release(conn, reusable=reusable)
+                    h.update(chunk)
+                    wfh.write(chunk)
+                    got += len(chunk)
+            if got < size:
+                raise _RetryableHttpError(
+                    f"Truncated GCS GET for {digest}: expected {size} bytes, got {got}"
+                )
+            return not resp.will_close, "sha256:" + h.hexdigest()
 
-        actual: str = self._run_with_retry(f"download {obj}", _once)
-        return actual
+        res = _http_request_with_retry(
+            self._pool, self._get_token, self._retry_base_delay_s, f"download {obj}", "GET", path, _handle
+        )
+        if res is None:
+            raise CasMissError(digest)
+        return res
 
     def _download_range(
         self, obj: str, digest: str, offset: int, length: int, *, total_size: int
@@ -491,91 +701,75 @@ class GcsDirectBlobBackend:
         end_byte = offset + length - 1
         range_hdr = f"bytes={offset}-{end_byte}"
 
-        def _once(fresh: bool, token: str) -> tuple[bool, bytes]:
-            conn, reused = self._pool.acquire(fresh=fresh)
-            reusable = False
-            try:
-                try:
-                    conn.request(
-                        "GET",
-                        path,
-                        headers={"Authorization": f"Bearer {token}", "Range": range_hdr},
-                    )
-                    resp = conn.getresponse()
-                except _STALE_REUSE_ERRORS as exc:
-                    if reused:
-                        raise _StaleConnectionError(str(exc)) from exc
-                    raise
-                if resp.status == 401:
-                    return False, b""
-                if resp.status == 404:
-                    if not resp.will_close:
-                        resp.read()
-                        reusable = True
-                    raise CasMissError(digest)
-                if resp.status == 416:
-                    resp.read(256)
-                    raise IntegrityError(
-                        f"Backing CAS blob range out of bounds for {digest}: {range_hdr}"
-                    )
-                if resp.status in _RETRY_STATUSES:
-                    body = resp.read(256)
-                    raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
-                if resp.status != 206:
-                    body = resp.read(256)
-                    raise RuntimeError(
-                        f"GCS range GET {obj} ({range_hdr}) returned HTTP {resp.status}: "
-                        f"{body.decode('utf-8', errors='replace')}"
-                    )
-                cr = resp.getheader("Content-Range")
-                if cr is None:
-                    raise IntegrityError(
-                        f"Missing Content-Range header on HTTP 206 for {digest} ({range_hdr})"
-                    )
-                m = _CONTENT_RANGE_RE.match(cr.strip())
-                if m is None:
-                    raise IntegrityError(f"Malformed Content-Range for {digest}: {cr!r}")
-                r_start, r_end, r_total = int(m.group(1)), int(m.group(2)), m.group(3)
-                if (
-                    r_start != offset
-                    or r_end != end_byte
-                    or (r_total != "*" and int(r_total) != total_size)
-                ):
-                    raise IntegrityError(
-                        f"Backing CAS blob range/size mismatch for {digest}: "
-                        f"expected {offset}-{end_byte}/{total_size}, got {cr!r}"
-                    )
-                cl_hdr = resp.getheader("Content-Length")
-                if cl_hdr is not None:
-                    try:
-                        cl_val = int(cl_hdr.strip())
-                    except ValueError as exc:
-                        raise IntegrityError(
-                            f"Malformed Content-Length for {digest} ({range_hdr}): {cl_hdr!r}"
-                        ) from exc
-                    if cl_val != length:
-                        raise IntegrityError(
-                            f"Backing CAS blob range Content-Length mismatch for {digest} "
-                            f"({range_hdr}): expected {length}, got {cl_val}"
-                        )
-                data = resp.read(length + 1)
-                if len(data) > length:
-                    raise IntegrityError(
-                        f"Oversize GCS range for {digest} ({range_hdr}): "
-                        f"expected {length} bytes, received > {length} bytes"
-                    )
-                if len(data) < length:
-                    raise _RetryableHttpError(
-                        f"Truncated GCS range for {digest} ({range_hdr}): "
-                        f"expected {length} bytes, got {len(data)}"
-                    )
-                reusable = not resp.will_close
-                return True, data
-            finally:
-                self._pool.release(conn, reusable=reusable)
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bytes | None]:
+            if resp.status == 404:
+                if not resp.will_close:
+                    resp.read()
+                    return True, None
+                return False, None
+            if resp.status == 416:
+                resp.read(256)
+                raise IntegrityError(
+                    f"Backing CAS blob range out of bounds for {digest}: {range_hdr}"
+                )
+            if resp.status != 206:
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS range GET {obj} ({range_hdr}) returned HTTP {resp.status}: "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            cr = resp.getheader("Content-Range")
+            if cr is None:
+                raise IntegrityError(
+                    f"Missing Content-Range header on HTTP 206 for {digest} ({range_hdr})"
+                )
+            m = _CONTENT_RANGE_RE.match(cr.strip())
+            if m is None:
+                raise IntegrityError(f"Malformed Content-Range for {digest}: {cr!r}")
+            r_start, r_end, r_total = int(m.group(1)), int(m.group(2)), m.group(3)
+            if (
+                r_start != offset
+                or r_end != end_byte
+                or (r_total != "*" and int(r_total) != total_size)
+            ):
+                raise IntegrityError(
+                    f"Backing CAS blob range/size mismatch for {digest}: "
+                    f"expected {offset}-{end_byte}/{total_size}, got {cr!r}"
+                )
+            cl_val = _parse_content_length(
+                resp.getheader("Content-Length"), f"{digest} ({range_hdr})"
+            )
+            if cl_val is not None and cl_val != length:
+                raise IntegrityError(
+                    f"Backing CAS blob range Content-Length mismatch for {digest} "
+                    f"({range_hdr}): expected {length}, got {cl_val}"
+                )
+            data = resp.read(length + 1)
+            if len(data) > length:
+                raise IntegrityError(
+                    f"Oversize GCS range for {digest} ({range_hdr}): "
+                    f"expected {length} bytes, received > {length} bytes"
+                )
+            if len(data) < length:
+                raise _RetryableHttpError(
+                    f"Truncated GCS range for {digest} ({range_hdr}): "
+                    f"expected {length} bytes, got {len(data)}"
+                )
+            return not resp.will_close, data
 
-        chunk: bytes = self._run_with_retry(f"range GET {obj} {range_hdr}", _once)
-        return chunk
+        res = _http_request_with_retry(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            f"range GET {obj} {range_hdr}",
+            "GET",
+            path,
+            _handle,
+            extra_headers={"Range": range_hdr},
+        )
+        if res is None:
+            raise CasMissError(digest)
+        return res
 
     def hydrate_blob_to_temp(
         self, digest: str, tmp: Path, size: int, *, max_workers: int | None = None
@@ -605,90 +799,18 @@ class GcsDirectBlobBackend:
         *,
         if_not_exists: bool,
     ) -> bool:
-        q_name = urllib.parse.quote(object_name, safe="")
-        query = f"uploadType=media&name={q_name}"
-        if if_not_exists:
-            query += "&ifGenerationMatch=0"
-        path = self._api_path(f"/upload/storage/v1/b/{self._quoted_bucket}/o?{query}")
-
-        def _once(fresh: bool, token: str) -> tuple[bool, bool]:
-            # Open & seek local source BEFORE acquiring socket or sending HTTP headers.
-            file_cm: Any = src.open("rb") if length > 0 else nullcontext(None)
-            with file_cm as fh_raw:
-                fh: BinaryIO | None = fh_raw
-                if fh is not None:
-                    fh.seek(offset)
-                conn, reused = self._pool.acquire(fresh=fresh)
-                reusable = False
-                try:
-                    try:
-                        conn.putrequest("POST", path)
-                        conn.putheader("Authorization", f"Bearer {token}")
-                        conn.putheader("Content-Type", "application/octet-stream")
-                        conn.putheader("Content-Length", str(length))
-                        conn.endheaders()
-                    except _STALE_REUSE_ERRORS as exc:
-                        if reused:
-                            raise _StaleConnectionError(str(exc)) from exc
-                        raise
-                    send_aborted = False
-                    if fh is not None:
-                        rem = length
-                        while rem > 0:
-                            buf = fh.read(min(_DIRECT_UPLOAD_STREAM_CHUNK, rem))
-                            if not buf:
-                                raise IntegrityError(
-                                    f"Unexpected local EOF reading {src} at offset "
-                                    f"{offset + (length - rem)}"
-                                )
-                            try:
-                                conn.send(buf)
-                            except (
-                                BrokenPipeError,
-                                ConnectionResetError,
-                                ConnectionAbortedError,
-                                ssl.SSLEOFError,
-                            ):
-                                send_aborted = True
-                                break
-                            rem -= len(buf)
-                    try:
-                        resp = conn.getresponse()
-                    except _STALE_REUSE_ERRORS as exc:
-                        if reused:
-                            raise _StaleConnectionError(str(exc)) from exc
-                        raise
-                    if resp.status == 401:
-                        return False, False
-                    if resp.status == 412 and if_not_exists:
-                        if not send_aborted and not resp.will_close:
-                            resp.read()
-                            reusable = True
-                        return True, False
-                    if resp.status in _RETRY_STATUSES:
-                        body = resp.read(256)
-                        raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
-                    if resp.status not in (200, 201):
-                        body = resp.read(256)
-                        raise RuntimeError(
-                            f"GCS upload {object_name} failed (HTTP {resp.status}): "
-                            f"{body.decode('utf-8', errors='replace')}"
-                        )
-                    if send_aborted:
-                        raise _RetryableHttpError(
-                            f"GCS upload {object_name} returned HTTP {resp.status} "
-                            "after aborted send"
-                        )
-                    if not resp.will_close:
-                        resp.read()
-                        reusable = True
-                    return True, True
-                finally:
-                    self._pool.release(conn, reusable=reusable)
-
-        with self._upload_sem:
-            created: bool = self._run_with_retry(f"upload {object_name}", _once)
-            return created
+        return _upload_media_http(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            self.bucket,
+            object_name,
+            src=src,
+            offset=offset,
+            length=length,
+            if_not_exists=if_not_exists,
+            sem=self._upload_sem,
+        )
 
     def _compose_write_once(self, source_objects: list[str], dest_object: str) -> bool:
         q_dest = urllib.parse.quote(dest_object, safe="")
@@ -703,51 +825,37 @@ class GcsDirectBlobBackend:
             separators=(",", ":"),
         ).encode("utf-8")
 
-        def _once(fresh: bool, token: str) -> tuple[bool, bool]:
-            conn, reused = self._pool.acquire(fresh=fresh)
-            reusable = False
-            try:
-                try:
-                    conn.request(
-                        "POST",
-                        path,
-                        body=payload,
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "Content-Type": "application/json",
-                            "Content-Length": str(len(payload)),
-                        },
-                    )
-                    resp = conn.getresponse()
-                except _STALE_REUSE_ERRORS as exc:
-                    if reused:
-                        raise _StaleConnectionError(str(exc)) from exc
-                    raise
-                if resp.status == 401:
-                    return False, False
-                if resp.status == 412:
-                    if not resp.will_close:
-                        resp.read()
-                        reusable = True
-                    return True, False
-                if resp.status in _RETRY_STATUSES:
-                    body = resp.read(256)
-                    raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
-                if resp.status not in (200, 201):
-                    body = resp.read(256)
-                    raise RuntimeError(
-                        f"GCS compose {dest_object} failed (HTTP {resp.status}): "
-                        f"{body.decode('utf-8', errors='replace')}"
-                    )
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bool]:
+            if resp.status == 412:
                 if not resp.will_close:
                     resp.read()
-                    reusable = True
+                    return True, False
+                return False, False
+            if resp.status not in (200, 201):
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS compose {dest_object} failed (HTTP {resp.status}): "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            if not resp.will_close:
+                resp.read()
                 return True, True
-            finally:
-                self._pool.release(conn, reusable=reusable)
+            return False, True
 
-        created: bool = self._run_with_retry(f"compose {dest_object}", _once)
-        return created
+        return _http_request_with_retry(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            f"compose {dest_object}",
+            "POST",
+            path,
+            _handle,
+            body=payload,
+            extra_headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(payload)),
+            },
+        )
 
     def _delete_object_best_effort(self, object_name: str) -> None:
         """Single-attempt best-effort DELETE (no backoff stalls during outages)."""

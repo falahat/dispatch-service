@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
-from typing import Any, Literal, TextIO, TypeVar, cast
+from typing import Any, Literal, Self, TextIO, TypeVar, cast
 
 from .cloudrun import CloudRunPushExecutor, SubgraphStepInput
 from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, RoutingPolicy
@@ -156,6 +156,7 @@ class AutoRoutingExecutor:
             stderr=self.stderr,
         )
         self._state_lock = threading.Lock()
+        self._closed = False
         self._cloudrun_factory = cloudrun_executor_factory
         self._cloudrun_executors: dict[str, CloudRunPushExecutor] = {}
         self._ref_sources: dict[str, GcsCasClient] = {}
@@ -173,8 +174,13 @@ class AutoRoutingExecutor:
     def cloudrun_executors(self) -> Mapping[str, CloudRunPushExecutor]:
         return self._cloudrun_executors
 
+    def _is_closed_locked(self) -> bool:
+        return self._closed
+
     def _get_cloudrun_executor(self, cr_target: CloudRunTargetSpec) -> CloudRunPushExecutor:
         with self._state_lock:
+            if self._is_closed_locked():
+                raise RuntimeError("AutoRoutingExecutor is closed")
             if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
                 return existing
         if self._cloudrun_factory is not None:
@@ -196,12 +202,35 @@ class AutoRoutingExecutor:
                 stderr=self.stderr,
             )
         cr_ex.share_budget_ledger(self._budget_ledger)
+        closed_during_init = False
         with self._state_lock:
-            existing = self._cloudrun_executors.get(cr_target.name)
-            if existing is not None:
-                return existing
-            self._cloudrun_executors[cr_target.name] = cr_ex
-            return cr_ex
+            if self._is_closed_locked():
+                closed_during_init = True
+                existing = None
+            else:
+                existing = self._cloudrun_executors.get(cr_target.name)
+                if existing is None:
+                    self._cloudrun_executors[cr_target.name] = cr_ex
+                    return cr_ex
+        cr_ex.close()
+        if closed_during_init:
+            raise RuntimeError("AutoRoutingExecutor is closed")
+        assert existing is not None
+        return existing
+
+    def close(self) -> None:
+        with self._state_lock:
+            self._closed = True
+            executors = list(self._cloudrun_executors.values())
+            self._cloudrun_executors.clear()
+        for ex in executors:
+            ex.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _register_output_refs(
         self,
@@ -1229,6 +1258,7 @@ class AutoRoutingExecutor:
                 replay_provs=replay_provs,
                 pre_registered_refs=pre_refs,
                 cloudrun_executor_factory=self._get_cloudrun_executor,
+                owns_cloudrun_executors=False,
                 stderr=self.stderr,
             )
             tracer.trace(wf, kwargs, call_args=args)

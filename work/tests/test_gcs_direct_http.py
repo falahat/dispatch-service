@@ -1689,3 +1689,192 @@ def test_gcs_http_transport_resumable_upload_protocol_and_fault_injection(
                 assert _StaleSendConn.calls == 2
             finally:
                 b_stale.close()
+
+
+def test_deterministic_transport_lifecycle_cleanup(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from work import (
+        AutoRoutingExecutor,
+        CloudRunPushExecutor,
+        CloudRunTargetSpec,
+        DryRunPlanExecutor,
+        EnvSpec,
+        PlatformConfig,
+        TargetSpec,
+    )
+
+    with _MockGcsServer("demo-bucket") as srv:
+        # 1. GcsCasClient context manager closes GcsHttpTransport pool deterministically.
+        tr1 = GcsHttpTransport(
+            api_base_url=srv.base_url, metadata_token_url=srv.token_url, retry_base_delay_s=0.002
+        )
+        with GcsCasClient("demo-bucket", "staging/cas", transport=tr1) as cas:
+            assert cas.has_blob("sha256:" + "0" * 64) is False
+        assert tr1._pool._closed is True
+
+        cr_t = CloudRunTargetSpec(
+            name="cloudrun-blackwell",
+            project="demo-proj",
+            region="us-central1",
+            job="pose-stage",
+            bucket="demo-bucket",
+        )
+        plat = PlatformConfig(
+            project_name="demo",
+            default_env="pose",
+            envs={"pose": EnvSpec("pose", "img", "cu130")},
+            targets={"cloudrun-blackwell": cr_t},
+        )
+
+        # 2. CloudRunPushExecutor.__enter__ preserves Self typing & closes transport on exit!
+        tr2 = GcsHttpTransport(
+            api_base_url=srv.base_url, metadata_token_url=srv.token_url, retry_base_delay_s=0.002
+        )
+        with CloudRunPushExecutor(
+            cr_t,
+            plat,
+            repo_root=tmp_path,
+            budget_usd=Decimal("1.00"),
+            cas_client=GcsCasClient("demo-bucket", "staging/cas", transport=tr2),
+        ) as cr_ex:
+            assert cr_ex.budget_usd == Decimal("1.00")
+            assert tr2._pool._closed is False
+        assert tr2._pool._closed is True
+
+        # 3. DryRunPlanExecutor closes cached target cache clients on exit.
+        tr3 = GcsHttpTransport(
+            api_base_url=srv.base_url, metadata_token_url=srv.token_url, retry_base_delay_s=0.002
+        )
+        with LocalStore(tmp_path / "plan_cas") as st_plan:
+            with DryRunPlanExecutor(
+                st_plan,
+                plat,
+                exec_target="auto",
+                budget_usd=Decimal("1.00"),
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=0),
+                repo_root=tmp_path,
+                cloudrun_executor_factory=lambda t: CloudRunPushExecutor(
+                    t,
+                    plat,
+                    repo_root=tmp_path,
+                    cas_client=GcsCasClient("demo-bucket", "staging/cas", transport=tr3),
+                ),
+            ) as planner:
+                planner._get_cloudrun_executor(cr_t)
+                assert tr3._pool._closed is False
+            assert tr3._pool._closed is True
+
+        # 4. AutoRoutingExecutor closes both race-loser and winner executors deterministically!
+        created_trs: list[GcsHttpTransport] = []
+        race_bar = threading.Barrier(2, timeout=5.0)
+
+        def _racy_factory(t: CloudRunTargetSpec) -> CloudRunPushExecutor:
+            tr = GcsHttpTransport(
+                api_base_url=srv.base_url,
+                metadata_token_url=srv.token_url,
+                retry_base_delay_s=0.002,
+            )
+            created_trs.append(tr)
+            race_bar.wait()
+            return CloudRunPushExecutor(
+                t,
+                plat,
+                repo_root=tmp_path,
+                cas_client=GcsCasClient("demo-bucket", "staging/cas", transport=tr),
+            )
+
+        with LocalStore(tmp_path / "router_cas") as st_rt:
+            with AutoRoutingExecutor(
+                st_rt,
+                plat,
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=0),
+                repo_root=tmp_path,
+                cloudrun_executor_factory=_racy_factory,
+            ) as router:
+                res_execs = run_parallel(
+                    lambda: router._get_cloudrun_executor(cr_t),
+                    lambda: router._get_cloudrun_executor(cr_t),
+                    max_workers=2,
+                )
+                assert res_execs[0] is res_execs[1]
+                assert len(created_trs) == 2
+                # Race loser MUST ALREADY be closed while winner stays open!
+                closed_flags = [t._pool._closed for t in created_trs]
+                assert closed_flags.count(True) == 1 and closed_flags.count(False) == 1
+            # On router exit, BOTH transports are closed!
+            assert all(t._pool._closed for t in created_trs)
+
+        # 5. DryRunPlanExecutor with owns_cloudrun_executors=False leaves borrowed pool open!
+        tr_borrowed = GcsHttpTransport(
+            api_base_url=srv.base_url, metadata_token_url=srv.token_url, retry_base_delay_s=0.002
+        )
+        borrowed_ex = CloudRunPushExecutor(
+            cr_t,
+            plat,
+            repo_root=tmp_path,
+            cas_client=GcsCasClient("demo-bucket", "staging/cas", transport=tr_borrowed),
+        )
+        try:
+            with LocalStore(tmp_path / "borrow_cas") as st_b:
+                with DryRunPlanExecutor(
+                    st_b,
+                    plat,
+                    exec_target="auto",
+                    budget_usd=Decimal("1.00"),
+                    local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=0),
+                    repo_root=tmp_path,
+                    cloudrun_executor_factory=lambda _t: borrowed_ex,
+                    owns_cloudrun_executors=False,
+                ) as borrow_planner:
+                    borrow_planner._get_cloudrun_executor(cr_t)
+                assert tr_borrowed._pool._closed is False
+        finally:
+            borrowed_ex.close()
+        assert tr_borrowed._pool._closed is True
+
+        # 6. AutoRoutingExecutor concurrent close() during off-lock factory closes late transport!
+        in_factory = threading.Event()
+        proceed_factory = threading.Event()
+        late_trs: list[GcsHttpTransport] = []
+
+        def _slow_factory(t: CloudRunTargetSpec) -> CloudRunPushExecutor:
+            tr = GcsHttpTransport(
+                api_base_url=srv.base_url,
+                metadata_token_url=srv.token_url,
+                retry_base_delay_s=0.002,
+            )
+            late_trs.append(tr)
+            in_factory.set()
+            assert proceed_factory.wait(timeout=5.0)
+            return CloudRunPushExecutor(
+                t,
+                plat,
+                repo_root=tmp_path,
+                cas_client=GcsCasClient("demo-bucket", "staging/cas", transport=tr),
+            )
+
+        with LocalStore(tmp_path / "close_race_cas") as st_cr:
+            rt_race = AutoRoutingExecutor(
+                st_cr,
+                plat,
+                local_target=TargetSpec("local", "local", "local", vram_mb=0, ram_mb=0),
+                repo_root=tmp_path,
+                cloudrun_executor_factory=_slow_factory,
+            )
+            worker_exc: list[BaseException] = []
+
+            def _bg_get() -> None:
+                try:
+                    rt_race._get_cloudrun_executor(cr_t)
+                except BaseException as exc:
+                    worker_exc.append(exc)
+
+            th = threading.Thread(target=_bg_get)
+            th.start()
+            assert in_factory.wait(timeout=5.0)
+            rt_race.close()
+            proceed_factory.set()
+            th.join(timeout=5.0)
+            assert len(worker_exc) == 1 and isinstance(worker_exc[0], RuntimeError)
+            assert len(late_trs) == 1 and late_trs[0]._pool._closed is True
+            assert not rt_race._cloudrun_executors

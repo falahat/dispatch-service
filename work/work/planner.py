@@ -20,6 +20,7 @@ from typing import (
     Literal,
     NamedTuple,
     Protocol,
+    Self,
     TextIO,
     TypeVar,
     Union,
@@ -1031,6 +1032,15 @@ class GcsTargetCacheClient:
         ak, is_dirty, comps = self.compute_stage_action_key(stage, args, kwargs)
         return self.lookup_gcs_ac(ak, is_dirty=is_dirty), comps
 
+    def close(self) -> None:
+        self.cas_client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
 
 C = TypeVar("C", bound=CloudCacheClient)
 
@@ -1544,6 +1554,7 @@ class DryRunPlanExecutor:
         cloudrun_executor_factory: (
             Callable[[CloudRunTargetSpec], CloudCacheClient] | None
         ) = None,
+        owns_cloudrun_executors: bool = True,
         stderr: TextIO | None = None,
     ) -> None:
         if clean and dirty is True:
@@ -1606,6 +1617,7 @@ class DryRunPlanExecutor:
         )
         self._plan_lock = threading.Lock()
         self._cloudrun_factory = cloudrun_executor_factory
+        self._owns_cloudrun_executors = owns_cloudrun_executors
         self._cloudrun_executors: dict[str, CloudCacheClient] = {}
         self._ref_readers: dict[str, ManifestBlobReader] = {}
         self._ref_target_specs: dict[str, CloudRunTargetSpec] = {}
@@ -1788,6 +1800,20 @@ class DryRunPlanExecutor:
             )
         self._cloudrun_executors[cr_target.name] = cr_ex
         return cr_ex
+
+    def close(self) -> None:
+        with self._plan_lock:
+            executors = list(self._cloudrun_executors.values())
+            self._cloudrun_executors.clear()
+        if self._owns_cloudrun_executors:
+            for ex in executors:
+                ex.cas_client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _miss_reasons(self, op: str, comps: dict[str, Any]) -> tuple[str, ...]:
         if not self.explain_miss:

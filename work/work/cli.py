@@ -616,16 +616,16 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         )
         if exec_target not in ("auto", "local"):
             cr_target = platform.target_for(exec_target)
-            cr_ex = _make_cloudrun_executor(
+            with _make_cloudrun_executor(
                 cr_target, platform, args, local_store=store, stderr=stderr
-            )
-            outcome = cr_ex.execute_target(
-                _canonical_target_ref(args.spec, target),
-                target,
-                kw,
-                pull_slots=pull_spec,
-                budget_usd=budget,
-            )
+            ) as cr_ex:
+                outcome = cr_ex.execute_target(
+                    _canonical_target_ref(args.spec, target),
+                    target,
+                    kw,
+                    pull_slots=pull_spec,
+                    budget_usd=budget,
+                )
             tag = "HIT" if outcome.cached else f"execution={outcome.execution_name}"
             stdout.write(
                 format_output_manifest(
@@ -640,29 +640,29 @@ def _cmd_run(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
 
         repo_root = _resolve_cli_repo_root(args)
         if exec_target == "auto" and platform.targets:
-            router = _make_auto_routing_executor(
+            with _make_auto_routing_executor(
                 platform, args, local_store=store, stderr=stderr
-            )
-            with use_executor(router):
-                result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
-            if args.clean and router.checked_stage_count == 0:
-                validate_clean_env(
-                    platform,
-                    None,
-                    env_lock=_load_env_lock_for_cli(args, repo_root=repo_root),
-                    repo_root=repo_root,
-                    require_locked_revision=False,
-                    identity_hex=store.identity_hex,
-                    stderr=stderr,
+            ) as router:
+                with use_executor(router):
+                    result = target.run(**kw) if isinstance(target, Stage) else target(**kw)
+                if args.clean and router.checked_stage_count == 0:
+                    validate_clean_env(
+                        platform,
+                        None,
+                        env_lock=_load_env_lock_for_cli(args, repo_root=repo_root),
+                        repo_root=repo_root,
+                        require_locked_revision=False,
+                        identity_hex=store.identity_hex,
+                        stderr=stderr,
+                    )
+                _emit_run_result(
+                    result,
+                    store,
+                    stdout,
+                    pull_spec=pull_spec,
+                    target_label="auto",
+                    router=router,
                 )
-            _emit_run_result(
-                result,
-                store,
-                stdout,
-                pull_spec=pull_spec,
-                target_label="auto",
-                router=router,
-            )
             return 0
 
         env_lock = _load_env_lock_for_cli(args, repo_root=repo_root)
@@ -785,121 +785,132 @@ def _cmd_pull(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
         local_rec = store.get_run(run_id)
         items: list[tuple[OutputArtifact, GcsCasClient | None]] = []
         cas_cache: dict[str, GcsCasClient] = {}
+        adhoc_cas: dict[tuple[str, str, str | None], GcsCasClient] = {}
 
         def _cas_for_target(name: str) -> GcsCasClient:
             if name not in cas_cache:
                 cas_cache[name] = _make_gcs_cas_client(platform.target_for(name))
             return cas_cache[name]
 
-        if args.target:
-            cr_target = platform.target_for(args.target)
-            cas = _cas_for_target(cr_target.name)
-            raw_res = cas.read_json(cas.run_object(run_id, "result.json"))
-            if raw_res is not None:
-                run_res = RunResult.from_dict(raw_res)
-                if run_res.status != "succeeded":
-                    raise RuntimeError(
-                        f"Cloud Run run {run_id} did not succeed: {run_res.error}"
-                    )
-                items = [(art, cas) for art in run_res.outputs]
-            elif local_rec is not None and local_rec.get("target") == cr_target.name:
-                items = [
-                    (OutputArtifact.from_dict(raw_o), cas)
-                    for raw_o in local_rec.get("outputs", ())
-                ]
-            else:
-                raise FileNotFoundError(
-                    f"Run {run_id!r} result.json not found on target {cr_target.name!r}"
-                )
-        else:
-            if local_rec is None:
-                raise FileNotFoundError(
-                    f"Run {run_id!r} not found in local CAS index; pass --target <name> to pull "
-                    "from Cloud Run GCS"
-                )
-            rec_target = str(local_rec.get("target", "local"))
-            rec_bucket = str(local_rec.get("bucket", ""))
-            rec_prefix = str(local_rec.get("cas_prefix", "staging/cas"))
-            rec_project = str(local_rec.get("project", ""))
-            rec_res_obj = str(local_rec.get("result_object", ""))
-            if rec_target not in ("local", "auto") and not local_rec.get("cached") and rec_bucket:
-                if rec_target in platform.targets:
-                    cas = _cas_for_target(rec_target)
+        def _cas_for_bucket(bucket: str, prefix: str, project: str | None) -> GcsCasClient:
+            key = (bucket, prefix, project)
+            if key not in adhoc_cas:
+                adhoc_cas[key] = GcsCasClient(bucket, prefix, project=project)
+            return adhoc_cas[key]
+
+        try:
+            if args.target:
+                cr_target = platform.target_for(args.target)
+                cas = _cas_for_target(cr_target.name)
+                raw_res = cas.read_json(cas.run_object(run_id, "result.json"))
+                if raw_res is not None:
+                    run_res = RunResult.from_dict(raw_res)
+                    if run_res.status != "succeeded":
+                        raise RuntimeError(
+                            f"Cloud Run run {run_id} did not succeed: {run_res.error}"
+                        )
+                    items = [(art, cas) for art in run_res.outputs]
+                elif local_rec is not None and local_rec.get("target") == cr_target.name:
+                    items = [
+                        (OutputArtifact.from_dict(raw_o), cas)
+                        for raw_o in local_rec.get("outputs", ())
+                    ]
                 else:
-                    cas = GcsCasClient(
-                        rec_bucket, rec_prefix, project=(rec_project or None)
-                    )
-                obj_path = rec_res_obj or cas.run_object(run_id, "result.json")
-                raw_res = cas.read_json(obj_path)
-                if raw_res is None:
                     raise FileNotFoundError(
-                        f"Run {run_id!r} result.json not found at gs://{rec_bucket}/{obj_path}"
+                        f"Run {run_id!r} result.json not found on target {cr_target.name!r}"
                     )
-                run_res = RunResult.from_dict(raw_res)
-                if run_res.status != "succeeded":
-                    raise RuntimeError(f"Run {run_id} did not succeed: {run_res.error}")
-                items = [(art, cas) for art in run_res.outputs]
             else:
-                for raw_o in local_rec.get("outputs", ()):
-                    art = OutputArtifact.from_dict(raw_o)
-                    slot_tgt = str(raw_o.get("target", rec_target))
-                    if slot_tgt == "local":
-                        items.append((art, None))
-                    elif slot_tgt in platform.targets:
-                        items.append((art, _cas_for_target(slot_tgt)))
-                    elif rec_bucket:
-                        items.append(
-                            (
-                                art,
-                                GcsCasClient(
-                                    rec_bucket, rec_prefix, project=(rec_project or None)
-                                ),
-                            )
-                        )
+                if local_rec is None:
+                    raise FileNotFoundError(
+                        f"Run {run_id!r} not found in local CAS index; pass --target <name> to pull "
+                        "from Cloud Run GCS"
+                    )
+                rec_target = str(local_rec.get("target", "local"))
+                rec_bucket = str(local_rec.get("bucket", ""))
+                rec_prefix = str(local_rec.get("cas_prefix", "staging/cas"))
+                rec_project = str(local_rec.get("project", ""))
+                rec_res_obj = str(local_rec.get("result_object", ""))
+                if rec_target not in ("local", "auto") and not local_rec.get("cached") and rec_bucket:
+                    if rec_target in platform.targets:
+                        cas = _cas_for_target(rec_target)
                     else:
-                        raise KeyError(
-                            f"Unknown target {slot_tgt!r} for slot {art.slot!r}; pass --target"
+                        cas = _cas_for_bucket(rec_bucket, rec_prefix, rec_project or None)
+                    obj_path = rec_res_obj or cas.run_object(run_id, "result.json")
+                    raw_res = cas.read_json(obj_path)
+                    if raw_res is None:
+                        raise FileNotFoundError(
+                            f"Run {run_id!r} result.json not found at gs://{rec_bucket}/{obj_path}"
                         )
+                    run_res = RunResult.from_dict(raw_res)
+                    if run_res.status != "succeeded":
+                        raise RuntimeError(f"Run {run_id} did not succeed: {run_res.error}")
+                    items = [(art, cas) for art in run_res.outputs]
+                else:
+                    for raw_o in local_rec.get("outputs", ()):
+                        art = OutputArtifact.from_dict(raw_o)
+                        slot_tgt = str(raw_o.get("target", rec_target))
+                        if slot_tgt == "local":
+                            items.append((art, None))
+                        elif slot_tgt in platform.targets:
+                            items.append((art, _cas_for_target(slot_tgt)))
+                        elif rec_bucket:
+                            items.append(
+                                (
+                                    art,
+                                    _cas_for_bucket(rec_bucket, rec_prefix, rec_project or None),
+                                )
+                            )
+                        else:
+                            raise KeyError(
+                                f"Unknown target {slot_tgt!r} for slot {art.slot!r}; pass --target"
+                            )
 
-        selected = resolve_pull_slots(
-            [(art.slot, (art, src_cas)) for art, src_cas in items],
-            pull_slots=pull_spec,
-        )
+            selected = resolve_pull_slots(
+                [(art.slot, (art, src_cas)) for art, src_cas in items],
+                pull_slots=pull_spec,
+            )
 
-        enriched: list[tuple[str, OutputArtifact, GcsCasClient | None]] = []
-        for slot, (art, src_cas) in selected:
-            if art.ref.kind == "manifest" and (
-                art.ref.payload_bytes is None or art.ref.file_count is None
-            ):
-                getter = (
-                    store.get_bytes
-                    if store.has_blob(art.ref.digest)
-                    else (src_cas.get_bytes if src_cas is not None else store.get_bytes)
-                )
-                art = enrich_output_artifact(art, getter)
-            enriched.append((slot, art, src_cas))
+            enriched: list[tuple[str, OutputArtifact, GcsCasClient | None]] = []
+            for slot, (art, src_cas) in selected:
+                if art.ref.kind == "manifest" and (
+                    art.ref.payload_bytes is None or art.ref.file_count is None
+                ):
+                    getter = (
+                        store.get_bytes
+                        if store.has_blob(art.ref.digest)
+                        else (src_cas.get_bytes if src_cas is not None else store.get_bytes)
+                    )
+                    art = enrich_output_artifact(art, getter)
+                enriched.append((slot, art, src_cas))
 
-        total_bytes = sum(art.ref.effective_payload_bytes for _, art, _ in enriched)
-        total_files = sum(
-            art.ref.file_count if art.ref.file_count is not None else 1
-            for _, art, _ in enriched
-        )
-        stdout.write(
-            f"Pulling {len(enriched)} slot(s) from {run_id} "
-            f"({format_bytes(total_bytes)}, {total_files} file(s)) -> {store.cas_dir}\n"
-        )
+            total_bytes = sum(art.ref.effective_payload_bytes for _, art, _ in enriched)
+            total_files = sum(
+                art.ref.file_count if art.ref.file_count is not None else 1
+                for _, art, _ in enriched
+            )
+            stdout.write(
+                f"Pulling {len(enriched)} slot(s) from {run_id} "
+                f"({format_bytes(total_bytes)}, {total_files} file(s)) -> {store.cas_dir}\n"
+            )
 
-        export_dir = Path(args.export).resolve() if args.export else None
-        if export_dir is not None:
-            export_dir.mkdir(parents=True, exist_ok=True)
-        for slot, art, src_cas in enriched:
-            if src_cas is not None:
-                src_cas.download_to_local_store(art.ref, store)
-            view = store.materialize_view(art.ref)
-            stdout.write(f"{slot} -> {view}\n")
+            export_dir = Path(args.export).resolve() if args.export else None
             if export_dir is not None:
-                dest = _entry_target(export_dir, art.filename if art.ref.kind == "blob" else slot)
-                stdout.write(f"Exported output -> {store.export_output(art.ref, dest)}\n")
+                export_dir.mkdir(parents=True, exist_ok=True)
+            for slot, art, src_cas in enriched:
+                if src_cas is not None:
+                    src_cas.download_to_local_store(art.ref, store)
+                view = store.materialize_view(art.ref)
+                stdout.write(f"{slot} -> {view}\n")
+                if export_dir is not None:
+                    dest = _entry_target(
+                        export_dir, art.filename if art.ref.kind == "blob" else slot
+                    )
+                    stdout.write(f"Exported output -> {store.export_output(art.ref, dest)}\n")
+        finally:
+            for c in cas_cache.values():
+                c.close()
+            for c in adhoc_cas.values():
+                c.close()
     return 0
 
 
@@ -1043,199 +1054,209 @@ def _cmd_plan(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     stdout.write(
         f"Dry-Run Preview (stateless; budget cap: ${budget:.2f}; policy: {policy_desc}):\n"
     )
-    store = _open_local_store(args.cas_dir, args.backing_cas_dir)
-    plan_kw = _build_plan_call_kwargs(args, store, target)
+    with _open_local_store(args.cas_dir, args.backing_cas_dir) as store:
+        plan_kw = _build_plan_call_kwargs(args, store, target)
 
-    if not isinstance(target, Stage):
-        wf_name = target.name if isinstance(target, Workflow) else str(args.spec)
-        if exec_target not in ("auto", "local"):
-            cr_target = platform.target_for(exec_target)
-            env_spec = platform.env_for(None)
-            if cr_target.egress != env_spec.egress:
-                raise NoQualifiedTargetError(
-                    f"Target {cr_target.name!r} egress={cr_target.egress!r} "
-                    f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
-                )
-            planner = _make_plan_executor(
-                exec_target,
-                platform,
-                args,
-                local_store=store,
-                budget=budget,
-                stderr=stderr,
-                pinned_env=env_spec.name,
-            )
-            planner.trace(target, plan_kw)
-            for entry in planner.entries:
-                if entry.blocked_error is not None:
-                    raise entry.blocked_error
-            wf_est = estimate_pinned_workflow_cost(
-                cr_target, planner.entries, planner.traced_complete
-            )
-            est = wf_est.cost_usd
-            wf_pred_note = ""
-            if est is not None and wf_est.total_wall_s is not None:
-                v_s = (
-                    f"vram~{wf_est.max_vram_mb}MB"
-                    if wf_est.max_vram_mb is not None
-                    else "vram~n/a"
-                )
-                r_s = (
-                    f"rss~{wf_est.max_rss_mb}MB"
-                    if wf_est.max_rss_mb is not None
-                    else "rss~n/a"
-                )
-                partial_s = "+" if wf_est.is_lower_bound else ""
-                wf_pred_note = f" [pred: ~{wf_est.total_wall_s:.2f}s{partial_s}, {v_s}, {r_s}]"
-            wf_timeout: int | None = None
-            if budget > _ZERO and (est is None or est <= budget):
-                try:
-                    wf_timeout = compute_task_timeout_s(cr_target, budget)
-                except BudgetExceededError:
-                    wf_timeout = None
-            wf_max_cost = (
-                compute_max_cost_usd(cr_target, budget, wf_timeout)
-                if wf_timeout is not None
-                else None
-            )
-            wf_hdr = _format_cloud_target_summary(
-                cr_target.name,
-                est_cost=est,
-                cost_usd_per_hour=cr_target.cost_usd_per_hour,
-                max_cost_usd=wf_max_cost,
-                task_timeout_s=wf_timeout,
-                is_lower_bound=wf_est.is_lower_bound,
-            )
-            stdout.write(
-                f"  workflow {wf_name} (dynamic DAG) -> {wf_hdr}{wf_pred_note}\n"
-            )
-            for entry in planner.entries:
-                _emit_planned_entry(
-                    entry,
-                    indent="    ",
-                    local_has_backing=(store.backing_dir is not None),
-                    stdout=stdout,
-                )
-            if not planner.traced_complete:
-                stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
-            if budget <= _ZERO or (est is not None and est > budget):
-                cost_s = f"${est:.2f}" if est is not None else "UNKNOWN"
-                raise BudgetExceededError(
-                    f"Target {cr_target.name!r} estimated cost {cost_s} "
-                    f"exceeds budget ${budget:.2f}"
-                )
-            compute_task_timeout_s(cr_target, budget)
-            return 0
-
-        planner = _make_plan_executor(
-            exec_target, platform, args, local_store=store, budget=budget, stderr=stderr
-        )
-        planner.trace(target, plan_kw)
-        if exec_target == "auto" and platform.targets:
-            opt = optimize_workflow_plan(
-                planner.traced_nodes,
-                planner.entries,
-                platform=platform,
-                candidates=planner.candidates,
-                policy=policy,
-                budget_usd=budget,
-                traced_complete=planner.traced_complete,
-                io_reader=store,
-            )
-            cand_names = ", ".join(c.node for c in planner.candidates)
-            tot_parts: list[str] = []
-            if opt.total_wall_s is not None:
-                tot_parts.append(f"~{opt.total_wall_s:.1f}s")
-            if opt.total_cost_usd is not None:
-                tot_parts.append(f"~${opt.total_cost_usd:.2f}")
-            tot_s = f"; total {', '.join(tot_parts)}" if tot_parts else ""
-            stdout.write(
-                f"  workflow {wf_name} (auto per-stage routing; candidates: {cand_names}{tot_s}):\n"
-            )
-            batch_num = 0
-            for batch in opt.batches:
-                if batch.kind == "cloud_batch" and len(batch.node_indices) > 1:
-                    batch_num += 1
-                    ov = batch.container_overhead
-                    b_parts = [f"{len(batch.node_indices)} stages coalesced"]
-                    if (
-                        ov.hydrate_bytes > 0
-                        or ov.cold_start_s > 0.0
-                        or ov.unoverlapped_mirror_s > 0.0
-                    ):
-                        b_parts.append(
-                            f"io/cold ~{ov.total_overhead_s:.1f}s/${ov.overhead_usd:.2f} "
-                            f"(hydrate {format_bytes(ov.hydrate_bytes)})"
-                        )
-                    if batch.total_wall_s is not None and batch.total_cost_usd is not None:
-                        b_parts.append(
-                            f"est ~{batch.total_wall_s:.1f}s/${batch.total_cost_usd:.2f}"
-                        )
-                    if (
-                        batch.coalesced_saved_s >= 0.1
-                        or batch.coalesced_saved_usd >= Decimal("0.01")
-                    ):
-                        b_parts.append(
-                            f"saves ~{batch.coalesced_saved_s:.1f}s/"
-                            f"${batch.coalesced_saved_usd:.2f} vs split"
-                        )
-                    stdout.write(
-                        f"    [batch #{batch_num}: {batch.target_node} — {'; '.join(b_parts)}]\n"
+        if not isinstance(target, Stage):
+            wf_name = target.name if isinstance(target, Workflow) else str(args.spec)
+            if exec_target not in ("auto", "local"):
+                cr_target = platform.target_for(exec_target)
+                env_spec = platform.env_for(None)
+                if cr_target.egress != env_spec.egress:
+                    raise NoQualifiedTargetError(
+                        f"Target {cr_target.name!r} egress={cr_target.egress!r} "
+                        f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
                     )
-                    for n_idx in batch.node_indices:
-                        _emit_planned_entry(
-                            opt.entries[n_idx],
-                            indent="      ",
-                            local_has_backing=(store.backing_dir is not None),
-                            stdout=stdout,
+                with _make_plan_executor(
+                    exec_target,
+                    platform,
+                    args,
+                    local_store=store,
+                    budget=budget,
+                    stderr=stderr,
+                    pinned_env=env_spec.name,
+                ) as planner:
+                    planner.trace(target, plan_kw)
+                    for entry in planner.entries:
+                        if entry.blocked_error is not None:
+                            raise entry.blocked_error
+                    wf_est = estimate_pinned_workflow_cost(
+                        cr_target, planner.entries, planner.traced_complete
+                    )
+                    est = wf_est.cost_usd
+                    wf_pred_note = ""
+                    if est is not None and wf_est.total_wall_s is not None:
+                        v_s = (
+                            f"vram~{wf_est.max_vram_mb}MB"
+                            if wf_est.max_vram_mb is not None
+                            else "vram~n/a"
                         )
-                else:
-                    for n_idx in batch.node_indices:
+                        r_s = (
+                            f"rss~{wf_est.max_rss_mb}MB"
+                            if wf_est.max_rss_mb is not None
+                            else "rss~n/a"
+                        )
+                        partial_s = "+" if wf_est.is_lower_bound else ""
+                        wf_pred_note = (
+                            f" [pred: ~{wf_est.total_wall_s:.2f}s{partial_s}, {v_s}, {r_s}]"
+                        )
+                    wf_timeout: int | None = None
+                    if budget > _ZERO and (est is None or est <= budget):
+                        try:
+                            wf_timeout = compute_task_timeout_s(cr_target, budget)
+                        except BudgetExceededError:
+                            wf_timeout = None
+                    wf_max_cost = (
+                        compute_max_cost_usd(cr_target, budget, wf_timeout)
+                        if wf_timeout is not None
+                        else None
+                    )
+                    wf_hdr = _format_cloud_target_summary(
+                        cr_target.name,
+                        est_cost=est,
+                        cost_usd_per_hour=cr_target.cost_usd_per_hour,
+                        max_cost_usd=wf_max_cost,
+                        task_timeout_s=wf_timeout,
+                        is_lower_bound=wf_est.is_lower_bound,
+                    )
+                    stdout.write(
+                        f"  workflow {wf_name} (dynamic DAG) -> {wf_hdr}{wf_pred_note}\n"
+                    )
+                    for entry in planner.entries:
                         _emit_planned_entry(
-                            opt.entries[n_idx],
+                            entry,
                             indent="    ",
                             local_has_backing=(store.backing_dir is not None),
                             stdout=stdout,
                         )
-            if not planner.traced_complete:
-                stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
-            if opt.blocked_error is not None:
-                raise opt.blocked_error
-            return 0
-        if any(e.blocked_error is not None or e.target_tier is None for e in planner.entries):
-            stdout.write(f"  workflow {wf_name} (dynamic DAG):\n")
-        else:
-            stdout.write(f"  workflow {wf_name} (dynamic DAG) -> local ($0.00)\n")
-        wf_failed: BudgetExceededError | NoQualifiedTargetError | None = None
-        for entry in planner.entries:
-            if wf_failed is None and entry.blocked_error is not None:
-                wf_failed = entry.blocked_error
-            _emit_planned_entry(
-                entry,
-                indent="    ",
-                local_has_backing=(store.backing_dir is not None),
-                stdout=stdout,
-            )
-        if not planner.traced_complete:
-            stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
-        if wf_failed is not None:
-            raise wf_failed
-        return 0
+                    if not planner.traced_complete:
+                        stdout.write(
+                            "    ... (dynamic branch depends on uncached stage output)\n"
+                        )
+                    if budget <= _ZERO or (est is not None and est > budget):
+                        cost_s = f"${est:.2f}" if est is not None else "UNKNOWN"
+                        raise BudgetExceededError(
+                            f"Target {cr_target.name!r} estimated cost {cost_s} "
+                            f"exceeds budget ${budget:.2f}"
+                        )
+                    compute_task_timeout_s(cr_target, budget)
+                    return 0
 
-    planner = _make_plan_executor(
-        exec_target, platform, args, local_store=store, budget=budget, stderr=stderr
-    )
-    planner.trace(target, plan_kw)
-    for entry in planner.entries:
-        _emit_planned_entry(
-            entry,
-            indent="  ",
-            local_has_backing=(store.backing_dir is not None),
-            stdout=stdout,
-        )
-        if entry.blocked_error is not None:
-            raise entry.blocked_error
-    return 0
+            with _make_plan_executor(
+                exec_target, platform, args, local_store=store, budget=budget, stderr=stderr
+            ) as planner:
+                planner.trace(target, plan_kw)
+                if exec_target == "auto" and platform.targets:
+                    opt = optimize_workflow_plan(
+                        planner.traced_nodes,
+                        planner.entries,
+                        platform=platform,
+                        candidates=planner.candidates,
+                        policy=policy,
+                        budget_usd=budget,
+                        traced_complete=planner.traced_complete,
+                        io_reader=store,
+                    )
+                    cand_names = ", ".join(c.node for c in planner.candidates)
+                    tot_parts: list[str] = []
+                    if opt.total_wall_s is not None:
+                        tot_parts.append(f"~{opt.total_wall_s:.1f}s")
+                    if opt.total_cost_usd is not None:
+                        tot_parts.append(f"~${opt.total_cost_usd:.2f}")
+                    tot_s = f"; total {', '.join(tot_parts)}" if tot_parts else ""
+                    stdout.write(
+                        f"  workflow {wf_name} (auto per-stage routing; "
+                        f"candidates: {cand_names}{tot_s}):\n"
+                    )
+                    batch_num = 0
+                    for batch in opt.batches:
+                        if batch.kind == "cloud_batch" and len(batch.node_indices) > 1:
+                            batch_num += 1
+                            ov = batch.container_overhead
+                            b_parts = [f"{len(batch.node_indices)} stages coalesced"]
+                            if (
+                                ov.hydrate_bytes > 0
+                                or ov.cold_start_s > 0.0
+                                or ov.unoverlapped_mirror_s > 0.0
+                            ):
+                                b_parts.append(
+                                    f"io/cold ~{ov.total_overhead_s:.1f}s/${ov.overhead_usd:.2f} "
+                                    f"(hydrate {format_bytes(ov.hydrate_bytes)})"
+                                )
+                            if batch.total_wall_s is not None and batch.total_cost_usd is not None:
+                                b_parts.append(
+                                    f"est ~{batch.total_wall_s:.1f}s/${batch.total_cost_usd:.2f}"
+                                )
+                            if (
+                                batch.coalesced_saved_s >= 0.1
+                                or batch.coalesced_saved_usd >= Decimal("0.01")
+                            ):
+                                b_parts.append(
+                                    f"saves ~{batch.coalesced_saved_s:.1f}s/"
+                                    f"${batch.coalesced_saved_usd:.2f} vs split"
+                                )
+                            stdout.write(
+                                f"    [batch #{batch_num}: {batch.target_node} — "
+                                f"{'; '.join(b_parts)}]\n"
+                            )
+                            for n_idx in batch.node_indices:
+                                _emit_planned_entry(
+                                    opt.entries[n_idx],
+                                    indent="      ",
+                                    local_has_backing=(store.backing_dir is not None),
+                                    stdout=stdout,
+                                )
+                        else:
+                            for n_idx in batch.node_indices:
+                                _emit_planned_entry(
+                                    opt.entries[n_idx],
+                                    indent="    ",
+                                    local_has_backing=(store.backing_dir is not None),
+                                    stdout=stdout,
+                                )
+                    if not planner.traced_complete:
+                        stdout.write(
+                            "    ... (dynamic branch depends on uncached stage output)\n"
+                        )
+                    if opt.blocked_error is not None:
+                        raise opt.blocked_error
+                    return 0
+                if any(
+                    e.blocked_error is not None or e.target_tier is None for e in planner.entries
+                ):
+                    stdout.write(f"  workflow {wf_name} (dynamic DAG):\n")
+                else:
+                    stdout.write(f"  workflow {wf_name} (dynamic DAG) -> local ($0.00)\n")
+                wf_failed: BudgetExceededError | NoQualifiedTargetError | None = None
+                for entry in planner.entries:
+                    if wf_failed is None and entry.blocked_error is not None:
+                        wf_failed = entry.blocked_error
+                    _emit_planned_entry(
+                        entry,
+                        indent="    ",
+                        local_has_backing=(store.backing_dir is not None),
+                        stdout=stdout,
+                    )
+                if not planner.traced_complete:
+                    stdout.write("    ... (dynamic branch depends on uncached stage output)\n")
+                if wf_failed is not None:
+                    raise wf_failed
+                return 0
+
+        with _make_plan_executor(
+            exec_target, platform, args, local_store=store, budget=budget, stderr=stderr
+        ) as planner:
+            planner.trace(target, plan_kw)
+            for entry in planner.entries:
+                _emit_planned_entry(
+                    entry,
+                    indent="  ",
+                    local_has_backing=(store.backing_dir is not None),
+                    stdout=stdout,
+                )
+                if entry.blocked_error is not None:
+                    raise entry.blocked_error
+        return 0
 
 
 def _cmd_exec_spec(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
@@ -1436,7 +1457,8 @@ def _cmd_history(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> i
                         seen.add(spec.name)
                         resolved_targets.append(spec)
             for cr_t in resolved_targets:
-                n_ins = sync_telemetry_from_target(_make_gcs_cas_client(cr_t), store)
+                with _make_gcs_cas_client(cr_t) as cas:
+                    n_ins = sync_telemetry_from_target(cas, store)
                 sync_notes.append(f"Synced {n_ins} stage run(s) from {cr_t.name}")
         rows = store.query_stage_runs(
             op_substr=args.op,
@@ -1543,10 +1565,10 @@ def _cmd_smoke(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         with _open_local_store(
             args.cas_dir, getattr(args, "backing_cas_dir", None), async_backing=False
         ) as store:
-            cr_ex = _make_cloudrun_executor(
+            with _make_cloudrun_executor(
                 cr_target, platform, args, local_store=store, stderr=stderr
-            )
-            outcome, report = run_cloudrun_smoke(cr_ex, budget_usd=budget)
+            ) as cr_ex:
+                outcome, report = run_cloudrun_smoke(cr_ex, budget_usd=budget)
         cuda_info = report.get("cuda") or {}
         cuda_tag = (
             f"cuda={cuda_info.get('device_name', 'ok')}({cuda_info.get('total_vram_mb')}MiB)"

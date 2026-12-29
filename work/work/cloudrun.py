@@ -648,6 +648,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 dirty=is_dirty,
                 pinned_env=env_spec.name,
                 cloudrun_executor_factory=lambda _t: silent_self,
+                owns_cloudrun_executors=False,
                 stderr=self.stderr,
             )
             planner.trace(target_obj, call_kwargs)

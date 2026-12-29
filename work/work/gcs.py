@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, Self, runtime_checkable
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
 from .gcs_http import (
@@ -107,6 +107,11 @@ def _is_precondition_failed(stderr: str) -> bool:
     if _GCS_INFRA_ERR_RE.search(sanitized):
         return False
     return bool(_GCS_PRECOND_RE.search(sanitized))
+
+
+@runtime_checkable
+class _ClosableTransport(Protocol):
+    def close(self) -> None: ...
 
 
 class GcsTransport(Protocol):
@@ -657,3 +662,13 @@ class GcsCasClient:
             if "/" not in rel and _RUN_ID_RE.match(rel):
                 run_ids.append(rel)
         return sorted(set(run_ids))
+
+    def close(self) -> None:
+        if isinstance(self.transport, _ClosableTransport):
+            self.transport.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

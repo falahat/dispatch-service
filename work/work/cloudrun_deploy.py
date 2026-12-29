@@ -19,7 +19,13 @@ from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, TextIO, TypeVar
 
-from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, VpcEgressMode
+from .config import (
+    CloudRunTargetSpec,
+    EnvLock,
+    PlatformConfig,
+    VpcEgressMode,
+    _validate_vpc_config,
+)
 from .gcs import _win_to_wsl_path, resolve_gcloud_command
 from .hashing import canonical_json, sha256_bytes
 from .stage import Stage, Workflow, output_dir, stage
@@ -425,6 +431,14 @@ class CloudRunJobSpec:
     vpc_subnet: str | None = None
     vpc_egress: VpcEgressMode | None = None
 
+    def __post_init__(self) -> None:
+        _validate_vpc_config(
+            f"Cloud Run job spec {self.job!r}",
+            self.vpc_network,
+            self.vpc_subnet,
+            self.vpc_egress,
+        )
+
     def to_canonical_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "kind": "work_cloudrun_job_spec/v1",
@@ -512,15 +526,18 @@ class CloudRunJobSpec:
         for vol in self.volumes:
             cmd.append(vol.add_volume_flag())
             cmd.append(vol.add_volume_mount_flag())
-        if self.vpc_egress is not None and self.vpc_network is None and self.vpc_subnet is None:
-            raise ValueError("Cloud Run job spec vpc_egress requires vpc_network or vpc_subnet")
         if self.vpc_network is not None or self.vpc_subnet is not None:
-            if self.vpc_network is not None:
-                cmd.append(f"--network={self.vpc_network}")
-            if self.vpc_subnet is not None:
-                cmd.append(f"--subnet={self.vpc_subnet}")
-            if self.vpc_egress is not None:
-                cmd.append(f"--vpc-egress={self.vpc_egress}")
+            if action == "update":
+                cmd.append(f"--network={self.vpc_network or ''}")
+                cmd.append(f"--subnet={self.vpc_subnet or ''}")
+                cmd.append(f"--vpc-egress={self.vpc_egress or 'private-ranges-only'}")
+            else:
+                if self.vpc_network is not None:
+                    cmd.append(f"--network={self.vpc_network}")
+                if self.vpc_subnet is not None:
+                    cmd.append(f"--subnet={self.vpc_subnet}")
+                if self.vpc_egress is not None:
+                    cmd.append(f"--vpc-egress={self.vpc_egress}")
         elif action == "update":
             cmd.append("--clear-network")
         cmd.append("--quiet")

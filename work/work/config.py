@@ -58,6 +58,39 @@ def _validate_gcp_ident(field_name: str, value: str) -> str:
     return value
 
 
+def _validate_vpc_config(
+    owner: str,
+    vpc_network: str | None,
+    vpc_subnet: str | None,
+    vpc_egress: str | None,
+) -> tuple[str | None, str | None, VpcEgressMode | None]:
+    """Strictly validate Direct VPC fields; reject empty/whitespace strings loudly."""
+    if vpc_network is not None:
+        if not isinstance(vpc_network, str) or not _GCP_IDENT_RE.match(vpc_network):
+            raise ValueError(f"Invalid {owner} vpc_network: {vpc_network!r}")
+    if vpc_subnet is not None:
+        if not isinstance(vpc_subnet, str) or not _GCP_IDENT_RE.match(vpc_subnet):
+            raise ValueError(f"Invalid {owner} vpc_subnet: {vpc_subnet!r}")
+    egress_typed: VpcEgressMode | None = None
+    if vpc_egress is not None:
+        if not isinstance(vpc_egress, str) or vpc_egress not in (
+            "private-ranges-only",
+            "all-traffic",
+        ):
+            raise ValueError(
+                f"Invalid {owner} vpc_egress: {vpc_egress!r}; "
+                "expected 'private-ranges-only' or 'all-traffic'"
+            )
+        egress_typed = (
+            "all-traffic" if vpc_egress == "all-traffic" else "private-ranges-only"
+        )
+    if egress_typed is not None and vpc_network is None and vpc_subnet is None:
+        raise ValueError(
+            f"{owner} sets vpc_egress={egress_typed!r} without vpc_network or vpc_subnet"
+        )
+    return vpc_network, vpc_subnet, egress_typed
+
+
 def _validate_gcs_prefix(field_name: str, prefix: str) -> str:
     if not isinstance(prefix, str):
         raise ValueError(f"Invalid Cloud Run {field_name}: {prefix!r}")
@@ -220,35 +253,12 @@ class CloudRunTargetSpec:
                     f"cold_start_s must be a finite number >= 0 or None, got {self.cold_start_s!r}"
                 )
             object.__setattr__(self, "cold_start_s", float(self.cold_start_s))
-        for fname in ("vpc_network", "vpc_subnet"):
-            raw_v = getattr(self, fname)
-            if raw_v is not None:
-                if not isinstance(raw_v, str):
-                    raise ValueError(f"Invalid Cloud Run target {fname}: {raw_v!r}")
-                cleaned_v = raw_v.strip()
-                if not cleaned_v:
-                    object.__setattr__(self, fname, None)
-                else:
-                    _validate_gcp_ident(fname, cleaned_v)
-                    object.__setattr__(self, fname, cleaned_v)
-        if self.vpc_egress is not None:
-            if not isinstance(self.vpc_egress, str):
-                raise ValueError(f"Invalid Cloud Run target vpc_egress: {self.vpc_egress!r}")
-            cleaned_ve = self.vpc_egress.strip()
-            if not cleaned_ve:
-                object.__setattr__(self, "vpc_egress", None)
-            elif cleaned_ve not in ("private-ranges-only", "all-traffic"):
-                raise ValueError(
-                    f"Invalid Cloud Run target vpc_egress: {self.vpc_egress!r}; "
-                    "expected 'private-ranges-only' or 'all-traffic'"
-                )
-            else:
-                object.__setattr__(self, "vpc_egress", cleaned_ve)
-        if self.vpc_egress is not None and self.vpc_network is None and self.vpc_subnet is None:
-            raise ValueError(
-                f"Cloud Run target {self.name!r} sets vpc_egress={self.vpc_egress!r} "
-                "without vpc_network or vpc_subnet"
-            )
+        _validate_vpc_config(
+            f"Cloud Run target {self.name!r}",
+            self.vpc_network,
+            self.vpc_subnet,
+            self.vpc_egress,
+        )
 
 
 @dataclass(frozen=True)
@@ -419,18 +429,9 @@ def load_platform_config(path: Path) -> PlatformConfig:
             raise ValueError(
                 f"[targets.{name}] vpc_egress must be a string, got {raw_vpc_eg!r}"
             )
-        vpc_eg_typed: VpcEgressMode | None
-        if raw_vpc_eg is None or not raw_vpc_eg.strip():
-            vpc_eg_typed = None
-        elif raw_vpc_eg.strip() == "all-traffic":
-            vpc_eg_typed = "all-traffic"
-        elif raw_vpc_eg.strip() == "private-ranges-only":
-            vpc_eg_typed = "private-ranges-only"
-        else:
-            raise ValueError(
-                f"[targets.{name}] invalid vpc_egress {raw_vpc_eg!r}; "
-                "expected 'private-ranges-only' or 'all-traffic'"
-            )
+        _, _, vpc_eg_typed = _validate_vpc_config(
+            f"[targets.{name}]", raw_vpc_net, raw_vpc_sub, raw_vpc_eg
+        )
         targets[name] = CloudRunTargetSpec(
             name=name,
             kind="cloudrun",

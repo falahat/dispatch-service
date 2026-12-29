@@ -1385,6 +1385,41 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     assert "--vpc-egress=all-traffic" in create_args
     assert "--clear-network" not in create_args
 
+    # Update with partial VPC explicitly clears omitted fields so stale values never linger!
+    net_only_spec = CloudRunJobSpec(
+        **{**base_spec.__dict__, "vpc_network": "default", "vpc_subnet": None, "vpc_egress": None}
+    )
+    net_only_create = net_only_spec.build_gcloud_args("create")
+    assert "--network=default" in net_only_create
+    assert not any(a.startswith(("--subnet", "--vpc-egress")) for a in net_only_create)
+    net_only_update = net_only_spec.build_gcloud_args("update")
+    assert "--network=default" in net_only_update
+    assert "--subnet=" in net_only_update
+    assert "--vpc-egress=private-ranges-only" in net_only_update
+    assert "--clear-network" not in net_only_update
+
+    sub_only_spec = CloudRunJobSpec(
+        **{**base_spec.__dict__, "vpc_network": None, "vpc_subnet": "my-sub", "vpc_egress": None}
+    )
+    sub_only_update = sub_only_spec.build_gcloud_args("update")
+    assert "--network=" in sub_only_update
+    assert "--subnet=my-sub" in sub_only_update
+    assert "--vpc-egress=private-ranges-only" in sub_only_update
+    assert "--clear-network" not in sub_only_update
+
+    net_all_egress_spec = CloudRunJobSpec(
+        **{
+            **base_spec.__dict__,
+            "vpc_network": "default",
+            "vpc_subnet": None,
+            "vpc_egress": "all-traffic",
+        }
+    )
+    net_all_egress_update = net_all_egress_spec.build_gcloud_args("update")
+    assert "--network=default" in net_all_egress_update
+    assert "--subnet=" in net_all_egress_update
+    assert "--vpc-egress=all-traffic" in net_all_egress_update
+
     # Target without VPC omits --network/--clear-network on create, emits --clear-network on update!
     base_create = base_spec.build_gcloud_args("create")
     assert not any(a.startswith(("--network", "--subnet", "--vpc-egress")) for a in base_create)
@@ -1392,18 +1427,47 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     base_update = base_spec.build_gcloud_args("update")
     assert "--clear-network" in base_update
 
-    # Fail-loud validation on invalid VPC fields and vpc_egress without network/subnet!
+    # Fail-loud validation on invalid/empty/whitespace VPC fields on BOTH TargetSpec AND JobSpec!
     bad_vpc_cases: tuple[dict[str, Any], ...] = (
         {"vpc_egress": "all-traffic"},
         {"vpc_network": "default", "vpc_egress": "invalid-mode"},
         {"vpc_network": "--bad-flag"},
         {"vpc_subnet": "bad subnet"},
+        {"vpc_network": ""},
+        {"vpc_network": "   "},
+        {"vpc_network": " default "},
+        {"vpc_subnet": ""},
+        {"vpc_subnet": "  "},
+        {"vpc_network": "default", "vpc_egress": ""},
+        {"vpc_network": "default", "vpc_egress": "   "},
+        {"vpc_network": "default", "vpc_egress": " all-traffic "},
     )
     for bad_kw in bad_vpc_cases:
         with pytest.raises(ValueError):
             CloudRunTargetSpec(
                 name="bad-vpc", project="p", region="r", job="j", bucket="b", **bad_kw
             )
+        with pytest.raises(ValueError):
+            CloudRunJobSpec(**{**base_spec.__dict__, **bad_kw})
+
+    # TOML loader also rejects empty/whitespace VPC strings loudly (zero silent coercion to None)!
+    for bad_toml_line in (
+        'vpc_network = ""\n',
+        'vpc_network = "   "\n',
+        'vpc_subnet = ""\n',
+        'vpc_network = "default"\nvpc_egress = ""\n',
+        'vpc_network = "default"\nvpc_egress = "   "\n',
+    ):
+        empty_toml = tmp_path / "empty_vpc.toml"
+        empty_toml.write_text(
+            '[project]\nname = "demo"\ndefault_env = "pose"\n'
+            '[envs.pose]\nimage = "img"\nbase_abi = "cu130"\n'
+            '[targets.t]\nkind = "cloudrun"\nproject = "p"\nregion = "r"\njob = "j"\nbucket = "b"\n'
+            + bad_toml_line,
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            load_platform_config(empty_toml)
 
     # Readonly /weights GCSFuse mount_options validation & spec_hash sensitivity!
     plain_weights = CloudRunVolumeSpec(

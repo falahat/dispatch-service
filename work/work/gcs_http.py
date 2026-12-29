@@ -20,9 +20,10 @@ import time
 import urllib.parse
 import uuid
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Self, TypeVar
 
@@ -701,14 +702,26 @@ class _StaleConnectionError(RuntimeError):
     """Internal signal for a pooled keep-alive socket closed by peer before response."""
 
 
+@dataclass(slots=True)
+class _DownloadPoolState:
+    """Shared download-pool lifecycle synchronized with `GcsDirectBlobBackend.close()`."""
+
+    cond: threading.Condition
+    holder: list[ThreadPoolExecutor | None]
+    closed: bool = False
+    active_borrows: int = 0
+
+
 def _close_backend_resources(
     pool: _HttpConnPool,
-    dl_pool_lock: threading.Lock,
-    dl_pool_holder: list[ThreadPoolExecutor | None],
+    dl_state: _DownloadPoolState,
 ) -> None:
-    with dl_pool_lock:
-        dl_pool = dl_pool_holder[0]
-        dl_pool_holder[0] = None
+    with dl_state.cond:
+        dl_state.closed = True
+        while dl_state.active_borrows > 0:
+            dl_state.cond.wait()
+        dl_pool = dl_state.holder[0]
+        dl_state.holder[0] = None
     if dl_pool is not None:
         dl_pool.shutdown(wait=True)
     pool.close()
@@ -740,13 +753,16 @@ class GcsDirectBlobBackend:
         )
         self._dl_pool_lock = threading.Lock()
         self._dl_pool_holder: list[ThreadPoolExecutor | None] = [None]
+        self._dl_pool_state = _DownloadPoolState(
+            cond=threading.Condition(self._dl_pool_lock),
+            holder=self._dl_pool_holder,
+        )
         self._dl_pool_workers: int = max(1, _DIRECT_DOWNLOAD_WORKERS)
         self._pool_finalizer = weakref.finalize(
             self,
             _close_backend_resources,
             self._pool,
-            self._dl_pool_lock,
-            self._dl_pool_holder,
+            self._dl_pool_state,
         )
         self._retry_base_delay_s = max(0.0, float(retry_base_delay_s))
         self._upload_sem = threading.BoundedSemaphore(_DIRECT_UPLOAD_WORKERS)
@@ -760,15 +776,35 @@ class GcsDirectBlobBackend:
             )
             self._get_token = lambda stale: provider.get_token(stale_token=stale)
 
+    def _get_download_pool_locked(self) -> ThreadPoolExecutor:
+        st = self._dl_pool_state
+        if st.closed:
+            raise RuntimeError("GcsDirectBlobBackend is closed")
+        pool = st.holder[0]
+        if pool is None:
+            pool = ThreadPoolExecutor(
+                max_workers=self._dl_pool_workers, thread_name_prefix="work-gcs-dl"
+            )
+            st.holder[0] = pool
+        return pool
+
     def _get_download_pool(self) -> ThreadPoolExecutor:
-        with self._dl_pool_lock:
-            pool = self._dl_pool_holder[0]
-            if pool is None:
-                pool = ThreadPoolExecutor(
-                    max_workers=self._dl_pool_workers, thread_name_prefix="work-gcs-dl"
-                )
-                self._dl_pool_holder[0] = pool
-            return pool
+        with self._dl_pool_state.cond:
+            return self._get_download_pool_locked()
+
+    @contextmanager
+    def _borrow_download_pool(self) -> Iterator[ThreadPoolExecutor]:
+        st = self._dl_pool_state
+        with st.cond:
+            pool = self._get_download_pool_locked()
+            st.active_borrows += 1
+        try:
+            yield pool
+        finally:
+            with st.cond:
+                st.active_borrows -= 1
+                if st.active_borrows == 0:
+                    st.cond.notify_all()
 
     def blob_object(self, digest: str) -> str:
         h = validate_digest(digest)
@@ -976,9 +1012,13 @@ class GcsDirectBlobBackend:
         *,
         max_workers: int | None = None,
         cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise _HydrationCancelled()
+        with self._dl_pool_state.cond:
+            if self._dl_pool_state.closed:
+                raise RuntimeError("GcsDirectBlobBackend is closed")
         obj = self.blob_object(digest)
         chunk_bytes = _DIRECT_DOWNLOAD_CHUNK_BYTES
         eff_max_workers = _DIRECT_DOWNLOAD_WORKERS if max_workers is None else max_workers
@@ -986,23 +1026,20 @@ class GcsDirectBlobBackend:
             return self._download_whole_to_temp(
                 obj, digest, tmp, size, cancel_event=cancel_event
             )
-        shared_pool = (
-            self._get_download_pool()
-            if eff_max_workers >= self._dl_pool_workers
-            else None
-        )
-        return _hydrate_chunks_to_temp(
-            tmp,
-            size,
-            chunk_bytes=chunk_bytes,
-            max_workers=eff_max_workers,
-            max_inflight_cap=_DIRECT_DOWNLOAD_MAX_INFLIGHT,
-            read_chunk=lambda off, ln, _last: self._download_range(
-                obj, digest, off, ln, total_size=size, cancel_event=cancel_event
-            ),
-            chunk_pool=shared_pool,
-            cancel_event=cancel_event,
-        )
+        with self._borrow_download_pool() as shared_pool:
+            return _hydrate_chunks_to_temp(
+                tmp,
+                size,
+                chunk_bytes=chunk_bytes,
+                max_workers=eff_max_workers,
+                max_inflight_cap=_DIRECT_DOWNLOAD_MAX_INFLIGHT,
+                read_chunk=lambda off, ln, _last: self._download_range(
+                    obj, digest, off, ln, total_size=size, cancel_event=cancel_event
+                ),
+                chunk_pool=shared_pool,
+                cancel_event=cancel_event,
+                mem_sem=mem_sem,
+            )
 
     def _upload_file_slice(
         self,

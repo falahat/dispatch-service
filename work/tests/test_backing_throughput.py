@@ -1180,4 +1180,266 @@ def test_posix_decoupled_pwrite_eliminates_hol_stall_and_joins_before_close(
     assert use_after_close == []
 
 
+def test_windows_shared_pool_prompt_cancel_and_zero_orphan_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-POSIX `_hydrate_chunks_to_temp` cancels promptly & drains running shared-pool tasks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    chunk_sz = 16 * 1024
+    n_chunks = 6
+    payload = _deterministic_bytes(chunk_sz * (n_chunks - 1) + 333, seed=414)
+
+    # 1. Prompt cancellation with a 1-worker shared pool:
+    #    Chunk 0 runs while chunks 1..3 are queued; setting cancel_ev causes the main loop to
+    #    wake within ~50ms, cancel queued chunks BEFORE chunk 0 exits, and join chunk 0 before
+    #    returning so active_tasks == 0 and queued chunks NEVER execute!
+    cancel_ev = threading.Event()
+    chunk0_entered = threading.Event()
+    state_lock = threading.Lock()
+    active_tasks = 0
+    started_chunks: set[int] = set()
+
+    def _cancel_read(offset: int, length: int, _is_last: bool) -> bytes:
+        nonlocal active_tasks
+        idx = offset // chunk_sz
+        with state_lock:
+            active_tasks += 1
+            started_chunks.add(idx)
+        try:
+            if idx == 0:
+                chunk0_entered.set()
+                # Wait for cancel_ev, then stay busy 0.15s (> 50ms poll) so main loop MUST wake
+                # from wait_futures(..., timeout=0.05) and cancel queued chunks while chunk 0 runs!
+                assert cancel_ev.wait(timeout=5.0)
+                time.sleep(0.15)
+            return payload[offset : offset + length]
+        finally:
+            with state_lock:
+                active_tasks -= 1
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-win-cancel") as shared_1:
+        def _fire_cancel() -> None:
+            assert chunk0_entered.wait(timeout=5.0)
+            cancel_ev.set()
+
+        t_trig = threading.Thread(target=_fire_cancel, daemon=True)
+        t_trig.start()
+        t0 = time.monotonic()
+        with pytest.raises(store_mod._HydrationCancelled):
+            store_mod._hydrate_chunks_to_temp(
+                tmp_path / "win_cancel.tmp",
+                len(payload),
+                chunk_bytes=chunk_sz,
+                max_workers=3,
+                max_inflight_cap=4,
+                read_chunk=_cancel_read,
+                chunk_pool=shared_1,
+                cancel_event=cancel_ev,
+            )
+        elapsed = time.monotonic() - t0
+        t_trig.join(timeout=5.0)
+        with state_lock:
+            assert active_tasks == 0, "Orphan task still running in shared pool after cancel!"
+            assert started_chunks == {0}, (
+                f"Queued chunks were not cancelled promptly while chunk 0 ran: {started_chunks}"
+            )
+        assert elapsed < 2.0
+
+    # 2. Chunk error with a 2-worker shared pool joins already-running sibling task before exit!
+    err_lock = threading.Lock()
+    err_active = 0
+    chunk1_entered = threading.Event()
+    chunk1_finished = threading.Event()
+
+    def _err_read(offset: int, length: int, _is_last: bool) -> bytes:
+        nonlocal err_active
+        idx = offset // chunk_sz
+        with err_lock:
+            err_active += 1
+        try:
+            if idx == 1:
+                chunk1_entered.set()
+                time.sleep(0.12)
+                chunk1_finished.set()
+                return payload[offset : offset + length]
+            if idx == 0:
+                assert chunk1_entered.wait(timeout=5.0)
+                raise IntegrityError("win chunk 0 boom")
+            return payload[offset : offset + length]
+        finally:
+            with err_lock:
+                err_active -= 1
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-win-err") as shared_2:
+        with pytest.raises(IntegrityError, match="win chunk 0 boom"):
+            store_mod._hydrate_chunks_to_temp(
+                tmp_path / "win_err.tmp",
+                len(payload),
+                chunk_bytes=chunk_sz,
+                max_workers=2,
+                max_inflight_cap=3,
+                read_chunk=_err_read,
+                chunk_pool=shared_2,
+            )
+        assert chunk1_finished.is_set(), "Returned before running chunk 1 finished!"
+        with err_lock:
+            assert err_active == 0
+
+
+def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared `mem_sem` caps total `ready_mem` chunks across concurrent POSIX blobs with 0 deadlock."""
+    chunk_sz = 16 * 1024
+    max_cap = 4
+    n_blobs = 4
+    n_chunks = 8
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 12)
+    monkeypatch.setattr(store_mod, "_HYDRATE_MAX_INFLIGHT", max_cap)
+
+    fd_lock = threading.Lock()
+    next_fd = 7000
+    open_fds: dict[int, tuple[Path, bytearray]] = {}
+
+    def _fake_open(path_str: str, flags: int, mode: int = 0o600) -> int:
+        nonlocal next_fd
+        p = Path(path_str)
+        if p.exists():
+            raise FileExistsError(path_str)
+        p.write_bytes(b"")
+        with fd_lock:
+            fd = next_fd
+            next_fd += 1
+            open_fds[fd] = (p, bytearray())
+            return fd
+
+    def _fake_ftruncate(fd: int, length: int) -> None:
+        with fd_lock:
+            p, buf = open_fds[fd]
+            buf[:] = bytearray(length)
+            open_fds[fd] = (p, buf)
+
+    def _fake_pwrite_all(wfd: int, data: bytes, offset: int) -> None:
+        with fd_lock:
+            _, buf = open_fds[wfd]
+            buf[offset : offset + len(data)] = data
+
+    def _fake_pread_all(rfd: int, length: int, offset: int) -> bytes:
+        with fd_lock:
+            _, buf = open_fds[rfd]
+            return bytes(buf[offset : offset + length])
+
+    def _fake_close(fd: int) -> None:
+        with fd_lock:
+            p, buf = open_fds.pop(fd)
+        p.write_bytes(bytes(buf))
+
+    spilled_ev = threading.Event()
+
+    class _TrackedSem(threading.BoundedSemaphore):
+        def __init__(self, value: int) -> None:
+            super().__init__(value)
+            self._tlock = threading.Lock()
+            self.in_use = 0
+            self.peak = 0
+            self.spills = 0
+
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            ok = super().acquire(blocking=blocking, timeout=timeout)
+            with self._tlock:
+                if ok:
+                    self.in_use += 1
+                    self.peak = max(self.peak, self.in_use)
+                elif not blocking:
+                    self.spills += 1
+                    if self.spills >= 2:
+                        spilled_ev.set()
+            return ok
+
+        def release(self, n: int = 1) -> None:
+            with self._tlock:
+                self.in_use -= n
+            super().release(n)
+
+    created_sems: list[_TrackedSem] = []
+    orig_bsem = threading.BoundedSemaphore
+
+    def _make_sem(val: int = 1) -> _TrackedSem:
+        s = _TrackedSem(val)
+        created_sems.append(s)
+        return s
+
+    backing = tmp_path / "backing_ram"
+    blobs = [_deterministic_bytes(chunk_sz * (n_chunks - 1) + 512 + i, seed=500 + i) for i in range(n_blobs)]
+    digests = [_seed_backing_blob(backing, b) for b in blobs]
+    hints = {d: len(b) for d, b in zip(digests, blobs, strict=True)}
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "open", _fake_open)
+    monkeypatch.setattr(os, "ftruncate", _fake_ftruncate)
+    monkeypatch.setattr(os, "close", _fake_close)
+    monkeypatch.setattr(store_mod, "_pwrite_all", _fake_pwrite_all)
+    monkeypatch.setattr(store_mod, "_pread_all", _fake_pread_all)
+
+    # Stall chunk 0 of each blob briefly so chunks 1..N race for ready_mem permits across blobs!
+    orig_read_chunk = store_mod._read_file_chunk
+    blobs_by_hex = {d.split(":", 1)[1]: b for d, b in zip(digests, blobs, strict=True)}
+
+    def _staggered_read(path: Path, offset: int, length: int, *, check_eof: bool = False) -> bytes:
+        if offset == 0:
+            assert spilled_ev.wait(timeout=5.0), "Expected concurrent blobs to hit shared mem_sem cap"
+        raw = blobs_by_hex[path.name]
+        return raw[offset : offset + length]
+
+    monkeypatch.setattr(store_mod, "_read_file_chunk", _staggered_read)
+    monkeypatch.setattr(threading, "BoundedSemaphore", _make_sem)
+    try:
+        with LocalStore(tmp_path / "cas_ram", backing_dir=backing) as st:
+            hb, hn = st.prefetch_blobs(digests, size_hints=hints)
+            assert hn == n_blobs
+            assert hb == sum(len(b) for b in blobs)
+            for d, b in zip(digests, blobs, strict=True):
+                assert st.blob_path(d).read_bytes() == b
+        assert len(created_sems) == 1, f"Expected 1 shared mem_sem across {n_blobs} blobs"
+        shared = created_sems[0]
+        assert 0 < shared.peak <= max_cap
+        assert shared.spills > 0, "Expected over-budget chunks to spill cleanly to disk"
+        assert shared.in_use == 0, f"Leaked semaphore permits: {shared.in_use}"
+
+        # Also verify zero permit leaks on mid-flight cancellation!
+        cancel_sem = _TrackedSem(max_cap)
+        cancel_ev = threading.Event()
+        got_permit = threading.Event()
+
+        def _read_then_cancel(offset: int, length: int, _is_last: bool) -> bytes:
+            idx = offset // chunk_sz
+            if idx == 0:
+                assert got_permit.wait(timeout=5.0)
+                cancel_ev.set()
+            elif idx == 1:
+                threading.Timer(0.02, got_permit.set).start()
+            return blobs[0][offset : offset + length]
+
+        with pytest.raises(store_mod._HydrationCancelled):
+            store_mod._hydrate_chunks_to_temp(
+                tmp_path / "cancel_sem.tmp",
+                len(blobs[0]),
+                chunk_bytes=chunk_sz,
+                max_workers=3,
+                max_inflight_cap=max_cap,
+                read_chunk=_read_then_cancel,
+                cancel_event=cancel_ev,
+                mem_sem=cancel_sem,
+            )
+        assert cancel_sem.in_use == 0, f"Leaked semaphore permits on cancel: {cancel_sem.in_use}"
+        assert not open_fds
+    finally:
+        monkeypatch.setattr(threading, "BoundedSemaphore", orig_bsem)
+        monkeypatch.setattr(store_mod, "_read_file_chunk", orig_read_chunk)
+
+
+
 

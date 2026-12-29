@@ -2135,3 +2135,119 @@ def test_prefetch_refs_skips_pre_stat_and_overlaps_multi_blob_shared_pool(
         assert backend._pool._closed is True
         assert backend._dl_pool_holder[0] is None
 
+
+def test_direct_gcs_download_pool_closed_guard_concurrent_close_and_always_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared pool is always reused, waits for active borrows on close(), & fails loud post-close."""
+    chunk_sz = 32 * 1024
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_WORKERS", 6)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_MAX_INFLIGHT", 10)
+
+    with _MockGcsServer("demo-bucket") as srv:
+        cas_prefix = "staging/cas"
+        big_data = _pattern_bytes(chunk_sz * 4 + 91, seed=88)
+        big_digest = srv.seed_blob(cas_prefix, big_data)
+        small_data = _pattern_bytes(1024, seed=89)
+        small_digest = srv.seed_blob(cas_prefix, small_data)
+
+        backend = GcsDirectBlobBackend(
+            "demo-bucket",
+            cas_prefix,
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        )
+        # 1. max_workers < _dl_pool_workers STILL reuses the shared download pool!
+        tmp1 = tmp_path / "sub_workers.tmp"
+        assert (
+            backend.hydrate_blob_to_temp(big_digest, tmp1, len(big_data), max_workers=2)
+            == big_digest
+        )
+        assert tmp1.read_bytes() == big_data
+        assert backend._dl_pool_holder[0] is not None
+
+        # 2. Concurrent close() waits for an active hydrate_blob_to_temp borrow, while any new
+        #    caller immediately fails loud with RuntimeError("GcsDirectBlobBackend is closed").
+        range0_entered = threading.Event()
+        release_range0 = threading.Event()
+
+        def _gate_range0(start: int) -> None:
+            if start == 0 and not range0_entered.is_set():
+                range0_entered.set()
+                assert release_range0.wait(timeout=5.0)
+
+        srv.on_range_start = _gate_range0
+        active_res: list[str] = []
+        active_err: list[BaseException] = []
+        tmp2 = tmp_path / "concurrent.tmp"
+
+        def _run_active() -> None:
+            try:
+                active_res.append(
+                    backend.hydrate_blob_to_temp(
+                        big_digest, tmp2, len(big_data), max_workers=2
+                    )
+                )
+            except BaseException as exc:
+                active_err.append(exc)
+
+        t_active = threading.Thread(target=_run_active)
+        t_active.start()
+        assert range0_entered.wait(timeout=5.0)
+
+        close_done = threading.Event()
+
+        def _run_close() -> None:
+            backend.close()
+            close_done.set()
+
+        t_close = threading.Thread(target=_run_close)
+        t_close.start()
+        # Wait until close() has latched closed=True under _dl_pool_state.cond.
+        deadline = time.monotonic() + 5.0
+        while not backend._dl_pool_state.closed and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert backend._dl_pool_state.closed is True
+        # close() MUST wait for the active borrow instead of shutting down mid-download!
+        assert not close_done.is_set()
+        assert backend._dl_pool_holder[0] is not None
+
+        # New hydration while closing MUST fail loud immediately without recreating the pool.
+        with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
+            backend.hydrate_blob_to_temp(
+                big_digest, tmp_path / "while_closing.tmp", len(big_data), max_workers=2
+            )
+
+        # Release the active download -> finishes cleanly, then close() completes!
+        release_range0.set()
+        t_active.join(timeout=5.0)
+        t_close.join(timeout=5.0)
+        assert not t_active.is_alive() and not t_close.is_alive()
+        assert active_err == []
+        assert active_res == [big_digest]
+        assert tmp2.read_bytes() == big_data
+        assert close_done.is_set()
+        assert backend._pool._closed is True
+        assert backend._dl_pool_holder == [None]
+
+        # 3. Post-close hydrate_blob_to_temp (multi-chunk & single-chunk) & _get_download_pool
+        #    all fail loud with RuntimeError and NEVER recreate _dl_pool_holder[0]!
+        with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
+            backend.hydrate_blob_to_temp(
+                big_digest, tmp_path / "after_close_big.tmp", len(big_data)
+            )
+        assert backend._dl_pool_holder == [None]
+
+        with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
+            backend.hydrate_blob_to_temp(
+                small_digest, tmp_path / "after_close_small.tmp", len(small_data)
+            )
+        assert backend._dl_pool_holder == [None]
+
+        with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
+            backend._get_download_pool()
+        assert backend._dl_pool_holder == [None]
+
+

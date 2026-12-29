@@ -17,7 +17,7 @@ from .types import StageRunRecord
 MIN_HIST_RUNS = 3
 MAX_HIST_RUNS = 64
 _ZERO_USD = Decimal("0.00")
-_RIDGE_LAMBDAS = (1e-6, 1e-3, 0.1, 1.0)
+_RIDGE_LAMBDAS = (1e-6, 1e-3, 0.1, 1.0, 10.0)
 _NUMERIC_STR_RE = re.compile(
     r"\A[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z"
 )
@@ -214,21 +214,27 @@ def _solve_spd(lower: list[list[float]], rhs: Sequence[float]) -> list[float]:
     return x
 
 
-def _spd_inverse_diag(lower: list[list[float]]) -> list[float]:
-    """Compute exact diagonal of `(L L^T)^{-1}` via `||L^{-1} e_i||_2^2` in `d^3 / 6` ops."""
+def _spd_inverse_matrix(lower: list[list[float]]) -> list[list[float]]:
+    """Compute exact SPD inverse `M = (L L^T)^{-1}` from Cholesky factor `L` in `O(d^3)` ops."""
     dim = len(lower)
-    diag = [0.0] * dim
+    cols: list[list[float]] = []
     for start in range(dim):
         col = [0.0] * dim
         col[start] = 1.0 / lower[start][start]
-        sq_sum = col[start] * col[start]
         for i in range(start + 1, dim):
             row_i = lower[i]
-            val = -sum(row_i[k] * col[k] for k in range(start, i)) / row_i[i]
-            col[i] = val
-            sq_sum += val * val
-        diag[start] = sq_sum
-    return diag
+            col[i] = -sum(row_i[k] * col[k] for k in range(start, i)) / row_i[i]
+        cols.append(col)
+    inv_m = [[0.0] * dim for _ in range(dim)]
+    for i in range(dim):
+        col_i = cols[i]
+        inv_m[i][i] = sum(col_i[k] * col_i[k] for k in range(i, dim))
+        for j in range(i + 1, dim):
+            col_j = cols[j]
+            val = sum(col_i[k] * col_j[k] for k in range(j, dim))
+            inv_m[i][j] = val
+            inv_m[j][i] = val
+    return inv_m
 
 
 def _safe_mean(values: Sequence[float]) -> float:
@@ -256,11 +262,21 @@ def _fit_ridge_loo(
 ) -> tuple[float, float | None]:
     """Fit centered standardized ridge via SPD Cholesky in `O(min(n, p)^3)` LOO MSE."""
     n_samples = len(targets)
+    if n_samples <= 1:
+        return float("inf"), None
     z_cols: list[list[float]] = []
     z_query: list[float] = []
     for col, query_val in zip(feature_cols, query_vec, strict=True):
+        if not all(isfinite(val) for val in col):
+            return float("inf"), None
+        # Drop exact-constant columns before `_safe_mean` so multi-ULP drift cannot violate 1^T Z=0.
+        if min(col) == max(col):
+            continue
         mean = _safe_mean(col)
-        devs = [val - mean for val in col]
+        raw_devs = [val - mean for val in col]
+        # Second centering pass eliminates `1^T Z != 0` drift on large offsets (e.g., 1e14).
+        dev_mean = _safe_mean(raw_devs)
+        devs = [d - dev_mean for d in raw_devs]
         scale = max(abs(d) for d in devs)
         if not isfinite(scale):
             return float("inf"), None
@@ -270,47 +286,76 @@ def _fit_ridge_loo(
         if not isfinite(scaled_rms) or scaled_rms <= 1e-12:
             return float("inf"), None
         z_col = [(d / scale) / scaled_rms for d in devs]
-        z_q = ((query_val - mean) / scale) / scaled_rms
+        # Two-step compensated subtraction matches `col` bit-for-bit when `mean + dev_mean == mean`.
+        z_q = (((query_val - mean) - dev_mean) / scale) / scaled_rms
         if not (all(isfinite(v) for v in z_col) and isfinite(z_q)):
             return float("inf"), None
         z_cols.append(z_col)
         z_query.append(z_q)
 
     transformed_targets = [log(y) if log_target else y for y in targets]
-    mean_y = _safe_mean(transformed_targets)
-    if not isfinite(mean_y):
+    if not all(isfinite(y) for y in transformed_targets):
         return float("inf"), None
-    centered_targets = [y - mean_y for y in transformed_targets]
+    # Preserve exact zero residuals on constant targets; else two-pass center so `1^T y_c == 0`.
+    if min(transformed_targets) == max(transformed_targets):
+        mean_y = transformed_targets[0]
+        dev_mean_y = 0.0
+        centered_targets = [0.0] * n_samples
+    else:
+        mean_y = _safe_mean(transformed_targets)
+        if not isfinite(mean_y):
+            return float("inf"), None
+        raw_cent_y = [y - mean_y for y in transformed_targets]
+        dev_mean_y = _safe_mean(raw_cent_y)
+        if not isfinite(dev_mean_y):
+            return float("inf"), None
+        centered_targets = [c - dev_mean_y for c in raw_cent_y]
+    inv_n = 1.0 / n_samples
     n_features = len(z_cols)
     if n_features == 0:
-        if n_samples <= 1:
-            return float("inf"), None
         sq_err = 0.0
         for raw_y, cent_y in zip(targets, centered_targets, strict=True):
-            loo_trans = mean_y - cent_y / (n_samples - 1)
+            loo_trans = mean_y + (dev_mean_y - cent_y / (n_samples - 1))
             loo_pred = _safe_exp(loo_trans) if log_target else loo_trans
             err = raw_y - loo_pred
             sq_err += err * err
-        pred_val = _safe_exp(mean_y) if log_target else mean_y
+        base_y = mean_y + dev_mean_y
+        pred_val = _safe_exp(base_y) if log_target else base_y
         mse = sq_err / n_samples
         return (mse, pred_val) if (isfinite(mse) and isfinite(pred_val)) else (float("inf"), None)
 
+    # Overflow-safe scale-normalized target variance `Var(y_c) / c_max^2` (dimensionless, <= 1).
+    c_max = max(abs(c) for c in centered_targets)
+    if not isfinite(c_max):
+        return float("inf"), None
+    var_y_scale = 0.0 if c_max == 0.0 else sum((c / c_max) ** 2 for c in centered_targets) * inv_n
+
     z_rows = list(zip(*z_cols, strict=True))
-    use_dual = n_features > n_samples
+    # Scale-normalized query direction prevents float64 overflow in `z_q` quadratic forms.
+    q_scale = max((abs(v) for v in z_query), default=0.0)
+    z_hat = [v / q_scale for v in z_query] if q_scale > 0.0 else [0.0] * n_features
+
+    use_dual = n_features >= n_samples
     if use_dual:
         kernel = [[_dot(row_i, row_j) for row_j in z_rows] for row_i in z_rows]
-        query_kernel = [_dot(row_i, z_query) for row_i in z_rows]
+        kq_hat = [_dot(row, z_hat) for row in z_rows]
         gram_matrix: list[list[float]] = []
         rhs_vector: list[float] = []
     else:
         gram_matrix = [[_dot(col_i, col_j) for col_j in z_cols] for col_i in z_cols]
         rhs_vector = [_dot(col, centered_targets) for col in z_cols]
         kernel = []
-        query_kernel = []
+        kq_hat = []
 
-    best_mse = float("inf")
-    best_pred: float | None = None
-    inv_n = 1.0 / n_samples
+    # Per-lambda candidates: `(loo_mse, query_pred, var_hat, bias_hat)`.
+    # `min_sig_scale` & `min_tr_imh_sq` are tracked in transformed/design space independent of
+    # raw-space `mse` / `query_pred` overflow. Dimensionless Gauss-Markov risk at `z_q`:
+    #   R(lambda; z_q) / (c_max^2 * q_scale^2)
+    #     = tau_eff_scale * ||alpha A z_hat||^2 + min_sig_scale * ||Z A z_hat||^2,
+    # with `A = (Z^T Z + alpha I)^-1` (identical in primal & dual; primal is cancellation-free).
+    candidates: list[tuple[float, float, float, float]] = []
+    min_sig_scale = float("inf")
+    min_tr_imh_sq = float("inf")
     for reg_lambda in _RIDGE_LAMBDAS:
         alpha = reg_lambda * n_samples
         if use_dual:
@@ -321,13 +366,32 @@ def _fit_ridge_loo(
             lower = _cholesky_factor(reg_k)
             if lower is None:
                 continue
-            inv_diag = _spd_inverse_diag(lower)
-            hat_diagonals = [inv_n + 1.0 - alpha * inv_diag[i] for i in range(n_samples)]
-            if any(h_val >= 1.0 - 1e-7 for h_val in hat_diagonals):
+            inv_m = _spd_inverse_matrix(lower)
+            # ||I - H||_F^2 = sum_{i,j} (alpha M_ij - 1/n)^2 (recorded before omh skip so
+            # saturated designs remain detected even when lam=1e-6 has omh <= 1e-7).
+            tr_imh_sq = sum(
+                (alpha * inv_m[i][j] - inv_n) ** 2
+                for i in range(n_samples)
+                for j in range(n_samples)
+            )
+            if isfinite(tr_imh_sq) and tr_imh_sq < min_tr_imh_sq:
+                min_tr_imh_sq = tr_imh_sq
+            one_minus_h = [alpha * inv_m[i][i] - inv_n for i in range(n_samples)]
+            if any(not (omh > 1e-7) for omh in one_minus_h):
                 continue
             dual_c = _solve_spd(lower, centered_targets)
             centered_fit = [_dot(kernel[i], dual_c) for i in range(n_samples)]
-            raw_query_pred = mean_y + _dot(query_kernel, dual_c)
+            raw_query_pred = (
+                mean_y + dev_mean_y
+                if (c_max == 0.0 or q_scale == 0.0)
+                else mean_y + (dev_mean_y + _dot(kq_hat, dual_c) * q_scale)
+            )
+            # Push-through: `Z A z_hat = (K + alpha I)^-1 Z z_hat`,
+            # and `alpha A z_hat = z_hat - Z^T (Z A z_hat)`.
+            wq_hat = _solve_spd(lower, kq_hat)
+            rq_hat = [z_hat[j] - _dot(z_cols[j], wq_hat) for j in range(n_features)]
+            var_hat = _dot(wq_hat, wq_hat)
+            bias_hat = _dot(rq_hat, rq_hat)
         else:
             reg_g = [
                 [gram_matrix[i][j] + (alpha if i == j else 0.0) for j in range(n_features)]
@@ -336,31 +400,92 @@ def _fit_ridge_loo(
             lower = _cholesky_factor(reg_g)
             if lower is None:
                 continue
-            hat_diagonals = [
-                inv_n + sum(v * v for v in _solve_lower(lower, row)) for row in z_rows
-            ]
-            if any(h_val >= 1.0 - 1e-7 for h_val in hat_diagonals):
+            b_rows = [_solve_lower(lower, row) for row in z_rows]
+            hc_diags = [_dot(b_row, b_row) for b_row in b_rows]
+            one_minus_h = [1.0 - inv_n - d_val for d_val in hc_diags]
+            if any(not (omh > 1e-7) for omh in one_minus_h):
+                if n_features == n_samples - 1:
+                    inv_g = _spd_inverse_matrix(lower)
+                    tr_skip = (alpha * alpha) * sum(v * v for row in inv_g for v in row)
+                    if isfinite(tr_skip) and tr_skip < min_tr_imh_sq:
+                        min_tr_imh_sq = tr_skip
                 continue
+            # Exact cancellation-free ||I_n - H||_F^2 = (n - 1 - p) + alpha^2 * ||A||_F^2
+            # for centered Z (1^T Z = 0) and p <= n - 1 (p >= n uses the dual branch).
+            inv_g = _spd_inverse_matrix(lower)
+            tr_imh_sq = float(n_samples - 1 - n_features) + (alpha * alpha) * sum(
+                v * v for row in inv_g for v in row
+            )
             weights = _solve_spd(lower, rhs_vector)
             centered_fit = [_dot(weights, row) for row in z_rows]
-            raw_query_pred = mean_y + _dot(weights, z_query)
+            raw_query_pred = (
+                mean_y + dev_mean_y
+                if (c_max == 0.0 or q_scale == 0.0)
+                else mean_y + (dev_mean_y + _dot(weights, z_hat) * q_scale)
+            )
+            aq_hat = _solve_spd(lower, z_hat)
+            zaq_hat = [_dot(row, aq_hat) for row in z_rows]
+            var_hat = _dot(zaq_hat, zaq_hat)
+            bias_hat = (alpha * alpha) * _dot(aq_hat, aq_hat)
 
         squared_err_sum = 0.0
-        for raw_y, trans_y, cent_y, fit_c, h_val in zip(
-            targets, transformed_targets, centered_targets, centered_fit, hat_diagonals, strict=True
+        in_sq_scale_sum = 0.0
+        loo_t_sq_scale_sum = 0.0
+        one_minus_h_sq_sum = 0.0
+        for raw_y, trans_y, cent_y, fit_c, one_m_h in zip(
+            targets, transformed_targets, centered_targets, centered_fit, one_minus_h, strict=True
         ):
-            loo_trans = trans_y - (cent_y - fit_c) / (1.0 - h_val)
+            res_t = cent_y - fit_c
+            loo_trans = trans_y - res_t / one_m_h
             loo_pred = _safe_exp(loo_trans) if log_target else loo_trans
             err = raw_y - loo_pred
             squared_err_sum += err * err
+            if c_max > 0.0:
+                res_s = res_t / c_max
+                in_sq_scale_sum += res_s * res_s
+                loo_s = res_s / one_m_h
+                loo_t_sq_scale_sum += loo_s * loo_s
+            one_minus_h_sq_sum += one_m_h * one_m_h
 
-        mse = squared_err_sum / n_samples
+        # Floor tr((I - H)^2) by its exact diagonal lower bound sum((1 - h_i)^2) > 0.
+        tr_imh_sq = max(tr_imh_sq, one_minus_h_sq_sum)
+        if isfinite(tr_imh_sq) and tr_imh_sq < min_tr_imh_sq:
+            min_tr_imh_sq = tr_imh_sq
+        if c_max == 0.0:
+            min_sig_scale = 0.0
+        elif (
+            isfinite(tr_imh_sq)
+            and isfinite(in_sq_scale_sum)
+            and isfinite(loo_t_sq_scale_sum)
+        ):
+            sig_scale = min(loo_t_sq_scale_sum * inv_n, in_sq_scale_sum / tr_imh_sq)
+            if sig_scale < min_sig_scale:
+                min_sig_scale = sig_scale
+        mse = squared_err_sum * inv_n
         query_pred = _safe_exp(raw_query_pred) if log_target else raw_query_pred
-        if isfinite(mse) and isfinite(query_pred) and mse < best_mse:
-            best_mse = mse
-            best_pred = query_pred
+        if not (
+            isfinite(mse) and isfinite(query_pred) and isfinite(var_hat) and isfinite(bias_hat)
+        ):
+            continue
+        candidates.append((mse, query_pred, var_hat, bias_hat))
 
-    return best_mse, best_pred
+    if not candidates:
+        return float("inf"), None
+    # Saturated (`rank(Z) == n - 1`, `min_tr_imh_sq < 0.5`) has zero residual dof, so
+    # `in_sq / tr((I - H)^2)` confounds signal with noise; fall back to pure LOO MSE.
+    if q_scale == 0.0 or c_max == 0.0 or not isfinite(min_sig_scale) or min_tr_imh_sq < 0.5:
+        best_cand = min(candidates, key=lambda c: c[0])
+        return best_cand[0], best_cand[1]
+
+    # Unbiased empirical-Bayes signal variance: E[Var(y_c)] = p * tau^2 + ((n - 1) / n) * sigma^2.
+    tau_eff_scale = (
+        max(0.0, var_y_scale - ((n_samples - 1) * inv_n) * min_sig_scale) / n_features
+    )
+    best_cand = min(
+        candidates,
+        key=lambda c: (tau_eff_scale * c[3] + min_sig_scale * c[2], c[0]),
+    )
+    return best_cand[0], best_cand[1]
 
 
 def _fit_best_model(

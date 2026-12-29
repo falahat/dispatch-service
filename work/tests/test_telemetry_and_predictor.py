@@ -3658,3 +3658,383 @@ def test_r11_overflow_safe_mean_rescaled_ridge_decimal_division_and_strict_float
             wall_s=0.0,
             cost_usd=10**400,
         )
+
+
+def test_ridge_query_variance_prevents_collinear_nullspace_extrapolation_blowup() -> None:
+    """Collinear nullspace queries stay bounded while well-conditioned fits stay sharp."""
+    import math as _m
+    import random as _r
+
+    from work import predictor as pred_mod
+    from work.predictor import _ExtractedFeatures
+
+    # 1. Noisy dual (p=16 > n=12) collinear data with out-of-plane cascade shift (`pitch=0.0152`).
+    train_dual: list[_ExtractedFeatures] = []
+    targets_dual: list[float] = []
+    for i in range(12):
+        big = i >= 6
+        base_n = 103.0 if big else 20.0
+        pitch = (0.0084 if big else 0.0090) + 1e-5 * (i % 6)
+        feats: dict[str, float] = {"n_views": base_n, "pitch": pitch}
+        for k in range(14):
+            jitter = 0.01 * (i % 3) if k < 4 else 0.0
+            feats[f"col_{k}"] = base_n * (1.0 + 0.1 * k) + jitter
+        train_dual.append(_ExtractedFeatures(numeric=feats, indicators={}))
+        targets_dual.append((8000.0 if big else 6800.0) + 250.0 * ((i % 3) - 1))
+
+    q_feats_dual = dict(train_dual[-1].numeric)
+    q_feats_dual["pitch"] = 0.0152
+    pred_dual = pred_mod._predict_scalar(
+        train_dual, targets_dual, _ExtractedFeatures(numeric=q_feats_dual, indicators={})
+    )
+    assert pred_dual is not None
+    assert 5000.0 <= pred_dual <= 15000.0, f"dual collinear query exploded: {pred_dual}"
+
+    # 2. Same collinear nullspace blowup in primal regime (p=4 <= n=12).
+    primal_keys = ("n_views", "pitch", "col_0", "col_1")
+    train_primal = [
+        _ExtractedFeatures(numeric={k: r.numeric[k] for k in primal_keys}, indicators={})
+        for r in train_dual
+    ]
+    q_primal = _ExtractedFeatures(
+        numeric={k: q_feats_dual[k] for k in primal_keys}, indicators={}
+    )
+    pred_primal = pred_mod._predict_scalar(train_primal, targets_dual, q_primal)
+    assert pred_primal is not None
+    assert 5000.0 <= pred_primal <= 15000.0, f"primal collinear query exploded: {pred_primal}"
+
+    # 3. Exact noiseless power-law scaling stays sharp across 10x extrapolation.
+    clean_rows = [
+        _ExtractedFeatures(numeric={"x": float(x), "x2": float(x) * 20.0}, indicators={})
+        for x in (10, 20, 30, 40)
+    ]
+    clean_y = [float(x) ** 2 for x in (10, 20, 30, 40)]
+    clean_pred = pred_mod._predict_scalar(
+        clean_rows,
+        clean_y,
+        _ExtractedFeatures(numeric={"x": 200.0, "x2": 4000.0}, indicators={}),
+    )
+    assert clean_pred is not None and abs(clean_pred - 40000.0) / 40000.0 < 0.01
+
+    # 4. Noisy affine-linear & power-law extrapolation across p=1..4 orthogonal & indicator designs.
+    xs_lin = [5.0, 10.0, 20.0, 30.0, 40.0, 50.0]
+    rng_lin = _r.Random(7)
+    ys_lin = [50.0 + 2.0 * x + rng_lin.gauss(0.0, 2.0) for x in xs_lin]
+    rows_lin = [_ExtractedFeatures(numeric={"x": x}, indicators={}) for x in xs_lin]
+    pred_1000 = pred_mod._predict_scalar(
+        rows_lin, ys_lin, _ExtractedFeatures(numeric={"x": 1000.0}, indicators={})
+    )
+    assert pred_1000 is not None and abs(pred_1000 - 2050.0) / 2050.0 < 0.05
+
+    # 4b. Multi-feature orthogonal (p=4) + numeric+indicator designs must not collapse to lambda=10.
+    rng_m = _r.Random(19)
+    orth_cols = [
+        [10.0, 20.0, 35.0, 50.0, 10.0, 20.0, 35.0, 50.0],
+        [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+        [1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 1.0],
+        [1.0, 2.0, 2.0, 1.0, 2.0, 1.0, 1.0, 2.0],
+    ]
+    rows_orth4 = [
+        _ExtractedFeatures(numeric={f"f{k}": orth_cols[k][i] for k in range(4)}, indicators={})
+        for i in range(8)
+    ]
+    ys_orth4 = [50.0 + 2.0 * orth_cols[0][i] + rng_m.gauss(0.0, 2.0) for i in range(8)]
+    q_orth4_lin = _ExtractedFeatures(
+        numeric={"f0": 1000.0, "f1": 1.5, "f2": 1.5, "f3": 1.5}, indicators={}
+    )
+    pred_orth4 = pred_mod._predict_scalar(rows_orth4, ys_orth4, q_orth4_lin)
+    assert pred_orth4 is not None and abs(pred_orth4 - 2050.0) / 2050.0 < 0.05
+    rows_ind = [
+        _ExtractedFeatures(
+            numeric={"x": orth_cols[0][i]},
+            indicators={"flag": 1.0 if orth_cols[1][i] > 1.5 else 0.0},
+        )
+        for i in range(8)
+    ]
+    ys_ind = [
+        50.0
+        + 2.0 * orth_cols[0][i]
+        + 10.0 * (1.0 if orth_cols[1][i] > 1.5 else 0.0)
+        + rng_m.gauss(0.0, 2.0)
+        for i in range(8)
+    ]
+    pred_ind = pred_mod._predict_scalar(
+        rows_ind, ys_ind, _ExtractedFeatures(numeric={"x": 1000.0}, indicators={"flag": 1.0})
+    )
+    assert pred_ind is not None and abs(pred_ind - 2060.0) / 2060.0 < 0.05
+    ys_pow_orth = [
+        (orth_cols[0][i] ** 1.5) * _m.exp(rng_m.gauss(0.0, 0.03)) for i in range(8)
+    ]
+    q_orth4_pow = _ExtractedFeatures(
+        numeric={"f0": 200.0, "f1": 1.5, "f2": 1.5, "f3": 1.5}, indicators={}
+    )
+    pred_pow_orth = pred_mod._predict_scalar(rows_orth4, ys_pow_orth, q_orth4_pow)
+    true_pow_200 = 200.0**1.5
+    assert pred_pow_orth is not None and abs(pred_pow_orth - true_pow_200) / true_pow_200 < 0.15
+
+    # 5. Direct collinear log_target=True 10x shift (upward & downward) stays bounded
+    # (on e895c90 pure LOO MSE, up explodes to ~5.9e13 and dn collapses to ~3.4e-9):
+    rng_pow = _r.Random(101)
+    log_xs_p = [_m.log(10.0 + 5.0 * i) for i in range(12)]
+    log_ps_p = [lx + 0.003 * rng_pow.gauss(0.0, 1.0) for lx in log_xs_p]
+    ys_log_p = [_m.exp(1.5 * lx + 0.08 * rng_pow.gauss(0.0, 1.0)) for lx in log_xs_p]
+    lx_q60 = _m.log(60.0)
+    _, pred_log_up = pred_mod._fit_ridge_loo(
+        [log_xs_p, log_ps_p], [lx_q60, lx_q60 + _m.log(10.0)], ys_log_p, log_target=True
+    )
+    _, pred_log_dn = pred_mod._fit_ridge_loo(
+        [log_xs_p, log_ps_p], [lx_q60, lx_q60 - _m.log(10.0)], ys_log_p, log_target=True
+    )
+    assert pred_log_up is not None and 200.0 < pred_log_up < 10_000.0
+    assert pred_log_dn is not None and 10.0 < pred_log_dn < 1_000.0
+    # End-to-end `_predict_scalar` on the same collinear power-law family stays bounded:
+    rows_p = [
+        _ExtractedFeatures(numeric={"x": _m.exp(lx), "pitch": _m.exp(lp)}, indicators={})
+        for lx, lp in zip(log_xs_p, log_ps_p, strict=True)
+    ]
+    pred_col_e2e = pred_mod._predict_scalar(
+        rows_p, ys_log_p, _ExtractedFeatures(numeric={"x": 60.0, "pitch": 600.0}, indicators={})
+    )
+    assert pred_col_e2e is not None and 100.0 < pred_col_e2e < 10_000.0
+
+    # 6. Under-saturated dual near-collinear (n=5, p=10, rank~2 -> df >= 1) + saturated n=3, p=10.
+    rng_s = _r.Random(7)
+    base_u = [rng_s.gauss(0.0, 1.0) for _ in range(5)]
+    base_v = [rng_s.gauss(0.0, 1.0) for _ in range(5)]
+    cols_s5 = [base_u, base_v] + [
+        [base_u[i] + 0.5 * base_v[i] + 1e-4 * rng_s.gauss(0.0, 1.0) for i in range(5)]
+        for _ in range(8)
+    ]
+    q_s5 = [0.0, 0.0] + [20.0 * ((-1) ** k) for k in range(8)]
+    ys_s5 = [-100.0, -110.0, -105.0, -102.0, -108.0]
+    _, pred_s5 = pred_mod._fit_ridge_loo(cols_s5, q_s5, ys_s5, log_target=False)
+    assert pred_s5 is not None and -140.0 < pred_s5 < -70.0
+    cols_s3 = [[rng_s.gauss(0.0, 1.0) for _ in range(3)] for _ in range(10)]
+    q_s3 = [rng_s.gauss(0.0, 20.0) for _ in range(10)]
+    mse_s3, pred_s3 = pred_mod._fit_ridge_loo(
+        cols_s3, q_s3, [-100.0, -110.0, -105.0], log_target=False
+    )
+    assert _m.isfinite(mse_s3) and pred_s3 is not None and _m.isfinite(pred_s3)
+
+    # 7. Overflow / underflow / constant 1-ULP dust / empty-sample / dual-1e308 parity.
+    assert pred_mod._fit_ridge_loo([], [], [], log_target=False) == (float("inf"), None)
+    assert pred_mod._fit_ridge_loo([[1.0]], [2.0], [3.0], log_target=False) == (float("inf"), None)
+
+    col4_5 = [
+        [1.0, 2.0, 3.0, 4.0, 5.0],
+        [1.0, 2.01, 2.99, 4.01, 5.0],
+        [2.0, 4.0, 6.0, 8.0, 10.0],
+        [1.0, 1.0, 2.0, 2.0, 3.0],
+    ]
+    q_c4 = [1e160, 0.0, 0.0, 0.0]
+    mse_c09, pred_c09 = pred_mod._fit_ridge_loo(col4_5, q_c4, [0.9] * 5, log_target=False)
+    assert mse_c09 == 0.0 and pred_c09 == 0.9
+    mse_c5, pred_c5 = pred_mod._fit_ridge_loo(col4_5, q_c4, [5.0] * 5, log_target=True)
+    assert mse_c5 < 1e-24 and pred_c5 is not None and abs(pred_c5 - 5.0) < 1e-12
+
+    # Targets > sqrt(DBL_MAX) (~1.34e154) and query_pred > 1.34e154 under log_target=True:
+    orth_cols_log = [[_m.log(v) for v in orth_cols[0]], *orth_cols[1:]]
+    ys_huge = [1e155 * (orth_cols[0][i] / 10.0) * (1.0 + 1e-4 * ((i % 3) - 1)) for i in range(8)]
+    mean_log_f0 = sum(orth_cols_log[0]) / len(orth_cols_log[0])
+    mse_huge, pred_huge = pred_mod._fit_ridge_loo(
+        orth_cols_log, [mean_log_f0 + 1e-12, 1.5, 1.5, 1.5], ys_huge, log_target=True
+    )
+    assert _m.isfinite(mse_huge) and pred_huge is not None and _m.isfinite(pred_huge)
+    col4_5_log = [[_m.log(v) for v in col] for col in col4_5]
+    mean_c4 = [sum(col) / len(col) for col in col4_5_log]
+    mse_hc, pred_hc = pred_mod._fit_ridge_loo(
+        col4_5_log,
+        [mean_c4[0] + 1e-12, mean_c4[1], mean_c4[2], mean_c4[3]],
+        [1e155 * v for v in col4_5[0]],
+        log_target=True,
+    )
+    assert _m.isfinite(mse_hc) and pred_hc is not None and _m.isfinite(pred_hc)
+    ys_pow_huge = [1e140 * (orth_cols[0][i] ** 2) for i in range(8)]
+    q_pow_huge = _ExtractedFeatures(
+        numeric={"f0": 1e10, "f1": 1.5, "f2": 1.5, "f3": 1.5}, indicators={}
+    )
+    pred_pow_huge = pred_mod._predict_scalar(rows_orth4, ys_pow_huge, q_pow_huge)
+    assert pred_pow_huge is not None and abs(pred_pow_huge - 1e160) / 1e160 < 1e-2
+    ys_orth_exact = [10.0 * orth_cols[0][i] for i in range(8)]
+    _, pred_orth_160 = pred_mod._fit_ridge_loo(
+        orth_cols, [1e160, 1.5, 1.5, 1.5], ys_orth_exact, log_target=False
+    )
+    assert pred_orth_160 is not None and abs(pred_orth_160 - 1e161) / 1e161 < 1e-3
+
+    # Genuine nonzero tiny noise (1e-12 > ulp(100)) with q_scale ~ 1e160 enters risk path cleanly:
+    ys_tiny_noise = [100.0 + 1e-12 * (i % 2) for i in range(5)]
+    mse_tn, pred_tn = pred_mod._fit_ridge_loo(col4_5, q_c4, ys_tiny_noise, log_target=False)
+    assert _m.isfinite(mse_tn) and pred_tn is not None and _m.isfinite(pred_tn)
+
+    # Opposite-sign near-DBL_MAX targets (non-finite c_max) return (inf, None) cleanly:
+    assert pred_mod._fit_ridge_loo(
+        [[1.0, 2.0, 3.0]], [4.0], [-1.5e308, 1.5e308, 1.5e308], log_target=False
+    ) == (float("inf"), None)
+
+    # Dual huge z_query (~1e308) constant-target and small-target parity with primal:
+    d_cols = [[0.0, 1.0, 2.0]] * 5
+    mse_dc, pred_dc = pred_mod._fit_ridge_loo(d_cols, [1e308] * 5, [0.9] * 3, log_target=False)
+    assert mse_dc == 0.0 and pred_dc == 0.9
+    mse_ds, pred_ds = pred_mod._fit_ridge_loo(
+        d_cols, [1e308] * 5, [1e-10, 2e-10, 3e-10], log_target=False
+    )
+    assert _m.isfinite(mse_ds) and pred_ds is not None and abs(pred_ds - 1e298) / 1e298 < 1e-3
+
+    # Non-vacuous small-lambda query_pred overflow (`raw_qp ~ 774 -> inf` at lam=1e-6):
+    # preserving lam=1e-6's training-only `min_sig_scale` selects lam=0.1 (~199.3), whereas
+    # dropping it after `isfinite(query_pred)` degrades selection to lam=1.0 (~53.9).
+    x1_qov = [-3.0, -2.0, -1.0, 0.0, 0.0, 1.0, 2.0, 3.0]
+    x2_qov = [a + (0.005 if i % 2 == 0 else -0.005) for i, a in enumerate(x1_qov)]
+    ys_qov = [_m.exp(1.0 + 0.5 * a + 200.0 * (b - a)) for a, b in zip(x1_qov, x2_qov, strict=True)]
+    mse_qov, pred_qov = pred_mod._fit_ridge_loo(
+        [x1_qov, x2_qov], [10.0, 15.0], ys_qov, log_target=True
+    )
+    assert _m.isfinite(mse_qov) and pred_qov is not None and 150.0 < pred_qov < 250.0
+
+    # Two-pass target centering eliminates `1^T y_c != 0` residual bias on large offsets
+    # and rejects non-finite targets (including `[1.0, nan]` where Python min == max == 1.0):
+    assert pred_mod._fit_ridge_loo(
+        [[0.0, 1.0]], [2.0], [1.0, float("nan")], log_target=False
+    ) == (float("inf"), None)
+    xs_off = [1.0, 1.001, 1.002, 1.003, 10.0]
+    ys_off = [1e12 + 0.01 * (x - 1.0) for x in xs_off]
+    rows_off = [_ExtractedFeatures(numeric={"x": x}, indicators={}) for x in xs_off]
+    pred_off = pred_mod._predict_scalar(
+        rows_off, ys_off, _ExtractedFeatures(numeric={"x": 100.0}, indicators={})
+    )
+    assert pred_off is not None and abs((pred_off - 1e12) - 0.99) < 0.01
+    # Exact-constant huge-magnitude feature columns are dropped cleanly (no `_safe_mean` drift):
+    c_huge = 6.45318410473662701e25
+    xs_h = [float(i) for i in range(49)]
+    ys_h = [100.0 + 20.0 * x for x in xs_h]
+    mse_h0, pred_h0 = pred_mod._fit_ridge_loo([xs_h], [100.0], ys_h, log_target=False)
+    mse_h1, pred_h1 = pred_mod._fit_ridge_loo(
+        [xs_h, [c_huge] * 49], [100.0, c_huge * (1.0 + 1e-15)], ys_h, log_target=False
+    )
+    assert mse_h0 == mse_h1 and pred_h0 == pred_h1
+    assert pred_mod._fit_ridge_loo(
+        [[1e100] * 49] * 49, [1e100] * 49, ys_h, log_target=False
+    ) == pred_mod._fit_ridge_loo([], [], ys_h, log_target=False)
+    # Saturated dual n=20, p=30 where lam=1e-6 skips via `omh <= 1e-7` still detects saturation:
+    rng_sk = _r.Random(7)
+    out_dir = [19.0] + [-1.0] * 19
+    cols_sk = [[out_dir[i] + 1e-6 * rng_sk.gauss(0.0, 1.0) for i in range(20)] for _ in range(12)]
+    base_sk = [rng_sk.gauss(0.0, 1.0) for _ in range(20)]
+    cols_sk += [[base_sk[i] + 0.35 * rng_sk.gauss(0.0, 1.0) for i in range(20)] for _ in range(18)]
+    ys_sk = [100.0 + 200.0 * (cols_sk[-1][i] - cols_sk[-2][i]) for i in range(20)]
+    mse_sk, pred_sk = pred_mod._fit_ridge_loo(
+        cols_sk, [0.0] * 28 + [-1.0, 1.0], ys_sk, log_target=False
+    )
+    assert pred_sk is not None and pred_sk > 400.0 and mse_sk < 2000.0
+    xs3_off = [0.0, 0.0, 1.0]
+    _, pred_log_off = pred_mod._fit_ridge_loo(
+        [xs3_off], [2.0], [1e14, 1e14, 1e14 + 1.0], log_target=True
+    )
+    assert pred_log_off is not None and (pred_log_off - 1e14) > 1.2
+    ulp_14 = _m.ulp(1e14)
+    _, pred_ulp = pred_mod._fit_ridge_loo(
+        [xs3_off], [2.0], [1e14, 1e14, 1e14 + ulp_14], log_target=False
+    )
+    assert pred_ulp is not None and abs((pred_ulp - 1e14) - 2.0 * ulp_14) < 0.1 * ulp_14
+    _, pred_15 = pred_mod._fit_ridge_loo(
+        [xs3_off], [2.0], [1e15, 1e15, 1e15 + 0.25], log_target=False
+    )
+    assert pred_15 is not None and abs((pred_15 - 1e15) - 0.5) < 1e-3
+
+    # 8. Saturated (rank(Z) == n - 1) fits must NOT confound signal with noise (incl. raw mse ovf):
+    x1_s3, x2_s3 = [100.0, 200.0, 400.0], [50.0, 200.0, 100.0]
+    y_s3 = [10.0 + 0.5 * a + 0.2 * b for a, b in zip(x1_s3, x2_s3, strict=True)]
+    _, pred_sat3 = pred_mod._fit_ridge_loo([x1_s3, x2_s3], [1000.0, 500.0], y_s3, log_target=False)
+    assert pred_sat3 is not None and abs(pred_sat3 - 610.0) / 610.0 < 1e-3
+    sat4_cols = [
+        [-1.0, -1.0, 1.0, 1.0],
+        [-1.0, 1.0, -1.0, 1.0],
+        [-1.0, 1.0, 1.0, -1.0],
+    ]
+    sat4_y = [
+        10.0 + 2.0 * sat4_cols[0][i] + 3.0 * sat4_cols[1][i] + 5.0 * sat4_cols[2][i]
+        for i in range(4)
+    ]
+    _, pred_sat4 = pred_mod._fit_ridge_loo(sat4_cols, [20.0, 30.0, 22.0], sat4_y, log_target=False)
+    assert pred_sat4 is not None and abs(pred_sat4 - 250.0) / 250.0 < 1e-3
+    # Larger saturated orthogonal DCT n=10, p=9 exact noiseless:
+    sat10_cols = [
+        [_m.cos(_m.pi * (i + 0.5) * k / 10.0) for i in range(10)] for k in range(1, 10)
+    ]
+    sat10_y = [100.0 + 50.0 * sat10_cols[0][i] for i in range(10)]
+    _, pred_sat10 = pred_mod._fit_ridge_loo(
+        sat10_cols, [10.0] + [0.0] * 8, sat10_y, log_target=False
+    )
+    assert pred_sat10 is not None and abs(pred_sat10 - 600.0) / 600.0 < 5e-3
+    # Saturated n=20, p=19 log_target=True where small-lambda raw mse overflows:
+    rng_ov = _r.Random(24)
+    ov_cols = [[rng_ov.gauss(0.0, 1.0) for _ in range(20)] for _ in range(19)]
+    ov_ys = [_m.exp(346.0 + 2.5 * ov_cols[0][i] + 0.2 * rng_ov.gauss(0.0, 1.0)) for i in range(20)]
+    mse_ov, pred_ov = pred_mod._fit_ridge_loo(
+        ov_cols, [2.0] + [0.0] * 18, ov_ys, log_target=True
+    )
+    assert _m.isfinite(mse_ov) and pred_ov is not None and mse_ov < 1e305
+
+    # 9. Small-n non-saturated moderate-R^2 (n=3, p=1, R^2=0.70) uses exact (n-1)/n dof factor:
+    s_sig, s_err = _m.sqrt(0.7 * 300.0 / 2.0), _m.sqrt(0.3 * 300.0 / 6.0)
+    ys_r70 = [
+        100.0 + s_sig * (-1.0) + s_err * 1.0,
+        100.0 + s_sig * 0.0 + s_err * (-2.0),
+        100.0 + s_sig * 1.0 + s_err * 1.0,
+    ]
+    _, pred_r70 = pred_mod._fit_ridge_loo([[-1.0, 0.0, 1.0]], [10.0], ys_r70, log_target=False)
+    ols_r70 = 100.0 + s_sig * 10.0
+    assert pred_r70 is not None and pred_r70 > 100.0 + 0.45 * (ols_r70 - 100.0)
+
+    # 10. Primal vs dual exact parity (tr((I-H)^2), var_hat, bias_hat) + query centering:
+    rng_eq = _r.Random(42)
+    n_id, p_id = 6, 5
+    z_mat = [[rng_eq.gauss(0.0, 1.0) for _ in range(n_id)] for _ in range(p_id)]
+    for col in z_mat:
+        mc = sum(col) / n_id
+        for k in range(n_id):
+            col[k] -= mc
+    z_rows_id = list(zip(*z_mat, strict=True))
+    z_q_id = [rng_eq.gauss(0.0, 2.0) for _ in range(p_id)]
+    alpha_id = 0.5
+    g_id = [
+        [pred_mod._dot(ci, cj) + (alpha_id if i == j else 0.0) for j, cj in enumerate(z_mat)]
+        for i, ci in enumerate(z_mat)
+    ]
+    k_id = [
+        [pred_mod._dot(ri, rj) + (alpha_id if i == j else 0.0) for j, rj in enumerate(z_rows_id)]
+        for i, ri in enumerate(z_rows_id)
+    ]
+    lg_id = pred_mod._cholesky_factor(g_id)
+    lk_id = pred_mod._cholesky_factor(k_id)
+    assert lg_id is not None and lk_id is not None
+    inv_m_id = pred_mod._spd_inverse_matrix(lk_id)
+    tr_dual = sum(
+        (alpha_id * inv_m_id[i][j] - 1.0 / n_id) ** 2
+        for i in range(n_id)
+        for j in range(n_id)
+    )
+    inv_g_id = pred_mod._spd_inverse_matrix(lg_id)
+    tr_primal = float(n_id - 1 - p_id) + (alpha_id * alpha_id) * sum(
+        v * v for row in inv_g_id for v in row
+    )
+    assert abs(tr_dual - tr_primal) < 1e-13
+    aq_pr = pred_mod._solve_spd(lg_id, z_q_id)
+    zaq_pr = [pred_mod._dot(r, aq_pr) for r in z_rows_id]
+    var_primal = pred_mod._dot(zaq_pr, zaq_pr)
+    bias_primal = (alpha_id * alpha_id) * pred_mod._dot(aq_pr, aq_pr)
+    kq_id = [pred_mod._dot(r, z_q_id) for r in z_rows_id]
+    wq_du = pred_mod._solve_spd(lk_id, kq_id)
+    rq_du = [z_q_id[j] - pred_mod._dot(z_mat[j], wq_du) for j in range(p_id)]
+    var_dual = pred_mod._dot(wq_du, wq_du)
+    bias_dual = pred_mod._dot(rq_du, rq_du)
+    assert abs(var_dual - var_primal) < 1e-11
+    assert abs(bias_dual - bias_primal) < 1e-11
+    # Compensated two-step centering when dev_mean != 0 and mean + dev_mean == mean in float64:
+    off_col = [1e14, 1e14 + 0.05, 1e14 + 0.10, 1e14 + 0.15, 1e14 + 0.30]
+    m1 = pred_mod._safe_mean(off_col)
+    dm1 = pred_mod._safe_mean([v - m1 for v in off_col])
+    assert dm1 != 0.0 and m1 + dm1 == m1
+    off_y = [100.0 + 200.0 * (v - 1e14) for v in off_col]
+    _, pred_off = pred_mod._fit_ridge_loo([off_col], [off_col[0]], off_y, log_target=False)
+    assert pred_off is not None and abs(pred_off - 100.0) < 1e-3

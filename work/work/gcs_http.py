@@ -76,13 +76,13 @@ _CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+|\*)\Z")
 # Direct GCS transfer execution hints (zero semantic or cache-key effect).
 _DIRECT_DOWNLOAD_CHUNK_BYTES = 16 << 20
 _DIRECT_DOWNLOAD_WORKERS = 16
-_DIRECT_DOWNLOAD_MAX_INFLIGHT = 32
+_DIRECT_DOWNLOAD_MAX_INFLIGHT = 20
 _DIRECT_COMPOSE_MIN_BYTES = 64 << 20
+# Official GCS JSON compose API maximum source objects per compose call (32).
 _DIRECT_COMPOSE_MAX_PARTS = 32
 _DIRECT_UPLOAD_WORKERS = 16
 _DIRECT_UPLOAD_STREAM_CHUNK = 4 << 20
-_HTTP_BLOCKSIZE = 256 << 10
-_POOL_MAX_IDLE = 64
+_POOL_MAX_IDLE = 32
 _GCLOUD_TOKEN_TTL_S = 2700.0
 _GCLOUD_TOKEN_TIMEOUT_S = 30.0
 _MAX_404_BODY_BYTES = 4096
@@ -511,46 +511,6 @@ def _jittered_backoff_sleep(base_delay_s: float, attempt: int) -> None:
         time.sleep(base_delay_s * (2**attempt) * random.uniform(0.5, 1.0))
 
 
-def _configure_tcp_socket(sock: socket.socket | None) -> None:
-    if sock is None:
-        return
-    try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError:
-        pass
-
-
-class _TunedHTTPConnection(http.client.HTTPConnection):
-    """`HTTPConnection` with large send blocksize and `TCP_NODELAY`."""
-
-    def __init__(self, host: str, port: int | None = None, *, timeout: float | None = None) -> None:
-        super().__init__(host, port, timeout=timeout, blocksize=_HTTP_BLOCKSIZE)
-
-    def connect(self) -> None:
-        super().connect()
-        _configure_tcp_socket(self.sock)
-
-
-class _TunedHTTPSConnection(http.client.HTTPSConnection):
-    """`HTTPSConnection` with large send blocksize and `TCP_NODELAY`."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int | None = None,
-        *,
-        timeout: float | None = None,
-        context: ssl.SSLContext | None = None,
-    ) -> None:
-        super().__init__(
-            host, port, timeout=timeout, context=context, blocksize=_HTTP_BLOCKSIZE
-        )
-
-    def connect(self) -> None:
-        super().connect()
-        _configure_tcp_socket(self.sock)
-
-
 class _HttpConnPool:
     """Thread-safe keep-alive `http.client` connection pool with idle-TTL eviction."""
 
@@ -575,10 +535,10 @@ class _HttpConnPool:
 
     def _new_conn(self) -> http.client.HTTPConnection:
         if self.scheme == "https":
-            return _TunedHTTPSConnection(
+            return http.client.HTTPSConnection(
                 self.host, self.port, timeout=self._timeout_s, context=self._ssl_ctx
             )
-        return _TunedHTTPConnection(self.host, self.port, timeout=self._timeout_s)
+        return http.client.HTTPConnection(self.host, self.port, timeout=self._timeout_s)
 
     def acquire(self, *, fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
         """Return `(conn, reused)`, evicting idle sockets older than `idle_ttl_s`."""

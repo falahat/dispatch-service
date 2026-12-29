@@ -96,6 +96,7 @@ _RUN_JOB_INFRA_ERR_RE = re.compile(
 )
 _RUN_JOB_NOT_FOUND_RE = re.compile(
     r"(\bjob\b[^\n]*(?:could not be found|not found|does not exist)"
+    r"|\bcannot\s+find\s+job\b"
     r"|\bresource\b[^\n]*\bjob\b[^\n]*\bdoes not exist\b"
     r"|\bnot_found\b)",
     re.IGNORECASE,

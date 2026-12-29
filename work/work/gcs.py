@@ -402,30 +402,59 @@ class GcsCasClient:
             file_count=file_count,
         )
 
-    def upload_from_local_store(self, ref: ArtifactRef, local_store: LocalStore) -> ArtifactRef:
-        """Ensure `ref` (and manifest child blobs) exist in GCS CAS from `local_store`."""
+    def _upload_pinned_blob(
+        self, digest: str, local_store: LocalStore
+    ) -> None:
+        if self.has_blob(digest):
+            return
+        with local_store.pin_blob(digest) as local_p:
+            if sha256_file(local_p) != digest:
+                raise IntegrityError(
+                    f"Local CAS blob corrupted before GCS upload: expected {digest}"
+                )
+            self.transport.upload_file(
+                local_p, self.bucket, self.blob_object(digest), if_not_exists=True
+            )
+
+    def upload_from_local_store(
+        self, ref: ArtifactRef, local_store: LocalStore, *, max_workers: int = 4
+    ) -> ArtifactRef:
+        """Ensure `ref` (and manifest child blobs in parallel) exist in GCS CAS from `local_store`."""
+        if isinstance(max_workers, bool) or max_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {max_workers!r}")
         if ref.kind == "manifest":
             if self.has_blob(ref.digest):
                 return ref
             raw_manifest = local_store.get_bytes(ref.digest)
+            child_digests: list[str] = []
+            seen: set[str] = set()
             for item in _validate_manifest(json.loads(raw_manifest.decode("utf-8"))):
                 b_digest = str(item["address"])
-                if not self.has_blob(b_digest):
-                    with local_store.pin_blob(b_digest) as local_p:
-                        up = self.put_file(local_p)
-                    if up.digest != b_digest:
-                        raise IntegrityError(
-                            f"Local CAS blob corrupted before GCS upload: expected {b_digest}"
-                        )
+                if b_digest not in seen:
+                    seen.add(b_digest)
+                    child_digests.append(b_digest)
+            workers = min(max_workers, len(child_digests))
+            if workers <= 1:
+                for b_digest in child_digests:
+                    self._upload_pinned_blob(b_digest, local_store)
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="work-gcs-push"
+                ) as pool:
+                    futs = [
+                        pool.submit(self._upload_pinned_blob, b_digest, local_store)
+                        for b_digest in child_digests
+                    ]
+                    try:
+                        for fut in futs:
+                            fut.result()
+                    except BaseException:
+                        for pending in futs:
+                            pending.cancel()
+                        raise
             self.put_bytes(raw_manifest, media_type=_MANIFEST_MT)
             return ref
-        if not self.has_blob(ref.digest):
-            with local_store.pin_blob(ref.digest) as local_p:
-                up = self.put_file(local_p, media_type=ref.media_type)
-            if up.digest != ref.digest:
-                raise IntegrityError(
-                    f"Local CAS blob corrupted before GCS upload: expected {ref.digest}"
-                )
+        self._upload_pinned_blob(ref.digest, local_store)
         return ref
 
     def download_to_local_store(

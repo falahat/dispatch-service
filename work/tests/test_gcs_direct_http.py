@@ -1878,3 +1878,106 @@ def test_deterministic_transport_lifecycle_cleanup(tmp_path: Path) -> None:
             assert len(worker_exc) == 1 and isinstance(worker_exc[0], RuntimeError)
             assert len(late_trs) == 1 and late_trs[0]._pool._closed is True
             assert not rt_race._cloudrun_executors
+
+
+def test_gcs_cas_client_parallel_manifest_upload_and_integrity(tmp_path: Path) -> None:
+    src_dir = tmp_path / "bundle_dir"
+    src_dir.mkdir()
+    for idx in range(6):
+        (src_dir / f"f{idx}.bin").write_bytes(_pattern_bytes(4096 + idx * 13, seed=idx + 1))
+    # Duplicate payload shares digest with f0.bin -> must only upload once!
+    (src_dir / "dup0.bin").write_bytes((src_dir / "f0.bin").read_bytes())
+
+    with _MockGcsServer("demo-bucket") as srv:
+        with LocalStore(tmp_path / "src_cas") as st:
+            m_ref = st.put_dir(src_dir)
+            child_digests = {
+                sha256_file(src_dir / f"f{idx}.bin") for idx in range(6)
+            }
+            manifest_obj = f"staging/cas/blobs/sha256/{m_ref.digest[7:9]}/{m_ref.digest[7:]}"
+
+            par_bar = threading.Barrier(2, timeout=5.0)
+            par_hit = [False]
+            seen_uploads = [0]
+            seen_lock = threading.Lock()
+            manifest_saw_all_children = [False]
+
+            class _ObservingTransport(GcsHttpTransport):
+                def upload_file(
+                    self,
+                    src: Path,
+                    bucket: str,
+                    object_path: str,
+                    *,
+                    if_not_exists: bool = False,
+                ) -> bool:
+                    with seen_lock:
+                        seen_uploads[0] += 1
+                        do_wait = not par_hit[0] and seen_uploads[0] <= 2
+                    if do_wait:
+                        try:
+                            par_bar.wait()
+                            with seen_lock:
+                                par_hit[0] = True
+                        except threading.BrokenBarrierError:
+                            pass
+                    return super().upload_file(
+                        src, bucket, object_path, if_not_exists=if_not_exists
+                    )
+
+                def write_bytes(
+                    self,
+                    bucket: str,
+                    object_path: str,
+                    data: bytes,
+                    *,
+                    if_not_exists: bool = False,
+                ) -> bool:
+                    if object_path == manifest_obj:
+                        with srv.lock:
+                            manifest_saw_all_children[0] = all(
+                                f"staging/cas/blobs/sha256/{d[7:9]}/{d[7:]}" in srv.objects
+                                for d in child_digests
+                            )
+                    return super().write_bytes(
+                        bucket, object_path, data, if_not_exists=if_not_exists
+                    )
+
+            with GcsCasClient(
+                "demo-bucket",
+                "staging/cas",
+                transport=_ObservingTransport(
+                    api_base_url=srv.base_url,
+                    metadata_token_url=srv.token_url,
+                    retry_base_delay_s=0.002,
+                ),
+            ) as cas:
+                with pytest.raises(ValueError, match="max_workers"):
+                    cas.upload_from_local_store(m_ref, st, max_workers=0)
+
+                assert cas.upload_from_local_store(m_ref, st, max_workers=4) == m_ref
+                assert par_hit[0], "Manifest child uploads did not run concurrently"
+                assert manifest_saw_all_children[0], "Manifest published before all children"
+                # Strictly 6 unique children uploaded (dup0.bin deduped) + 1 manifest!
+                assert seen_uploads[0] == 6
+                assert srv.upload_requests == 7
+
+                # Re-uploading an already-present manifest performs 0 new uploads.
+                ups_before = srv.upload_requests
+                assert cas.upload_from_local_store(m_ref, st, max_workers=4) == m_ref
+                assert srv.upload_requests == ups_before
+
+                # Corrupted local child fails with IntegrityError before uploading child or manifest!
+                corrupt_dir = tmp_path / "corrupt_dir"
+                corrupt_dir.mkdir()
+                (corrupt_dir / "ok.bin").write_bytes(b"ok-child-payload")
+                (corrupt_dir / "bad.bin").write_bytes(b"bad-child-payload")
+                bad_m_ref = st.put_dir(corrupt_dir)
+                bad_digest = sha256_bytes(b"bad-child-payload")
+                bad_blob_p = st.blob_path(bad_digest)
+                os.chmod(bad_blob_p, stat.S_IWRITE | stat.S_IREAD)
+                bad_blob_p.write_bytes(b"CORRUPTED-ON-DISK")
+                with pytest.raises(IntegrityError, match="corrupted before GCS upload"):
+                    cas.upload_from_local_store(bad_m_ref, st, max_workers=4)
+                assert not cas.has_blob(bad_digest)
+                assert not cas.has_blob(bad_m_ref.digest)

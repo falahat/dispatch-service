@@ -111,7 +111,11 @@ class _MockGcsServer:
         self.reject_all_auth: bool = False
         self.reject_token_value: str | None = None
         self.on_range_start: Callable[[int], None] | None = None
+        self.on_whole_get_start: Callable[[str], None] | None = None
         self.on_part_upload_start: Callable[[str], None] | None = None
+        self.drip_chunk_bytes: int = 0
+        self.drip_chunk_delay_s: float = 0.0
+        self.on_drip_chunk_sent: Callable[[int], None] | None = None
 
         parent = self
 
@@ -285,12 +289,17 @@ class _MockGcsServer:
 
                 rng = self.headers.get("Range")
                 if rng is None:
+                    if parent.on_whole_get_start is not None:
+                        parent.on_whole_get_start(obj)
                     with parent.lock:
                         parent.whole_get_requests += 1
                         trunc = parent.truncate_whole_get_once > 0 and len(data) > 4
                         if trunc:
                             parent.truncate_whole_get_once -= 1
                         oversize = parent.oversize_whole_get
+                        drip_sz = parent.drip_chunk_bytes
+                        drip_delay = parent.drip_chunk_delay_s
+                        drip_cb = parent.on_drip_chunk_sent
                     if trunc and len(data) > 4:
                         self.send_response(200)
                         self.send_header("Content-Type", "application/octet-stream")
@@ -309,6 +318,26 @@ class _MockGcsServer:
                         self.end_headers()
                         self.wfile.write(extra)
                         self.close_connection = True
+                        return
+                    if drip_sz > 0:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.close_connection = True
+                        pos = 0
+                        while pos < len(data):
+                            try:
+                                self.wfile.write(data[pos : pos + drip_sz])
+                                self.wfile.flush()
+                            except OSError:
+                                return
+                            pos += drip_sz
+                            if drip_cb is not None:
+                                drip_cb(pos)
+                            if pos < len(data) and drip_delay > 0.0:
+                                time.sleep(drip_delay)
                         return
                     self._send(200, data, content_type="application/octet-stream")
                     return
@@ -751,7 +780,7 @@ def test_http_pool_stale_sockets_free_retry_and_idle_ttl_eviction(
             monkeypatch.setattr(
                 gcs_http_mod,
                 "_jittered_backoff_sleep",
-                lambda base_s, att: sleep_calls.append((base_s, att)),
+                lambda base_s, att, **_kw: sleep_calls.append((base_s, att)),
             )
             bar2 = threading.Barrier(8, timeout=5.0)
             t0 = time.monotonic()
@@ -1627,7 +1656,7 @@ def test_gcs_http_transport_resumable_upload_protocol_and_fault_injection(
             monkeypatch.setattr(
                 gcs_http_mod,
                 "_jittered_backoff_sleep",
-                lambda base_s, att: sleep_calls.append((base_s, att)),
+                lambda base_s, att, **_kw: sleep_calls.append((base_s, att)),
             )
 
             class _StaleSendConn(http.client.HTTPConnection):
@@ -2232,8 +2261,9 @@ def test_direct_gcs_download_pool_closed_guard_concurrent_close_and_always_share
         assert backend._pool._closed is True
         assert backend._dl_pool_holder == [None]
 
-        # 3. Post-close hydrate_blob_to_temp (multi-chunk & single-chunk) & _get_download_pool
-        #    all fail loud with RuntimeError and NEVER recreate _dl_pool_holder[0]!
+        # 3. Post-close hydrate_blob_to_temp (multi-chunk & single-chunk), _borrow_download_pool,
+        #    and _HttpConnPool.acquire() all fail loud with RuntimeError!
+        assert not hasattr(backend, "_get_download_pool")
         with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
             backend.hydrate_blob_to_temp(
                 big_digest, tmp_path / "after_close_big.tmp", len(big_data)
@@ -2247,7 +2277,215 @@ def test_direct_gcs_download_pool_closed_guard_concurrent_close_and_always_share
         assert backend._dl_pool_holder == [None]
 
         with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
-            backend._get_download_pool()
+            with backend._borrow_download_pool():
+                pass
         assert backend._dl_pool_holder == [None]
 
+        with pytest.raises(RuntimeError, match="HTTP connection pool is closed"):
+            backend._pool.acquire()
 
+
+def test_direct_gcs_close_drains_whole_blob_download_and_upload_and_cancels_http_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #3 + P1 #4: close() drains whole-blob/upload ops; HTTP retries & streams cancel fast."""
+    from work.store import _HydrationCancelled
+
+    with _MockGcsServer("demo-bucket") as srv:
+        cas_prefix = "staging/cas"
+        small_data = _pattern_bytes(4096, seed=191)
+        small_digest = srv.seed_blob(cas_prefix, small_data)
+
+        # 1. P0 #3: close() blocks until an active whole-blob (<= 16 MiB) download finishes!
+        backend = GcsDirectBlobBackend(
+            "demo-bucket",
+            cas_prefix,
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        )
+        whole_entered = threading.Event()
+        release_whole = threading.Event()
+
+        def _gate_whole(_obj: str) -> None:
+            if not whole_entered.is_set():
+                whole_entered.set()
+                assert release_whole.wait(timeout=5.0)
+
+        srv.on_whole_get_start = _gate_whole
+        whole_res: list[str] = []
+        whole_err: list[BaseException] = []
+        out_tmp = tmp_path / "whole_drain.tmp"
+
+        def _run_whole() -> None:
+            try:
+                whole_res.append(
+                    backend.hydrate_blob_to_temp(small_digest, out_tmp, len(small_data))
+                )
+            except BaseException as exc:
+                whole_err.append(exc)
+
+        t_dl = threading.Thread(target=_run_whole)
+        t_dl.start()
+        assert whole_entered.wait(timeout=5.0)
+
+        close_done = threading.Event()
+
+        def _close_backend() -> None:
+            backend.close()
+            close_done.set()
+
+        t_close = threading.Thread(target=_close_backend)
+        t_close.start()
+        deadline = time.monotonic() + 5.0
+        while not backend._dl_pool_state.closed and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert backend._dl_pool_state.closed is True
+        assert not close_done.is_set(), "close() returned before active whole-blob download finished!"
+        assert not backend._pool._closed
+
+        # Post-close calls while draining MUST fail loud immediately!
+        with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
+            backend.hydrate_blob_to_temp(
+                small_digest, tmp_path / "rejected_whole.tmp", len(small_data)
+            )
+        with pytest.raises(RuntimeError, match="GcsDirectBlobBackend is closed"):
+            backend.blob_size(small_digest)
+
+        release_whole.set()
+        t_dl.join(timeout=5.0)
+        t_close.join(timeout=5.0)
+        assert not t_dl.is_alive() and not t_close.is_alive()
+        assert whole_err == [] and whole_res == [small_digest]
+        assert out_tmp.read_bytes() == small_data
+        pool_closed_after: bool = backend._pool._closed
+        assert close_done.is_set() and pool_closed_after is True
+
+        # Post-close pool acquire NEVER creates a new socket!
+        with pytest.raises(RuntimeError, match="HTTP connection pool is closed"):
+            backend._pool.acquire(fresh=True)
+        srv.on_whole_get_start = None
+
+        # 2. Active upload_blob_write_once (with re-entrant 412 blob_size check) is drained by close()!
+        backend_up = GcsDirectBlobBackend(
+            "demo-bucket",
+            cas_prefix,
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        )
+        up_src = tmp_path / "up_small.bin"
+        up_src.write_bytes(small_data)  # Already exists -> triggers 412 + re-entrant blob_size()!
+        up_entered = threading.Event()
+        release_up = threading.Event()
+        orig_slice = backend_up._upload_file_slice
+
+        def _gated_slice(
+            src: Path, offset: int, length: int, object_name: str, *, if_not_exists: bool
+        ) -> bool:
+            up_entered.set()
+            assert release_up.wait(timeout=5.0)
+            return orig_slice(src, offset, length, object_name, if_not_exists=if_not_exists)
+
+        monkeypatch.setattr(backend_up, "_upload_file_slice", _gated_slice)
+        up_res: list[bool] = []
+        up_err: list[BaseException] = []
+
+        def _run_up() -> None:
+            try:
+                up_res.append(
+                    backend_up.upload_blob_write_once(up_src, small_digest, len(small_data))
+                )
+            except BaseException as exc:
+                up_err.append(exc)
+
+        t_up = threading.Thread(target=_run_up)
+        t_up.start()
+        assert up_entered.wait(timeout=5.0)
+        up_close_done = threading.Event()
+
+        def _close_backend_up() -> None:
+            backend_up.close()
+            up_close_done.set()
+
+        t_up_close = threading.Thread(target=_close_backend_up)
+        t_up_close.start()
+        deadline2 = time.monotonic() + 5.0
+        while not backend_up._dl_pool_state.closed and time.monotonic() < deadline2:
+            time.sleep(0.005)
+        assert not up_close_done.is_set()
+        release_up.set()
+        t_up.join(timeout=5.0)
+        t_up_close.join(timeout=5.0)
+        assert up_err == [] and up_res == [False]
+        assert up_close_done.is_set() and backend_up._pool._closed is True
+
+        # 3. P1 #4: Cancellation during HTTP retry backoff aborts in milliseconds (not 10s)!
+        backend_c = GcsDirectBlobBackend(
+            "demo-bucket",
+            cas_prefix,
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=10.0,
+        )
+        try:
+            obj_name = backend_c.blob_object(small_digest)
+            srv.fail_get_once[obj_name] = 4
+            cancel_retry = threading.Event()
+            threading.Timer(0.08, cancel_retry.set).start()
+            t0 = time.monotonic()
+            with pytest.raises(_HydrationCancelled):
+                backend_c.hydrate_blob_to_temp(
+                    small_digest,
+                    tmp_path / "cancel_backoff.tmp",
+                    len(small_data),
+                    cancel_event=cancel_retry,
+                )
+            dt_retry = time.monotonic() - t0
+            assert dt_retry < 1.5, f"Cancelled HTTP retry slept {dt_retry:.2f}s!"
+            assert srv.fail_get_once[obj_name] == 3  # Strictly 1 attempt before cancel!
+            srv.fail_get_once.clear()
+
+            # Range GET retry backoff ALSO cancels in milliseconds!
+            monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_CHUNK_BYTES", 32 * 1024)
+            rng_data = _pattern_bytes(64 * 1024 + 17, seed=193)
+            rng_digest = srv.seed_blob(cas_prefix, rng_data)
+            rng_obj = backend_c.blob_object(rng_digest)
+            srv.fail_get_once[rng_obj] = 8
+            cancel_rng = threading.Event()
+            threading.Timer(0.08, cancel_rng.set).start()
+            t_rng = time.monotonic()
+            with pytest.raises(_HydrationCancelled):
+                backend_c.hydrate_blob_to_temp(
+                    rng_digest,
+                    tmp_path / "cancel_rng_backoff.tmp",
+                    len(rng_data),
+                    max_workers=2,
+                    cancel_event=cancel_rng,
+                )
+            assert (time.monotonic() - t_rng) < 1.5
+            srv.fail_get_once.clear()
+
+            # 4. P1 #4: Cancellation mid-stream during slow whole-blob HTTP body aborts fast!
+            monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_CHUNK_BYTES", 16 << 20)
+            stream_data = _pattern_bytes(64 * 1024, seed=192)
+            stream_digest = srv.seed_blob(cas_prefix, stream_data)
+            cancel_stream = threading.Event()
+            srv.drip_chunk_bytes = 2048
+            srv.drip_chunk_delay_s = 0.05
+            srv.on_drip_chunk_sent = lambda sent: cancel_stream.set() if sent >= 2048 else None
+            t1 = time.monotonic()
+            with pytest.raises(_HydrationCancelled):
+                backend_c.hydrate_blob_to_temp(
+                    stream_digest,
+                    tmp_path / "cancel_stream.tmp",
+                    len(stream_data),
+                    cancel_event=cancel_stream,
+                )
+            dt_stream = time.monotonic() - t1
+            assert dt_stream < 1.0, f"Cancelled streamed HTTP read took {dt_stream:.2f}s!"
+            srv.drip_chunk_bytes = 0
+            srv.drip_chunk_delay_s = 0.0
+            srv.on_drip_chunk_sent = None
+        finally:
+            backend_c.close()

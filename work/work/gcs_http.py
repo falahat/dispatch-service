@@ -102,6 +102,7 @@ _CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+|\*)\Z")
 
 # Direct GCS transfer execution hints (zero semantic or cache-key effect).
 _DIRECT_DOWNLOAD_CHUNK_BYTES = 16 << 20
+_DIRECT_STREAM_READ_CHUNK = 256 << 10
 _DIRECT_DOWNLOAD_WORKERS = 16
 _DIRECT_DOWNLOAD_MAX_INFLIGHT = 20
 _DIRECT_COMPOSE_MIN_BYTES = 64 << 20
@@ -299,6 +300,8 @@ def _run_http_with_retry(
     get_token: Callable[[str | None], str],
     retry_base_delay_s: float,
     fn: Callable[[bool, str], tuple[bool, _T]],
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> _T:
     """Execute `fn(fresh, token) -> (done, result)` with free stale retry & 401 coalescing."""
     stale_token: str | None = None
@@ -306,7 +309,11 @@ def _run_http_with_retry(
     transient_attempt = 0
     force_fresh = False
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         token = get_token(stale_token)
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         stale_token = None
         use_fresh = force_fresh or transient_attempt > 0
         force_fresh = False
@@ -314,19 +321,30 @@ def _run_http_with_retry(
             done, result = fn(use_fresh, token)
             if done:
                 return result
+            if cancel_event is not None and cancel_event.is_set():
+                raise _HydrationCancelled()
             if auth_refreshed:
                 raise RuntimeError(f"GCS {op_label} failed with HTTP 401 after token refresh")
             auth_refreshed = True
             stale_token = token
             force_fresh = True
         except _StaleConnectionError:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _HydrationCancelled() from None
             force_fresh = True
         except (_RetryableHttpError, *_TRANSIENT_IO_ERRORS) as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _HydrationCancelled() from exc
             if transient_attempt >= _MAX_RETRIES - 1:
                 raise RuntimeError(
                     f"GCS {op_label} failed after {_MAX_RETRIES} attempts: {exc}"
                 ) from exc
-            _jittered_backoff_sleep(retry_base_delay_s, transient_attempt)
+            if cancel_event is None:
+                _jittered_backoff_sleep(retry_base_delay_s, transient_attempt)
+            else:
+                _jittered_backoff_sleep(
+                    retry_base_delay_s, transient_attempt, cancel_event=cancel_event
+                )
             transient_attempt += 1
 
 
@@ -341,13 +359,18 @@ def _http_request_with_retry(
     *,
     body: bytes | None = None,
     extra_headers: Mapping[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> _T:
     """Run an HTTP request with pooling, stale-socket retry, 401 refresh, and 429/5xx backoff."""
 
     def _once(fresh: bool, token: str) -> tuple[bool, _T]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         conn, reused = pool.acquire(fresh=fresh)
         reusable = False
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _HydrationCancelled()
             hdrs = {"Authorization": f"Bearer {token}"}
             if extra_headers:
                 hdrs.update(extra_headers)
@@ -355,9 +378,13 @@ def _http_request_with_retry(
                 conn.request(method, path, body=body, headers=hdrs)
                 resp = conn.getresponse()
             except _STALE_REUSE_ERRORS as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled() from exc
                 if reused:
                     raise _StaleConnectionError(str(exc)) from exc
                 raise
+            if cancel_event is not None and cancel_event.is_set():
+                raise _HydrationCancelled()
             if resp.status == 401:
                 return False, None  # type: ignore[return-value]
             if resp.status in _RETRY_STATUSES:
@@ -368,7 +395,9 @@ def _http_request_with_retry(
         finally:
             pool.release(conn, reusable=reusable)
 
-    return _run_http_with_retry(op_label, get_token, retry_base_delay_s, _once)
+    return _run_http_with_retry(
+        op_label, get_token, retry_base_delay_s, _once, cancel_event=cancel_event
+    )
 
 
 def _stream_request_http(
@@ -533,9 +562,20 @@ def _parse_http_base(url: str) -> tuple[str, str, int, str]:
     return parsed.scheme, parsed.hostname, port, parsed.path.rstrip("/")
 
 
-def _jittered_backoff_sleep(base_delay_s: float, attempt: int) -> None:
+def _jittered_backoff_sleep(
+    base_delay_s: float,
+    attempt: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _HydrationCancelled()
     if base_delay_s > 0.0:
-        time.sleep(base_delay_s * (2**attempt) * random.uniform(0.5, 1.0))
+        delay = base_delay_s * (2**attempt) * random.uniform(0.5, 1.0)
+        if cancel_event is None:
+            time.sleep(delay)
+        elif cancel_event.wait(delay):
+            raise _HydrationCancelled()
 
 
 class _HttpConnPool:
@@ -569,17 +609,25 @@ class _HttpConnPool:
 
     def acquire(self, *, fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
         """Return `(conn, reused)`, evicting idle sockets older than `idle_ttl_s`."""
-        if not fresh:
-            now = self._clock()
-            while True:
-                try:
-                    conn, idle_since = self._idle.get_nowait()
-                except queue.Empty:
-                    break
-                if now - idle_since <= self._idle_ttl_s:
-                    return conn, True
-                self._close_conn(conn)
-        return self._new_conn(), False
+        expired: list[http.client.HTTPConnection] = []
+        try:
+            with self._close_lock:
+                if self._closed:
+                    raise RuntimeError("HTTP connection pool is closed")
+                if not fresh:
+                    now = self._clock()
+                    while True:
+                        try:
+                            conn, idle_since = self._idle.get_nowait()
+                        except queue.Empty:
+                            break
+                        if now - idle_since <= self._idle_ttl_s:
+                            return conn, True
+                        expired.append(conn)
+                return self._new_conn(), False
+        finally:
+            for stale_conn in expired:
+                self._close_conn(stale_conn)
 
     def release(self, conn: http.client.HTTPConnection, *, reusable: bool) -> None:
         if not reusable:
@@ -602,13 +650,16 @@ class _HttpConnPool:
             pass
 
     def close(self) -> None:
+        to_close: list[http.client.HTTPConnection] = []
         with self._close_lock:
             self._closed = True
-        while True:
-            try:
-                conn, _ = self._idle.get_nowait()
-            except queue.Empty:
-                break
+            while True:
+                try:
+                    conn, _ = self._idle.get_nowait()
+                except queue.Empty:
+                    break
+                to_close.append(conn)
+        for conn in to_close:
             self._close_conn(conn)
 
 
@@ -728,9 +779,15 @@ class _StaleConnectionError(RuntimeError):
     """Internal signal for a pooled keep-alive socket closed by peer before response."""
 
 
+class _OpBorrowLocal(threading.local):
+    """Per-thread re-entrancy depth for `GcsDirectBlobBackend` active-operation borrows."""
+
+    depth: int = 0
+
+
 @dataclass(slots=True)
 class _DownloadPoolState:
-    """Shared download-pool lifecycle synchronized with `GcsDirectBlobBackend.close()`."""
+    """Shared backend operation & download-pool lifecycle synchronized with `close()`."""
 
     cond: threading.Condition
     holder: list[ThreadPoolExecutor | None]
@@ -783,6 +840,7 @@ class GcsDirectBlobBackend:
             cond=threading.Condition(self._dl_pool_lock),
             holder=self._dl_pool_holder,
         )
+        self._op_borrow_tls = _OpBorrowLocal()
         self._dl_pool_workers: int = max(1, _DIRECT_DOWNLOAD_WORKERS)
         self._pool_finalizer = weakref.finalize(
             self,
@@ -814,23 +872,50 @@ class GcsDirectBlobBackend:
             st.holder[0] = pool
         return pool
 
-    def _get_download_pool(self) -> ThreadPoolExecutor:
-        with self._dl_pool_state.cond:
-            return self._get_download_pool_locked()
-
     @contextmanager
-    def _borrow_download_pool(self) -> Iterator[ThreadPoolExecutor]:
+    def _borrow_active_op(self) -> Iterator[None]:
+        """Track an active backend operation (re-entrant per thread) so `close()` drains it."""
+        if self._op_borrow_tls.depth > 0:
+            self._op_borrow_tls.depth += 1
+            try:
+                yield
+            finally:
+                self._op_borrow_tls.depth -= 1
+            return
         st = self._dl_pool_state
         with st.cond:
-            pool = self._get_download_pool_locked()
+            if st.closed:
+                raise RuntimeError("GcsDirectBlobBackend is closed")
             st.active_borrows += 1
+        self._op_borrow_tls.depth = 1
         try:
-            yield pool
+            yield
         finally:
+            self._op_borrow_tls.depth = 0
             with st.cond:
                 st.active_borrows -= 1
                 if st.active_borrows == 0:
                     st.cond.notify_all()
+
+    @contextmanager
+    def _borrow_download_pool(self) -> Iterator[ThreadPoolExecutor]:
+        """Borrow the shared download pool while tracking an active backend operation."""
+        st = self._dl_pool_state
+        counted = self._op_borrow_tls.depth == 0
+        with st.cond:
+            pool = self._get_download_pool_locked()
+            if counted:
+                st.active_borrows += 1
+        self._op_borrow_tls.depth += 1
+        try:
+            yield pool
+        finally:
+            self._op_borrow_tls.depth -= 1
+            if counted:
+                with st.cond:
+                    st.active_borrows -= 1
+                    if st.active_borrows == 0:
+                        st.cond.notify_all()
 
     def blob_object(self, digest: str) -> str:
         h = validate_digest(digest)
@@ -839,46 +924,58 @@ class GcsDirectBlobBackend:
     def _api_path(self, suffix: str) -> str:
         return f"{self._pool.base_path}{suffix}"
 
-    def blob_size(self, digest: str) -> int | None:
-        obj = self.blob_object(digest)
-        q_obj = urllib.parse.quote(obj, safe="")
-        path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?fields=size")
+    def blob_size(
+        self, digest: str, *, cancel_event: threading.Event | None = None
+    ) -> int | None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
+        with self._borrow_active_op():
+            obj = self.blob_object(digest)
+            q_obj = urllib.parse.quote(obj, safe="")
+            path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?fields=size")
 
-        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, int | None]:
-            if resp.status == 404:
-                if not resp.will_close:
-                    resp.read()
-                    return True, None
-                return False, None
-            if resp.status != 200:
-                body = resp.read(256)
-                raise RuntimeError(
-                    f"GCS metadata GET {obj} failed (HTTP {resp.status}): "
-                    f"{body.decode('utf-8', errors='replace')}"
-                )
-            body = resp.read()
-            try:
-                raw = json.loads(body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise IntegrityError(
-                    f"Malformed GCS metadata JSON for {digest}: {exc}"
-                ) from exc
-            raw_sz = raw.get("size") if isinstance(raw, Mapping) else None
-            if isinstance(raw_sz, bool) or not isinstance(raw_sz, int | str):
-                raise IntegrityError(f"Malformed GCS object size for {digest}: {raw!r}")
-            try:
-                sz = int(raw_sz)
-            except ValueError as exc:
-                raise IntegrityError(
-                    f"Non-integer GCS object size for {digest}: {raw_sz!r}"
-                ) from exc
-            if sz < 0:
-                raise IntegrityError(f"Negative GCS object size for {digest}: {sz}")
-            return not resp.will_close, sz
+            def _handle(resp: http.client.HTTPResponse) -> tuple[bool, int | None]:
+                if resp.status == 404:
+                    if not resp.will_close:
+                        resp.read()
+                        return True, None
+                    return False, None
+                if resp.status != 200:
+                    body = resp.read(256)
+                    raise RuntimeError(
+                        f"GCS metadata GET {obj} failed (HTTP {resp.status}): "
+                        f"{body.decode('utf-8', errors='replace')}"
+                    )
+                body = resp.read()
+                try:
+                    raw = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise IntegrityError(
+                        f"Malformed GCS metadata JSON for {digest}: {exc}"
+                    ) from exc
+                raw_sz = raw.get("size") if isinstance(raw, Mapping) else None
+                if isinstance(raw_sz, bool) or not isinstance(raw_sz, int | str):
+                    raise IntegrityError(f"Malformed GCS object size for {digest}: {raw!r}")
+                try:
+                    sz = int(raw_sz)
+                except ValueError as exc:
+                    raise IntegrityError(
+                        f"Non-integer GCS object size for {digest}: {raw_sz!r}"
+                    ) from exc
+                if sz < 0:
+                    raise IntegrityError(f"Negative GCS object size for {digest}: {sz}")
+                return not resp.will_close, sz
 
-        return _http_request_with_retry(
-            self._pool, self._get_token, self._retry_base_delay_s, f"stat {obj}", "GET", path, _handle
-        )
+            return _http_request_with_retry(
+                self._pool,
+                self._get_token,
+                self._retry_base_delay_s,
+                f"stat {obj}",
+                "GET",
+                path,
+                _handle,
+                cancel_event=cancel_event,
+            )
 
     def _download_whole_to_temp(
         self,
@@ -914,14 +1011,16 @@ class GcsDirectBlobBackend:
                 )
             h = hashlib.sha256()
             got = 0
-            read_sz = min(max(size, 1), _DIRECT_UPLOAD_STREAM_CHUNK)
+            read_sz = min(max(size, 1), _DIRECT_STREAM_READ_CHUNK)
             with tmp.open("wb") as wfh:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise _HydrationCancelled()
-                    chunk = resp.read(read_sz)
+                    chunk = resp.read1(read_sz)
                     if not chunk:
                         break
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _HydrationCancelled()
                     if got + len(chunk) > size:
                         raise IntegrityError(
                             f"Oversize GCS GET for {digest}: "
@@ -937,7 +1036,14 @@ class GcsDirectBlobBackend:
             return not resp.will_close, "sha256:" + h.hexdigest()
 
         res = _http_request_with_retry(
-            self._pool, self._get_token, self._retry_base_delay_s, f"download {obj}", "GET", path, _handle
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            f"download {obj}",
+            "GET",
+            path,
+            _handle,
+            cancel_event=cancel_event,
         )
         if res is None:
             raise CasMissError(digest)
@@ -1003,17 +1109,30 @@ class GcsDirectBlobBackend:
                     f"Backing CAS blob range Content-Length mismatch for {digest} "
                     f"({range_hdr}): expected {length}, got {cl_val}"
                 )
-            data = resp.read(length + 1)
-            if len(data) > length:
-                raise IntegrityError(
-                    f"Oversize GCS range for {digest} ({range_hdr}): "
-                    f"expected {length} bytes, received > {length} bytes"
-                )
-            if len(data) < length:
+            chunks: list[bytes] = []
+            got = 0
+            limit = length + 1
+            while got < limit:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled()
+                part = resp.read1(min(_DIRECT_STREAM_READ_CHUNK, limit - got))
+                if not part:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled()
+                chunks.append(part)
+                got += len(part)
+                if got > length:
+                    raise IntegrityError(
+                        f"Oversize GCS range for {digest} ({range_hdr}): "
+                        f"expected {length} bytes, received > {length} bytes"
+                    )
+            if got < length:
                 raise _RetryableHttpError(
                     f"Truncated GCS range for {digest} ({range_hdr}): "
-                    f"expected {length} bytes, got {len(data)}"
+                    f"expected {length} bytes, got {got}"
                 )
+            data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
             return not resp.will_close, data
 
         res = _http_request_with_retry(
@@ -1025,6 +1144,7 @@ class GcsDirectBlobBackend:
             path,
             _handle,
             extra_headers={"Range": range_hdr},
+            cancel_event=cancel_event,
         )
         if res is None:
             raise CasMissError(digest)
@@ -1042,16 +1162,14 @@ class GcsDirectBlobBackend:
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise _HydrationCancelled()
-        with self._dl_pool_state.cond:
-            if self._dl_pool_state.closed:
-                raise RuntimeError("GcsDirectBlobBackend is closed")
         obj = self.blob_object(digest)
         chunk_bytes = _DIRECT_DOWNLOAD_CHUNK_BYTES
         eff_max_workers = _DIRECT_DOWNLOAD_WORKERS if max_workers is None else max_workers
         if size <= chunk_bytes or eff_max_workers <= 1:
-            return self._download_whole_to_temp(
-                obj, digest, tmp, size, cancel_event=cancel_event
-            )
+            with self._borrow_active_op():
+                return self._download_whole_to_temp(
+                    obj, digest, tmp, size, cancel_event=cancel_event
+                )
         with self._borrow_download_pool() as shared_pool:
             return _hydrate_chunks_to_temp(
                 tmp,
@@ -1170,6 +1288,12 @@ class GcsDirectBlobBackend:
             )
 
     def upload_blob_write_once(self, local_blob: Path, digest: str, size: int) -> bool:
+        with self._borrow_active_op():
+            return self._upload_blob_write_once_borrowed(local_blob, digest, size)
+
+    def _upload_blob_write_once_borrowed(
+        self, local_blob: Path, digest: str, size: int
+    ) -> bool:
         dest_obj = self.blob_object(digest)
         compose_min = _DIRECT_COMPOSE_MIN_BYTES
         if size < compose_min:

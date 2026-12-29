@@ -197,13 +197,26 @@ def test_parallel_hydrate_corrupt_middle_chunk_truncation_and_concurrent_readers
     orig_hyd = store_mod._hydrate_backing_blob
 
     def _spy_hyd(
-        bp: Path, tmp: Path, size: int, *, max_workers: int | None = None
+        bp: Path,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
     ) -> str:
         nonlocal hydrate_calls
         with hyd_lock:
             hydrate_calls += 1
         time.sleep(0.05)  # Hold window open so all 8 concurrent readers coalesce onto 1 flight!
-        return orig_hyd(bp, tmp, size, max_workers=max_workers)
+        return orig_hyd(
+            bp,
+            tmp,
+            size,
+            max_workers=max_workers,
+            cancel_event=cancel_event,
+            mem_sem=mem_sem,
+        )
 
     monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _spy_hyd)
     with LocalStore(tmp_path / "cas_conc", backing_dir=backing) as st_conc:
@@ -1291,9 +1304,9 @@ def test_windows_shared_pool_prompt_cancel_and_zero_orphan_tasks(
 def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Shared `mem_sem` caps total `ready_mem` chunks across concurrent POSIX blobs with 0 deadlock."""
+    """Store-wide `mem_sem` caps active downloads + `ready_mem` + rereads on POSIX & Windows."""
     chunk_sz = 16 * 1024
-    max_cap = 4
+    max_cap = 6
     n_blobs = 4
     n_chunks = 8
     monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
@@ -1398,16 +1411,71 @@ def test_posix_concurrent_prefetch_bounds_peak_ready_mem_with_shared_semaphore(
     monkeypatch.setattr(threading, "BoundedSemaphore", _make_sem)
     try:
         with LocalStore(tmp_path / "cas_ram", backing_dir=backing) as st:
-            hb, hn = st.prefetch_blobs(digests, size_hints=hints)
-            assert hn == n_blobs
-            assert hb == sum(len(b) for b in blobs)
+            # Two CONCURRENT prefetch_blobs calls share ONE store-wide semaphore (peak <= max_cap)!
+            res_a: list[tuple[int, int]] = []
+            res_b: list[tuple[int, int]] = []
+            ta = threading.Thread(
+                target=lambda: res_a.append(
+                    st.prefetch_blobs(digests[:2], size_hints=hints)
+                )
+            )
+            tb = threading.Thread(
+                target=lambda: res_b.append(
+                    st.prefetch_blobs(digests[2:], size_hints=hints)
+                )
+            )
+            ta.start()
+            tb.start()
+            ta.join(timeout=10.0)
+            tb.join(timeout=10.0)
+            assert not ta.is_alive() and not tb.is_alive()
+            stats_ram = st.backing_stats()
+            assert stats_ram.hydrated_blobs == n_blobs
+            assert stats_ram.hydrated_bytes == sum(len(b) for b in blobs)
             for d, b in zip(digests, blobs, strict=True):
                 assert st.blob_path(d).read_bytes() == b
-        assert len(created_sems) == 1, f"Expected 1 shared mem_sem across {n_blobs} blobs"
+        assert len(created_sems) == 1, f"Expected 1 store-wide mem_sem across concurrent calls"
         shared = created_sems[0]
         assert 0 < shared.peak <= max_cap
         assert shared.spills > 0, "Expected over-budget chunks to spill cleanly to disk"
         assert shared.in_use == 0, f"Leaked semaphore permits: {shared.in_use}"
+
+        # Windows path ALSO enforces the exact same store-wide RAM cap + disk spill + 0 HOL stall!
+        win_sem = _TrackedSem(4)
+        win_chunk7_done = threading.Event()
+        monkeypatch.setattr(sys, "platform", "win32")
+
+        def _win_staggered_read(
+            offset: int, length: int, _is_last: bool
+        ) -> bytes:
+            idx = offset // chunk_sz
+            if idx == 0:
+                assert win_chunk7_done.wait(timeout=5.0), (
+                    "Expected Windows path to advance past chunk 0 and spill under cap"
+                )
+            data = blobs[0][offset : offset + length]
+            if idx == n_chunks - 1:
+                win_chunk7_done.set()
+            return data
+
+        win_out = tmp_path / "win_ram_cap.tmp"
+        assert (
+            store_mod._hydrate_chunks_to_temp(
+                win_out,
+                len(blobs[0]),
+                chunk_bytes=chunk_sz,
+                max_workers=6,
+                max_inflight_cap=4,
+                read_chunk=_win_staggered_read,
+                mem_sem=win_sem,
+            )
+            == digests[0]
+        )
+        assert win_out.read_bytes() == blobs[0]
+        assert 0 < win_sem.peak <= 4
+        assert win_sem.spills >= 1
+        assert win_sem.in_use == 0
+        monkeypatch.setattr(sys, "platform", "linux")
 
         # Also verify zero permit leaks on mid-flight cancellation!
         cancel_sem = _TrackedSem(max_cap)
@@ -1557,6 +1625,224 @@ def test_touch_refs_corrupt_manifest_guard_and_cancelled_hydrate_wall_s_telemetr
         )
 
 
+def test_background_hydration_failure_never_poisons_coalesced_foreground_demand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: speculative bg failure (wrong size_hint / OSError) never poisons fg."""
+    backing = tmp_path / "backing_bg_poison"
+    payload = b"abcde"
+    digest = _seed_backing_blob(backing, payload)
+
+    orig_hyd = store_mod._hydrate_backing_blob
+    bg_entered = threading.Event()
+    fg_joined = threading.Event()
+    first_call = [True]
+
+    def _gated_hyd(
+        bp: Path,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
+    ) -> str:
+        if first_call[0]:
+            first_call[0] = False
+            bg_entered.set()
+            assert fg_joined.wait(timeout=5.0)
+        return orig_hyd(
+            bp,
+            tmp,
+            size,
+            max_workers=max_workers,
+            cancel_event=cancel_event,
+            mem_sem=mem_sem,
+        )
+
+    monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _gated_hyd)
+    with LocalStore(tmp_path / "cas_bg_poison", backing_dir=backing) as st:
+        bg_err: list[BaseException] = []
+        fg_res: list[bytes] = []
+
+        def _bg() -> None:
+            try:
+                # Wrong speculative size_hint=4 for 5-byte backing blob!
+                st.prefetch_blobs([digest], size_hints={digest: 4}, background=True)
+            except BaseException as exc:
+                bg_err.append(exc)
+
+        def _fg() -> None:
+            assert bg_entered.wait(timeout=5.0)
+            threading.Timer(0.05, fg_joined.set).start()
+            fg_res.append(st.get_bytes(digest))
+
+        t_bg = threading.Thread(target=_bg)
+        t_fg = threading.Thread(target=_fg)
+        t_bg.start()
+        t_fg.start()
+        t_bg.join(timeout=5.0)
+        t_fg.join(timeout=5.0)
+        assert not t_bg.is_alive() and not t_fg.is_alive()
+        assert len(bg_err) == 1 and isinstance(bg_err[0], IntegrityError)
+        assert fg_res == [b"abcde"]
+        assert st.blob_path(digest).read_bytes() == b"abcde"
+
+    # Foreground-owned failure on a genuinely corrupt backing blob STILL propagates to fg waiters!
+    corrupt_d = "sha256:" + "1" * 64
+    corrupt_p = backing / "blobs" / "sha256" / "11" / ("1" * 64)
+    corrupt_p.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_p.write_bytes(b"corrupted-content")
+    fg_hyd_calls = 0
+    fg1_entered = threading.Event()
+    fg2_joined = threading.Event()
+
+    def _fg_corrupt_hyd(
+        bp: Path,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
+    ) -> str:
+        nonlocal fg_hyd_calls
+        fg_hyd_calls += 1
+        fg1_entered.set()
+        assert fg2_joined.wait(timeout=5.0)
+        return orig_hyd(
+            bp,
+            tmp,
+            size,
+            max_workers=max_workers,
+            cancel_event=cancel_event,
+            mem_sem=mem_sem,
+        )
+
+    monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _fg_corrupt_hyd)
+    with LocalStore(tmp_path / "cas_fg_err", backing_dir=backing) as st_fg:
+        errs: list[BaseException] = []
+
+        def _fg1() -> None:
+            try:
+                st_fg.get_bytes(corrupt_d)
+            except BaseException as exc:
+                errs.append(exc)
+
+        def _fg2() -> None:
+            assert fg1_entered.wait(timeout=5.0)
+            threading.Timer(0.05, fg2_joined.set).start()
+            try:
+                st_fg.get_bytes(corrupt_d)
+            except BaseException as exc:
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_fg1)
+        t2 = threading.Thread(target=_fg2)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert len(errs) == 2 and all(isinstance(e, IntegrityError) for e in errs)
+        assert fg_hyd_calls == 1
 
 
+def test_mixed_size_prefetch_avoids_small_blob_starvation_and_drops_conflicting_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Small blobs progress immediately alongside large blobs; conflicting size_hints stat."""
+    from work import ArtifactRef
+
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(store_mod, "_HYDRATE_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(store_mod, "_HYDRATE_WORKERS", 4)
+
+    backing = tmp_path / "backing_mix"
+    large_blobs = [_deterministic_bytes(chunk_sz * 2 + 17 + i, seed=800 + i) for i in range(6)]
+    small_blobs = [_deterministic_bytes(512 + i, seed=900 + i) for i in range(4)]
+    large_digests = [_seed_backing_blob(backing, b) for b in large_blobs]
+    small_digests = [_seed_backing_blob(backing, b) for b in small_blobs]
+    large_hexes = {d.split(":", 1)[1] for d in large_digests}
+    small_hexes = {d.split(":", 1)[1] for d in small_digests}
+
+    small_done_count = 0
+    small_lock = threading.Lock()
+    all_small_done = threading.Event()
+    orig_hyd = store_mod._hydrate_backing_blob
+
+    def _gate_large_until_small_finish(
+        bp: Path,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
+    ) -> str:
+        nonlocal small_done_count
+        if bp.name in large_hexes:
+            assert all_small_done.wait(timeout=5.0), (
+                "Small single-chunk blobs starved behind multi-chunk blobs!"
+            )
+        res = orig_hyd(
+            bp,
+            tmp,
+            size,
+            max_workers=max_workers,
+            cancel_event=cancel_event,
+            mem_sem=mem_sem,
+        )
+        if bp.name in small_hexes:
+            with small_lock:
+                small_done_count += 1
+                if small_done_count == len(small_digests):
+                    all_small_done.set()
+        return res
+
+    monkeypatch.setattr(store_mod, "_hydrate_backing_blob", _gate_large_until_small_finish)
+    all_digests = [*large_digests, *small_digests]
+    hints = {
+        **{d: len(b) for d, b in zip(large_digests, large_blobs, strict=True)},
+        **{d: len(b) for d, b in zip(small_digests, small_blobs, strict=True)},
+    }
+    with LocalStore(tmp_path / "cas_mix", backing_dir=backing) as st_mix:
+        hb, hn = st_mix.prefetch_blobs(all_digests, size_hints=hints)
+        assert hn == len(all_digests)
+        assert hb == sum(hints.values())
+        assert all_small_done.is_set()
+
+    # Conflicting size_hints across refs / manifest entries fall back to authoritative stat!
+    monkeypatch.setattr(store_mod, "_hydrate_backing_blob", orig_hyd)
+    b5 = b"abcde"
+    d5 = _seed_backing_blob(backing, b5)
+    m1_bytes = json.dumps(
+        {"kind": "manifest/v0", "entries": [{"path": "x", "address": d5, "size": 4}]},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    m2_bytes = json.dumps(
+        {"kind": "manifest/v0", "entries": [{"path": "x", "address": d5, "size": 5}]},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    m1_d = _seed_backing_blob(backing, m1_bytes)
+    m2_d = _seed_backing_blob(backing, m2_bytes)
+
+    with LocalStore(tmp_path / "cas_conflict_blob", backing_dir=backing) as st_c1:
+        hb1, hn1 = st_c1.prefetch_refs(
+            [ArtifactRef(d5, 4, "blob"), ArtifactRef(d5, 5, "blob")]
+        )
+        assert (hb1, hn1) == (5, 1)
+        assert st_c1.blob_path(d5).read_bytes() == b5
+
+    with LocalStore(tmp_path / "cas_conflict_man", backing_dir=backing) as st_c2:
+        hb2, hn2 = st_c2.prefetch_refs(
+            [
+                ArtifactRef(m1_d, len(m1_bytes), "manifest"),
+                ArtifactRef(m2_d, len(m2_bytes), "manifest"),
+            ]
+        )
+        assert hn2 == 3
+        assert hb2 == len(m1_bytes) + len(m2_bytes) + 5
+        assert st_c2.blob_path(d5).read_bytes() == b5
 

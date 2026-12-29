@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -1080,7 +1080,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.release_backed_inputs = release_backed_inputs
         self._on_hydrate_start = on_hydrate_start
         self._on_hydrate_end = on_hydrate_end
-        self._keep_backed_digests: frozenset[str] = frozenset()
+        self._keep_backed_refs: tuple[ArtifactRef, ...] = ()
         self.gpu_lock_path: Path = (
             Path(gpu_lock_path)
             if gpu_lock_path is not None
@@ -1181,10 +1181,10 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         entries = _validate_manifest(json.loads(raw.decode("utf-8")))
         return {str(item["address"]) for item in entries}
 
-    def set_keep_backed_digests(self, digests: AbstractSet[str]) -> None:
-        """Protect `digests` (and their manifest children) from post-stage backed release."""
+    def set_keep_backed_refs(self, refs: Iterable[ArtifactRef]) -> None:
+        """Protect typed `refs` (and local manifest children) from post-stage backed release."""
         with self._state_lock:
-            self._keep_backed_digests = frozenset(digests)
+            self._keep_backed_refs = tuple(refs)
 
     def _collect_local_input_digests(
         self, cas_inputs: Mapping[str, Mapping[str, Any]], *, exclude_from: Any
@@ -1198,17 +1198,23 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             if desc.get("kind") == "manifest":
                 digests.update(self._expand_local_manifest_digests(addr))
         with self._state_lock:
-            keep = self._keep_backed_digests
+            keep_refs = self._keep_backed_refs
         protected: set[str] = set()
-        for d in keep:
-            protected.add(d)
-            if (raw := self.store.read_local_bytes_if_present(d)) is not None:
-                if raw.startswith(b"{") and b'"manifest/v0"' in raw[:128]:
-                    try:
-                        entries = _validate_manifest(json.loads(raw.decode("utf-8")))
-                        protected.update(str(item["address"]) for item in entries)
-                    except (ValueError, UnicodeDecodeError):
-                        pass
+        seen_keep_manifests: set[str] = set()
+        for ref in keep_refs:
+            protected.add(ref.digest)
+            if ref.kind == "manifest" and ref.digest not in seen_keep_manifests:
+                seen_keep_manifests.add(ref.digest)
+                try:
+                    protected.update(self._expand_local_manifest_digests(ref.digest))
+                except (
+                    IntegrityError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    ValueError,
+                    OSError,
+                ):
+                    pass
         for _, h in extract_handles_with_paths(exclude_from):
             if h.ref is None:
                 continue

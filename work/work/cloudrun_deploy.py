@@ -92,7 +92,6 @@ SMOKE_RENAME_ENV_VARS: tuple[str, ...] = (
 PROTECTED_BUCKET_PREFIXES: tuple[str, ...] = ("weights", "telemetry")
 READONLY_WEIGHTS_MOUNT_OPTIONS: tuple[str, ...] = (
     "enable-buffered-read=true",
-    "metadata-cache-ttl-secs=-1",
 )
 STAGING_TTL_DAYS = 30
 
@@ -527,18 +526,15 @@ class CloudRunJobSpec:
         for vol in self.volumes:
             cmd.append(vol.add_volume_flag())
             cmd.append(vol.add_volume_mount_flag())
+        # Declarative Direct VPC contract: emit only explicitly configured flags (never empty
+        # `--network=` / `--subnet=`), and `--clear-network` on update when Direct VPC is omitted.
         if self.vpc_network is not None or self.vpc_subnet is not None:
-            if action == "update":
-                cmd.append(f"--network={self.vpc_network or ''}")
-                cmd.append(f"--subnet={self.vpc_subnet or ''}")
-                cmd.append(f"--vpc-egress={self.vpc_egress or 'private-ranges-only'}")
-            else:
-                if self.vpc_network is not None:
-                    cmd.append(f"--network={self.vpc_network}")
-                if self.vpc_subnet is not None:
-                    cmd.append(f"--subnet={self.vpc_subnet}")
-                if self.vpc_egress is not None:
-                    cmd.append(f"--vpc-egress={self.vpc_egress}")
+            if self.vpc_network is not None:
+                cmd.append(f"--network={self.vpc_network}")
+            if self.vpc_subnet is not None:
+                cmd.append(f"--subnet={self.vpc_subnet}")
+            if self.vpc_egress is not None:
+                cmd.append(f"--vpc-egress={self.vpc_egress}")
         elif action == "update":
             cmd.append("--clear-network")
         cmd.append("--quiet")

@@ -1543,14 +1543,15 @@ def test_subgraph_prefetcher_fg_pause_lru_priority_and_corrupt_manifest_handling
             allow_resume.set()
             assert saw_cancel.wait(timeout=5.0)
             # Interrupted ref MUST NOT be permanently marked _done!
-            assert big_ref.digest not in pf._done
+            big_key = (big_ref.kind, big_ref.digest)
+            assert big_key not in pf._done
             assert not st_p.blob_path(big_ref.digest).exists()
             # Once foreground hydration ends, prefetcher automatically resumes & completes big_ref!
             pf.on_hydrate_end(True)
             deadline = time_mod.monotonic() + 5.0
-            while big_ref.digest not in pf._done and time_mod.monotonic() < deadline:
+            while big_key not in pf._done and time_mod.monotonic() < deadline:
                 time_mod.sleep(0.01)
-            assert big_ref.digest in pf._done
+            assert big_key in pf._done
             assert st_p.blob_path(big_ref.digest).read_bytes() == big_blob
             assert calls[0] is True and calls[-1] is False
         finally:
@@ -1605,29 +1606,32 @@ def test_subgraph_prefetcher_fg_pause_lru_priority_and_corrupt_manifest_handling
             pf_e.advance_step(0)
             pf_e.on_hydrate_start()
             pf_e.on_hydrate_end(True)
+            bad_json_key = (bad_json_ref.kind, bad_json_ref.digest)
+            bad_schema_key = (bad_schema_ref.kind, bad_schema_ref.digest)
+            enospc_key = (enospc_ref.kind, enospc_ref.digest)
             deadline = time_mod.monotonic() + 5.0
             while (
                 not (
-                    bad_json_ref.digest in pf_e._done
-                    and bad_schema_ref.digest in pf_e._done
-                    and enospc_ref.digest in pf_e._skipped_at_step
+                    bad_json_key in pf_e._failed_refs
+                    and bad_schema_key in pf_e._failed_refs
+                    and enospc_key in pf_e._skipped_at_step
                 )
                 and time_mod.monotonic() < deadline
             ):
                 time_mod.sleep(0.01)
-            # Background thread stayed alive (never crashed!), marked corrupt manifests done,
-            # left ENOSPC skipped (NOT permanently done!), and logged visibly!
+            # Background thread stayed alive (never crashed!), suppressed corrupt manifests in
+            # _failed_refs (NOT _done!), left ENOSPC skipped, and logged visibly!
             assert pf_e._thread is not None and pf_e._thread.is_alive()
-            assert bad_json_ref.digest in pf_e._done
-            assert bad_schema_ref.digest in pf_e._done
-            assert enospc_ref.digest not in pf_e._done
-            assert enospc_ref.digest in pf_e._skipped_at_step
+            assert bad_json_key in pf_e._failed_refs and bad_json_key not in pf_e._done
+            assert bad_schema_key in pf_e._failed_refs and bad_schema_key not in pf_e._done
+            assert enospc_key not in pf_e._done and enospc_key not in pf_e._failed_refs
+            assert enospc_key in pf_e._skipped_at_step
             # Advancing step retries the previously ENOSPC-skipped ref and completes it!
             pf_e.advance_step(1)
             deadline2 = time_mod.monotonic() + 5.0
-            while enospc_ref.digest not in pf_e._done and time_mod.monotonic() < deadline2:
+            while enospc_key not in pf_e._done and time_mod.monotonic() < deadline2:
                 time_mod.sleep(0.01)
-            assert enospc_ref.digest in pf_e._done
+            assert enospc_key in pf_e._done
             assert st_e.blob_path(enospc_ref.digest).read_bytes() == enospc_bytes
         finally:
             pf_e.close()
@@ -2268,3 +2272,366 @@ def test_zero_hydrate_step_preserves_bg_prefetch_and_overlapping_fg_coalesces(
                 del sys.modules[k]
 
 
+def test_sha_corrupted_future_manifest_on_disk_never_aborts_earlier_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #1 regression: SHA-corrupted local manifest for future step never aborts earlier step."""
+    import os
+    import stat
+
+    from work import ArtifactRef
+    from work.wire import _SubgraphInputPrefetcher
+
+    app_src = tmp_path / "shac_src"
+    pkg = app_src / "shacpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "from work import Dir, File, output_dir, stage\n"
+        "STEPS_RAN: list[str] = []\n"
+        "@stage(op='shacpkg.s0')\n"
+        "def s0(a: File[None]) -> File[None]:\n"
+        "    STEPS_RAN.append('s0')\n"
+        "    p = output_dir() / 'o0.bin'\n"
+        "    p.write_bytes(a.path.read_bytes() + b':s0')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='shacpkg.s1')\n"
+        "def s1(o0: File[None], bad_dir: Dir[None]) -> File[None]:\n"
+        "    STEPS_RAN.append('s1')\n"
+        "    p = output_dir() / 'o1.bin'\n"
+        "    p.write_bytes(o0.path.read_bytes() + str(bad_dir.path).encode())\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+
+    backing = tmp_path / "shac_backing"
+    cas_dir = tmp_path / "shac_cas"
+    a_bytes = b"VALID-STEP0-INPUT" * 32
+    child_bytes = b"CHILD-BLOB"
+    with LocalStore(tmp_path / "shac_seed", backing_dir=backing) as seed_st:
+        a_ref = seed_st.put_bytes(a_bytes)
+        c_ref = seed_st.put_bytes(child_bytes)
+        m_payload = json.dumps(
+            {
+                "kind": "manifest/v0",
+                "entries": [{"path": "c.bin", "address": c_ref.digest, "size": len(child_bytes)}],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        m_raw = seed_st.put_bytes(m_payload)
+    bad_m_ref = ArtifactRef(m_raw.digest, len(m_payload), "manifest")
+
+    # Place manifest in local CAS and mutate its bytes on disk so SHA check raises IntegrityError!
+    with LocalStore(cas_dir, backing_dir=backing, max_local_bytes=1024 * 1024) as pre_st:
+        pre_st.put_bytes(m_payload)
+        m_local = pre_st.blob_path(bad_m_ref.digest)
+        os.chmod(m_local, stat.S_IWRITE | stat.S_IREAD)
+        m_local.write_bytes(b"CORRUPTED-SHA-ON-DISK!")
+
+        # 1. Default touch_refs fails loud with IntegrityError; ignore_corrupt_manifests skips it!
+        with pytest.raises(IntegrityError):
+            pre_st.touch_refs([bad_m_ref], ignore_corrupt_manifests=False)
+        pre_st.touch_refs([bad_m_ref], ignore_corrupt_manifests=True)
+        # 2. _ref_overlaps_digests returns False cleanly instead of crashing foreground thread!
+        assert (
+            _SubgraphInputPrefetcher._ref_overlaps_digests(
+                pre_st, bad_m_ref, frozenset({a_ref.digest})
+            )
+            is False
+        )
+        # 3. missing_ref_digests skips corrupt local manifest so earlier steps don't abort!
+        assert pre_st.missing_ref_digests([bad_m_ref]) == frozenset()
+
+    monkeypatch.setenv("WORK_MAX_LOCAL_CAS_GB", "0.01")
+    sys.path.insert(0, str(app_src))
+    try:
+        shac_mod: Any = __import__("shacpkg.stages", fromlist=["STEPS_RAN"])
+        shac_mod.STEPS_RAN.clear()
+        a_node = {
+            "__work_type__": "handle",
+            "kind": "file",
+            "ref": a_ref.to_dict(),
+            "filename": "a.bin",
+            "meta": None,
+        }
+        bad_dir_node = {
+            "__work_type__": "handle",
+            "kind": "dir",
+            "ref": bad_m_ref.to_dict(),
+            "filename": "bad_dir",
+            "meta": None,
+        }
+        spec_p = backing / "runs" / "shac01" / "request.json"
+        spec_p.parent.mkdir(parents=True, exist_ok=True)
+        spec_p.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="shac01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=(
+                        SubgraphStepSpec("s0", "shacpkg.stages:s0", {"a": a_node}, {}),
+                        SubgraphStepSpec(
+                            "s1",
+                            "shacpkg.stages:s1",
+                            {
+                                "o0": {"__work_type__": "step_ref", "step": 0, "path": []},
+                                "bad_dir": bad_dir_node,
+                            },
+                            {},
+                        ),
+                    ),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(IntegrityError):
+            execute_run_spec(spec_p, cas_dir=cas_dir, backing_dir=backing, app_src=app_src)
+        # Step 0 succeeded despite SHA-corrupted future manifest; owning step 1 failed loud!
+        assert shac_mod.STEPS_RAN == ["s0"]
+    finally:
+        sys.path.remove(str(app_src))
+        for k in list(sys.modules):
+            if k == "shacpkg" or k.startswith("shacpkg."):
+                del sys.modules[k]
+
+
+def test_prefetcher_kind_digest_eviction_re_prefetch_shutdown_stats_and_lru_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #7/#8 + P2: (kind, digest) keys, eviction re-prefetch, shutdown stats, LRU order, no blob reads."""
+    import time as time_mod
+
+    from work import ArtifactRef, File, LocalInProcExecutor, output_dir, stage
+    from work import store as store_mod
+    from work.wire import _SubgraphInputPrefetcher
+
+    backing = tmp_path / "pf78_backing"
+    child_bytes = b"CHILD-DATA" * 64
+    with LocalStore(tmp_path / "pf78_seed", backing_dir=backing) as seed_st:
+        child_ref = seed_st.put_bytes(child_bytes)
+        man_bytes = json.dumps(
+            {
+                "kind": "manifest/v0",
+                "entries": [
+                    {"path": "c.bin", "address": child_ref.digest, "size": len(child_bytes)}
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        man_blob_ref = seed_st.put_bytes(man_bytes)
+        evict_ref = seed_st.put_bytes(b"EVICT-ME" * 128)
+        shut_ref = seed_st.put_bytes(b"SHUTDOWN-STAT" * 64)
+    man_typed_ref = ArtifactRef(man_blob_ref.digest, len(man_bytes), "manifest")
+
+    # 1. (blob, d) completion MUST NOT suppress (manifest, d) from prefetching child blobs,
+    #    AND evicting a previously-prefetched ref MUST trigger re-prefetch on next step advance!
+    with LocalStore(tmp_path / "pf78_cas", backing_dir=backing) as st:
+        pf = _SubgraphInputPrefetcher(
+            st, [(), (man_blob_ref, evict_ref), (man_typed_ref,)], stderr=io.StringIO()
+        )
+        pf.start()
+        try:
+            pf.advance_step(0, all_inputs_local=True)
+            deadline = time_mod.monotonic() + 5.0
+            while (
+                not (
+                    ("blob", man_blob_ref.digest) in pf._done
+                    and ("manifest", man_typed_ref.digest) in pf._done
+                    and ("blob", evict_ref.digest) in pf._done
+                )
+                and time_mod.monotonic() < deadline
+            ):
+                time_mod.sleep(0.01)
+            assert ("blob", man_blob_ref.digest) in pf._done
+            assert ("manifest", man_typed_ref.digest) in pf._done
+            assert st.blob_path(child_ref.digest).is_file()
+
+            # Simulate LRU eviction of `evict_ref` and `child_ref`, then advance step -> re-prefetched!
+            st.release_mirrored_blobs([evict_ref.digest, child_ref.digest])
+            assert not st.blob_path(child_ref.digest).exists()
+            pf.advance_step(1, all_inputs_local=True)
+            deadline2 = time_mod.monotonic() + 5.0
+            while (
+                not st.blob_path(child_ref.digest).is_file()
+                and time_mod.monotonic() < deadline2
+            ):
+                time_mod.sleep(0.01)
+            assert st.blob_path(child_ref.digest).read_bytes() == child_bytes
+        finally:
+            pf.close()
+
+    # 2. Shutdown right after a blob finishes hydrating still reports completed bg stats!
+    with LocalStore(tmp_path / "pf78_shut", backing_dir=backing) as st_s:
+        orig_pf_refs = st_s.prefetch_refs
+        hydrated_ready = threading.Event()
+        release_return = threading.Event()
+
+        def _pause_after_hydrate(
+            refs: Any,
+            *,
+            cancel_event: threading.Event | None = None,
+            non_evicting: bool = False,
+            background: bool = False,
+        ) -> tuple[int, int]:
+            res = orig_pf_refs(
+                refs,
+                cancel_event=cancel_event,
+                non_evicting=non_evicting,
+                background=background,
+            )
+            hydrated_ready.set()
+            assert release_return.wait(timeout=5.0)
+            return res
+
+        monkeypatch.setattr(st_s, "prefetch_refs", _pause_after_hydrate)
+        pf_s = _SubgraphInputPrefetcher(st_s, [(), (shut_ref,)], stderr=io.StringIO())
+        pf_s.start()
+        pf_s.advance_step(0, all_inputs_local=True)
+        assert hydrated_ready.wait(timeout=5.0)
+        close_out: list[tuple[int, int, float]] = []
+
+        def _do_close() -> None:
+            close_out.append(pf_s.close())
+
+        t_cl = threading.Thread(target=_do_close)
+        t_cl.start()
+        deadline_cl = time_mod.monotonic() + 5.0
+        while not pf_s._stop.is_set() and time_mod.monotonic() < deadline_cl:
+            time_mod.sleep(0.005)
+        release_return.set()
+        t_cl.join(timeout=5.0)
+        assert len(close_out) == 1
+        assert close_out[0][0] == shut_ref.size_bytes
+        assert close_out[0][1] == 1
+        assert close_out[0][2] >= 0.0
+
+    # 3. Descending future-step LRU priority: step 1's future input strictly outranks step 3's!
+    app_src = tmp_path / "desc_src"
+    pkg = app_src / "descpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "from work import File, active_executor, output_dir, stage\n"
+        "NEAR_D: str = ''\n"
+        "FAR_D: str = ''\n"
+        "LRU_SNAP: dict[str, int] = {}\n"
+        "@stage(op='descpkg.s0')\n"
+        "def s0(cur: File[None]) -> File[None]:\n"
+        "    ex = active_executor()\n"
+        "    assert ex is not None and cur.ref is not None\n"
+        "    LRU_SNAP['cur'] = ex.store._lru_access.get(cur.ref.digest, -1)\n"
+        "    LRU_SNAP['near'] = ex.store._lru_access.get(NEAR_D, -1)\n"
+        "    LRU_SNAP['far'] = ex.store._lru_access.get(FAR_D, -1)\n"
+        "    p = output_dir() / 'o0.bin'\n"
+        "    p.write_bytes(b'o0')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='descpkg.use')\n"
+        "def use(prev: File[None], x: File[None]) -> File[None]:\n"
+        "    p = output_dir() / 'ox.bin'\n"
+        "    p.write_bytes(prev.path.read_bytes() + x.path.read_bytes()[:4])\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+    desc_cas = tmp_path / "desc_cas"
+    with LocalStore(desc_cas, backing_dir=backing) as pre_d:
+        cur_ref = pre_d.put_bytes(b"CUR" * 32)
+        near_ref = pre_d.put_bytes(b"NEAR" * 32)
+        far_ref = pre_d.put_bytes(b"FAR" * 32)
+    monkeypatch.setenv("WORK_MAX_LOCAL_CAS_GB", "0.01")
+    sys.path.insert(0, str(app_src))
+    try:
+        dm: Any = __import__("descpkg.stages", fromlist=["NEAR_D", "FAR_D", "LRU_SNAP"])
+        dm.NEAR_D = near_ref.digest
+        dm.FAR_D = far_ref.digest
+        dm.LRU_SNAP.clear()
+
+        def _hnode(r: ArtifactRef, fn: str) -> dict[str, Any]:
+            return {
+                "__work_type__": "handle",
+                "kind": "file",
+                "ref": r.to_dict(),
+                "filename": fn,
+                "meta": None,
+            }
+
+        desc_spec = backing / "runs" / "desc01" / "request.json"
+        desc_spec.parent.mkdir(parents=True, exist_ok=True)
+        desc_spec.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="desc01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=(
+                        SubgraphStepSpec("s0", "descpkg.stages:s0", {"cur": _hnode(cur_ref, "c")}, {}),
+                        SubgraphStepSpec(
+                            "s1",
+                            "descpkg.stages:use",
+                            {
+                                "prev": {"__work_type__": "step_ref", "step": 0, "path": []},
+                                "x": _hnode(near_ref, "n"),
+                            },
+                            {},
+                        ),
+                        SubgraphStepSpec(
+                            "s2",
+                            "descpkg.stages:use",
+                            {
+                                "prev": {"__work_type__": "step_ref", "step": 1, "path": []},
+                                "x": _hnode(far_ref, "f"),
+                            },
+                            {},
+                        ),
+                    ),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        res_d = execute_run_spec(desc_spec, cas_dir=desc_cas, backing_dir=backing, app_src=app_src)
+        assert res_d.status == "succeeded"
+        assert dm.LRU_SNAP["cur"] > dm.LRU_SNAP["near"] > dm.LRU_SNAP["far"] > 0
+    finally:
+        sys.path.remove(str(app_src))
+        for k in list(sys.modules):
+            if k == "descpkg" or k.startswith("descpkg."):
+                del sys.modules[k]
+
+    # 4. Post-stage release (release_backed_inputs=True) NEVER reads/hashes kept data blobs!
+    with LocalStore(tmp_path / "rel_cas", backing_dir=backing) as st_rel:
+        cur_in_ref = st_rel.put_bytes(b"RELEASE-ME" * 64)
+        keep_blob_ref = st_rel.put_bytes(b"BIG-FUTURE-DATA" * 256)
+        st_rel.put_bytes(child_bytes)
+        st_rel.put_bytes(man_bytes)
+        read_local_seen: list[str] = []
+        orig_read_local = st_rel.read_local_bytes_if_present
+
+        def _spy_read_local(digest: str) -> bytes | None:
+            read_local_seen.append(digest)
+            return orig_read_local(digest)
+
+        monkeypatch.setattr(st_rel, "read_local_bytes_if_present", _spy_read_local)
+        ex_rel = LocalInProcExecutor(st_rel, release_backed_inputs=True)
+        ex_rel.set_keep_backed_refs([keep_blob_ref, man_typed_ref])
+
+        @stage(op="test.rel_no_read")
+        def _rel_stage(inp: File[None]) -> File[None]:
+            out_p = output_dir() / "done.bin"
+            out_p.write_bytes(inp.path.read_bytes()[:8])
+            return File.from_path(out_p)
+
+        ex_rel.run(_rel_stage, (File(cur_in_ref, "in.bin", None),), {})
+        assert keep_blob_ref.digest not in read_local_seen
+        assert child_ref.digest not in read_local_seen
+        assert not st_rel.blob_path(cur_in_ref.digest).exists()  # Unneeded input released!
+        assert st_rel.blob_path(keep_blob_ref.digest).is_file()  # Kept blob preserved!
+        assert st_rel.blob_path(child_ref.digest).is_file()  # Kept manifest child preserved!
+        _ = store_mod._HYDRATE_CHUNK_BYTES

@@ -25,6 +25,13 @@ VpcEgressMode = Literal["private-ranges-only", "all-traffic"]
 
 _TARGET_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GCP_IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+_VPC_NETWORK_PATH_RE = re.compile(
+    r"\Aprojects/[a-z0-9][a-z0-9._-]{0,127}/global/networks/[a-z0-9][a-z0-9._-]{0,127}\Z"
+)
+_VPC_SUBNET_PATH_RE = re.compile(
+    r"\Aprojects/[a-z0-9][a-z0-9._-]{0,127}/regions/[a-z0-9][a-z0-9._-]{0,127}"
+    r"/subnetworks/[a-z0-9][a-z0-9._-]{0,127}\Z"
+)
 _GCS_PREFIX_SEG_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _MOUNT_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]+\Z")
 _GIT_REV_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
@@ -64,12 +71,16 @@ def _validate_vpc_config(
     vpc_subnet: str | None,
     vpc_egress: str | None,
 ) -> tuple[str | None, str | None, VpcEgressMode | None]:
-    """Strictly validate Direct VPC fields; reject empty/whitespace strings loudly."""
+    """Strictly validate Direct VPC fields (short names or Shared VPC resource paths)."""
     if vpc_network is not None:
-        if not isinstance(vpc_network, str) or not _GCP_IDENT_RE.match(vpc_network):
+        if not isinstance(vpc_network, str) or not (
+            _GCP_IDENT_RE.match(vpc_network) or _VPC_NETWORK_PATH_RE.match(vpc_network)
+        ):
             raise ValueError(f"Invalid {owner} vpc_network: {vpc_network!r}")
     if vpc_subnet is not None:
-        if not isinstance(vpc_subnet, str) or not _GCP_IDENT_RE.match(vpc_subnet):
+        if not isinstance(vpc_subnet, str) or not (
+            _GCP_IDENT_RE.match(vpc_subnet) or _VPC_SUBNET_PATH_RE.match(vpc_subnet)
+        ):
             raise ValueError(f"Invalid {owner} vpc_subnet: {vpc_subnet!r}")
     egress_typed: VpcEgressMode | None = None
     if vpc_egress is not None:

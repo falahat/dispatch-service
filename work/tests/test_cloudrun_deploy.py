@@ -499,8 +499,7 @@ def test_build_cloudrun_job_spec_3_mounts_hardened_env_and_lifecycle() -> None:
     joined = " ".join(args)
     assert (
         f"--add-volume=name=weights,type=cloud-storage,bucket={target.bucket},"
-        "readonly=true,mount-options=only-dir=weights;"
-        "enable-buffered-read=true;metadata-cache-ttl-secs=-1"
+        "readonly=true,mount-options=only-dir=weights;enable-buffered-read=true"
     ) in args
     assert (
         f"--add-volume=name=cas,type=cloud-storage,bucket={target.bucket},"
@@ -1392,7 +1391,8 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     assert "--vpc-egress=all-traffic" in create_args
     assert "--clear-network" not in create_args
 
-    # Update with partial VPC explicitly clears omitted fields so stale values never linger!
+    # Update with partial VPC emits ONLY explicitly configured flags (never invalid empty
+    # `--network=` / `--subnet=`).
     net_only_spec = CloudRunJobSpec(
         **{**base_spec.__dict__, "vpc_network": "default", "vpc_subnet": None, "vpc_egress": None}
     )
@@ -1401,17 +1401,15 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     assert not any(a.startswith(("--subnet", "--vpc-egress")) for a in net_only_create)
     net_only_update = net_only_spec.build_gcloud_args("update")
     assert "--network=default" in net_only_update
-    assert "--subnet=" in net_only_update
-    assert "--vpc-egress=private-ranges-only" in net_only_update
+    assert not any(a.startswith(("--subnet", "--vpc-egress")) for a in net_only_update)
     assert "--clear-network" not in net_only_update
 
     sub_only_spec = CloudRunJobSpec(
         **{**base_spec.__dict__, "vpc_network": None, "vpc_subnet": "my-sub", "vpc_egress": None}
     )
     sub_only_update = sub_only_spec.build_gcloud_args("update")
-    assert "--network=" in sub_only_update
     assert "--subnet=my-sub" in sub_only_update
-    assert "--vpc-egress=private-ranges-only" in sub_only_update
+    assert not any(a.startswith(("--network", "--vpc-egress")) for a in sub_only_update)
     assert "--clear-network" not in sub_only_update
 
     net_all_egress_spec = CloudRunJobSpec(
@@ -1424,8 +1422,36 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     )
     net_all_egress_update = net_all_egress_spec.build_gcloud_args("update")
     assert "--network=default" in net_all_egress_update
-    assert "--subnet=" in net_all_egress_update
     assert "--vpc-egress=all-traffic" in net_all_egress_update
+    assert not any(a.startswith("--subnet") for a in net_all_egress_update)
+
+    # Full Shared VPC resource paths are accepted cleanly on both TargetSpec and JobSpec!
+    shared_net = "projects/host-proj-1/global/networks/shared-vpc"
+    shared_sub = "projects/host-proj-1/regions/us-central1/subnetworks/shared-sub"
+    shared_target = CloudRunTargetSpec(
+        name="shared-vpc",
+        project="p",
+        region="us-central1",
+        job="j",
+        bucket="b",
+        vpc_network=shared_net,
+        vpc_subnet=shared_sub,
+        vpc_egress="private-ranges-only",
+    )
+    assert shared_target.vpc_network == shared_net
+    assert shared_target.vpc_subnet == shared_sub
+    shared_spec = CloudRunJobSpec(
+        **{
+            **base_spec.__dict__,
+            "vpc_network": shared_net,
+            "vpc_subnet": shared_sub,
+            "vpc_egress": "private-ranges-only",
+        }
+    )
+    shared_update = shared_spec.build_gcloud_args("update")
+    assert f"--network={shared_net}" in shared_update
+    assert f"--subnet={shared_sub}" in shared_update
+    assert "--vpc-egress=private-ranges-only" in shared_update
 
     # Target without VPC omits --network/--clear-network on create, emits --clear-network on update!
     base_create = base_spec.build_gcloud_args("create")
@@ -1434,7 +1460,7 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     base_update = base_spec.build_gcloud_args("update")
     assert "--clear-network" in base_update
 
-    # Fail-loud validation on invalid/empty/whitespace VPC fields on BOTH TargetSpec AND JobSpec!
+    # Fail-loud validation on invalid/empty/whitespace/malformed Shared VPC paths!
     bad_vpc_cases: tuple[dict[str, Any], ...] = (
         {"vpc_egress": "all-traffic"},
         {"vpc_network": "default", "vpc_egress": "invalid-mode"},
@@ -1448,6 +1474,11 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
         {"vpc_network": "default", "vpc_egress": ""},
         {"vpc_network": "default", "vpc_egress": "   "},
         {"vpc_network": "default", "vpc_egress": " all-traffic "},
+        {"vpc_network": shared_sub},
+        {"vpc_subnet": shared_net},
+        {"vpc_network": "projects/host/global/networks/"},
+        {"vpc_network": "projects/HOST/global/networks/net"},
+        {"vpc_subnet": "projects/host/regions/us-central1/subnetworks/bad;rm"},
     )
     for bad_kw in bad_vpc_cases:
         with pytest.raises(ValueError):
@@ -1496,9 +1527,10 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     )
     assert "mount_options" not in plain_weights.to_dict()
     assert tuned_weights.to_dict()["mount_options"] == list(READONLY_WEIGHTS_MOUNT_OPTIONS)
+    assert READONLY_WEIGHTS_MOUNT_OPTIONS == ("enable-buffered-read=true",)
     assert plain_weights.add_volume_flag().endswith("mount-options=only-dir=weights")
     assert tuned_weights.add_volume_flag().endswith(
-        "mount-options=only-dir=weights;enable-buffered-read=true;metadata-cache-ttl-secs=-1"
+        "mount-options=only-dir=weights;enable-buffered-read=true"
     )
     alt_spec = CloudRunJobSpec(
         **{
@@ -1555,4 +1587,3 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     )
     with pytest.raises(ValueError, match="vpc_network must be a string"):
         load_platform_config(bad_toml)
-

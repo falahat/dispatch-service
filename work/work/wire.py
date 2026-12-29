@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
@@ -49,6 +50,7 @@ from .store import (
     BackingBlobBackend,
     LocalStore,
     _entry_target,
+    _validate_manifest,
     _write_atomic_bytes,
     format_transfer_rate,
     manifest_payload_stats,
@@ -892,6 +894,139 @@ def _collect_wire_handle_digests(node: Any, out: set[str]) -> None:
             _collect_wire_handle_digests(item, out)
 
 
+def _collect_wire_handle_refs(node: Any, out: list[ArtifactRef]) -> None:
+    if isinstance(node, Mapping):
+        if node.get(_WIRE_TYPE_KEY) == "handle":
+            raw_ref = node.get("ref")
+            if isinstance(raw_ref, Mapping):
+                out.append(ArtifactRef.from_dict(raw_ref))
+            return
+        for v in node.values():
+            _collect_wire_handle_refs(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_wire_handle_refs(item, out)
+
+
+class _SubgraphInputPrefetcher:
+    """Overlap future subgraph step external input hydration with earlier stages' compute."""
+
+    def __init__(
+        self,
+        store: LocalStore,
+        step_ext_refs: Sequence[tuple[ArtifactRef, ...]],
+    ) -> None:
+        self._store = store
+        self._step_ext_refs = tuple(step_ext_refs)
+        self._cond = threading.Condition()
+        self._fg_active = 0
+        self._current_step = -1
+        self._started = False
+        self._stop = threading.Event()
+        self._done: set[str] = set()
+        self._skipped_at_step: dict[str, int] = {}
+        self._hydrated_bytes = 0
+        self._hydrated_blobs = 0
+        self._wall_s = 0.0
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._store.backing_dir is None or len(self._step_ext_refs) < 2:
+            return
+        if not any(bool(refs) for refs in self._step_ext_refs[1:]):
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="work-subgraph-prefetch", daemon=True
+        )
+        self._thread.start()
+
+    def advance_step(self, step_idx: int) -> None:
+        with self._cond:
+            self._current_step = step_idx
+            self._cond.notify_all()
+
+    def on_hydrate_start(self) -> None:
+        with self._cond:
+            self._fg_active += 1
+
+    def on_hydrate_end(self, succeeded: bool) -> None:
+        with self._cond:
+            self._fg_active = max(0, self._fg_active - 1)
+            if succeeded:
+                self._started = True
+            self._cond.notify_all()
+
+    def _next_pending_ref_locked(self) -> tuple[ArtifactRef, int] | None:
+        cur_step = self._current_step
+        start_i = max(1, cur_step + 1)
+        for s_idx in range(start_i, len(self._step_ext_refs)):
+            for ref in self._step_ext_refs[s_idx]:
+                if ref.digest in self._done:
+                    continue
+                if self._skipped_at_step.get(ref.digest) == cur_step:
+                    continue
+                return ref, cur_step
+        return None
+
+    @staticmethod
+    def _ref_fully_local(store: LocalStore, ref: ArtifactRef) -> bool:
+        if ref.kind != "manifest":
+            return store.blob_path(ref.digest).is_file()
+        raw = store.read_local_bytes_if_present(ref.digest)
+        if raw is None:
+            return False
+        entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+        return all(store.blob_path(str(e["address"])).is_file() for e in entries)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stop.is_set():
+                    if self._started and self._fg_active == 0:
+                        picked = self._next_pending_ref_locked()
+                        if picked is not None:
+                            nxt, picked_step = picked
+                            break
+                    self._cond.wait(timeout=0.5)
+                else:
+                    return
+            t0 = time.monotonic()
+            try:
+                hb, hn = self._store.prefetch_refs(
+                    [nxt], cancel_event=self._stop, non_evicting=True, background=True
+                )
+            except (OSError, RuntimeError, CasMissError, IntegrityError):
+                # Never abort an earlier stage; foreground hydration of the owning step fails loud.
+                with self._cond:
+                    self._done.add(nxt.digest)
+                continue
+            if self._stop.is_set():
+                return
+            dt = max(0.0, time.monotonic() - t0)
+            fully_local = self._ref_fully_local(self._store, nxt)
+            with self._cond:
+                if hb > 0:
+                    self._hydrated_bytes += hb
+                    self._hydrated_blobs += hn
+                    self._wall_s += dt
+                if fully_local:
+                    self._done.add(nxt.digest)
+                    self._skipped_at_step.pop(nxt.digest, None)
+                else:
+                    # Skipped or partially skipped due to capacity cap; retry after step advances.
+                    self._skipped_at_step[nxt.digest] = picked_step
+
+    def close(self) -> tuple[int, int, float]:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        with self._cond:
+            return self._hydrated_bytes, self._hydrated_blobs, self._wall_s
+
+
 def _collect_wire_step_refs(node: Any, out: set[int]) -> None:
     if isinstance(node, Mapping):
         if node.get(_WIRE_TYPE_KEY) == "step_ref":
@@ -1626,6 +1761,31 @@ def execute_run_spec(
                 models_lock = load_models_lock(default_ml) if default_ml.is_file() else {}
 
             if spec.steps:
+                step_ext_digests: list[set[str]] = []
+                step_ext_refs: list[tuple[ArtifactRef, ...]] = []
+                last_consumer: dict[int, int] = {}
+                for idx, st_spec in enumerate(spec.steps):
+                    dset: set[str] = set()
+                    _collect_wire_handle_digests(st_spec.inputs, dset)
+                    _collect_wire_handle_digests(st_spec.params, dset)
+                    step_ext_digests.append(dset)
+                    raw_refs: list[ArtifactRef] = []
+                    _collect_wire_handle_refs(st_spec.inputs, raw_refs)
+                    _collect_wire_handle_refs(st_spec.params, raw_refs)
+                    dedup_refs: list[ArtifactRef] = []
+                    seen_r: set[str] = set()
+                    for r in raw_refs:
+                        if r.digest not in seen_r:
+                            seen_r.add(r.digest)
+                            dedup_refs.append(r)
+                    step_ext_refs.append(tuple(dedup_refs))
+                    refs_here: set[int] = set()
+                    _collect_wire_step_refs(st_spec.inputs, refs_here)
+                    _collect_wire_step_refs(st_spec.params, refs_here)
+                    for ref_i in refs_here:
+                        last_consumer[ref_i] = max(last_consumer.get(ref_i, -1), idx)
+
+                prefetcher = _SubgraphInputPrefetcher(store, step_ext_refs)
                 ex = LocalInProcExecutor(
                     store,
                     env_compat_key=spec.env_compat_key,
@@ -1640,20 +1800,10 @@ def execute_run_spec(
                     git_sha=spec.git_sha or None,
                     cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
                     release_backed_inputs=True,
+                    on_hydrate_start=prefetcher.on_hydrate_start,
+                    on_hydrate_end=prefetcher.on_hydrate_end,
                     stderr=stderr or sys.stderr,
                 )
-                step_ext_digests: list[set[str]] = []
-                last_consumer: dict[int, int] = {}
-                for idx, st_spec in enumerate(spec.steps):
-                    dset: set[str] = set()
-                    _collect_wire_handle_digests(st_spec.inputs, dset)
-                    _collect_wire_handle_digests(st_spec.params, dset)
-                    step_ext_digests.append(dset)
-                    refs_here: set[int] = set()
-                    _collect_wire_step_refs(st_spec.inputs, refs_here)
-                    _collect_wire_step_refs(st_spec.params, refs_here)
-                    for ref_i in refs_here:
-                        last_consumer[ref_i] = max(last_consumer.get(ref_i, -1), idx)
 
                 step_values: list[Any] = []
                 step_out_digests: list[set[str]] = []
@@ -1662,85 +1812,102 @@ def execute_run_spec(
                 last_stage_outputs: dict[str, dict[str, Any]] = {}
                 last_stage_meta: dict[str, Any] = {}
 
-                with use_executor(ex):
-                    for idx, st_spec in enumerate(spec.steps):
-                        st_obj = _load_target_from_ref(st_spec.target_ref)
-                        if not isinstance(st_obj, Stage):
-                            raise TypeError(
-                                f"Subgraph step {st_spec.step_id!r} ({st_spec.target_ref!r}) "
-                                "must resolve to a @stage"
-                            )
-                        live_future: set[str] = set()
-                        for fut_i in range(idx + 1, len(spec.steps)):
-                            live_future.update(step_ext_digests[fut_i])
-                        for prev_i in range(idx):
-                            if last_consumer.get(prev_i, -1) > idx:
-                                live_future.update(step_out_digests[prev_i])
-                        ex.set_keep_backed_digests(live_future)
-
-                        def _resolve_ref(
-                            ref_idx: int,
-                            path: Sequence[str | int],
-                            _cur_idx: int = idx,
-                        ) -> Any:
-                            if not (0 <= ref_idx < _cur_idx):
-                                raise IntegrityError(
-                                    f"Step {_cur_idx} cannot reference step {ref_idx}"
+                prefetcher.start()
+                try:
+                    with use_executor(ex):
+                        for idx, st_spec in enumerate(spec.steps):
+                            prefetcher.advance_step(idx)
+                            st_obj = _load_target_from_ref(st_spec.target_ref)
+                            if not isinstance(st_obj, Stage):
+                                raise TypeError(
+                                    f"Subgraph step {st_spec.step_id!r} ({st_spec.target_ref!r}) "
+                                    "must resolve to a @stage"
                                 )
-                            return _traverse_step_output(step_values[ref_idx], path)
+                            live_future: set[str] = set()
+                            for fut_i in range(idx + 1, len(spec.steps)):
+                                live_future.update(step_ext_digests[fut_i])
+                            for prev_i in range(idx):
+                                if last_consumer.get(prev_i, -1) > idx:
+                                    live_future.update(step_out_digests[prev_i])
+                            ex.set_keep_backed_digests(live_future)
+                            store.touch_digests(live_future)
 
-                        st_hints = _safe_hints(st_obj.fn)
-                        st_kwargs: dict[str, Any] = {
-                            k: decode_spec_value(
-                                n, st_hints.get(k, Any), step_resolver=_resolve_ref
-                            )
-                            for k, n in st_spec.inputs.items()
-                        }
-                        for k, v in st_spec.params.items():
-                            st_kwargs[k] = decode_spec_value(
-                                v, st_hints.get(k, Any), step_resolver=_resolve_ref
-                            )
-                        val = st_obj.run(**st_kwargs)
-                        step_values.append(val)
-                        out_d = {
-                            h.ref.digest
-                            for _, h in collect_output_handles(val)
-                            if h.ref is not None
-                        }
-                        step_out_digests.append(out_d)
-                        st_outputs, st_meta = serialize_stage_output(val, store)
-                        st_prov = (
-                            ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
-                        )
-                        if st_spec.return_output:
-                            step_results.append(
-                                StepRunResult(
-                                    step_id=st_spec.step_id,
-                                    stage_outputs=st_outputs,
-                                    stage_meta=st_meta,
-                                    provenance=st_prov,
+                            def _resolve_ref(
+                                ref_idx: int,
+                                path: Sequence[str | int],
+                                _cur_idx: int = idx,
+                            ) -> Any:
+                                if not (0 <= ref_idx < _cur_idx):
+                                    raise IntegrityError(
+                                        f"Step {_cur_idx} cannot reference step {ref_idx}"
+                                    )
+                                return _traverse_step_output(step_values[ref_idx], path)
+
+                            st_hints = _safe_hints(st_obj.fn)
+                            st_kwargs: dict[str, Any] = {
+                                k: decode_spec_value(
+                                    n, st_hints.get(k, Any), step_resolver=_resolve_ref
                                 )
+                                for k, n in st_spec.inputs.items()
+                            }
+                            for k, v in st_spec.params.items():
+                                st_kwargs[k] = decode_spec_value(
+                                    v, st_hints.get(k, Any), step_resolver=_resolve_ref
+                                )
+                            val = st_obj.run(**st_kwargs)
+                            step_values.append(val)
+                            out_d = {
+                                h.ref.digest
+                                for _, h in collect_output_handles(val)
+                                if h.ref is not None
+                            }
+                            step_out_digests.append(out_d)
+                            st_outputs, st_meta = serialize_stage_output(val, store)
+                            st_prov = (
+                                ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
                             )
-                        last_stage_outputs, last_stage_meta = st_outputs, st_meta
-                        if idx == len(spec.steps) - 1:
-                            all_out_artifacts = [
-                                enrich_output_artifact(
-                                    OutputArtifact(
-                                        slot=slot,
-                                        filename=h.filename,
-                                        ref=(
-                                            h.ref
-                                            or (
-                                                store.put_file(h.path)
-                                                if isinstance(h, File)
-                                                else store.put_dir(h.path)
-                                            )
+                            if st_spec.return_output:
+                                step_results.append(
+                                    StepRunResult(
+                                        step_id=st_spec.step_id,
+                                        stage_outputs=st_outputs,
+                                        stage_meta=st_meta,
+                                        provenance=st_prov,
+                                    )
+                                )
+                            last_stage_outputs, last_stage_meta = st_outputs, st_meta
+                            if idx == len(spec.steps) - 1:
+                                all_out_artifacts = [
+                                    enrich_output_artifact(
+                                        OutputArtifact(
+                                            slot=slot,
+                                            filename=h.filename,
+                                            ref=(
+                                                h.ref
+                                                or (
+                                                    store.put_file(h.path)
+                                                    if isinstance(h, File)
+                                                    else store.put_dir(h.path)
+                                                )
+                                            ),
                                         ),
-                                    ),
-                                    store.get_bytes,
-                                )
-                                for slot, h in collect_output_handles(val)
-                            ]
+                                        store.get_bytes,
+                                    )
+                                    for slot, h in collect_output_handles(val)
+                                ]
+                finally:
+                    pf_bytes, pf_blobs, pf_wall_s = prefetcher.close()
+                if pf_bytes > 0:
+                    eff_stderr_pf = stderr or sys.stderr
+                    pf_s = max(1e-6, pf_wall_s)
+                    pf_stats = store.backing_stats()
+                    eff_stderr_pf.write(
+                        f"[work] prefetch: {format_bytes(pf_bytes)} "
+                        f"({pf_blobs} blob{'s' if pf_blobs != 1 else ''}) "
+                        f"in {pf_s:.1f}s ({format_transfer_rate(pf_bytes, pf_s)}, "
+                        f"via={pf_stats.transport})\n"
+                    )
+                    eff_stderr_pf.flush()
                 out_artifacts = tuple(all_out_artifacts)
                 stage_outputs, stage_meta = last_stage_outputs, last_stage_meta
                 prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}

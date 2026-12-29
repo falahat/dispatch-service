@@ -67,6 +67,16 @@ class BackingTransferStats:
     mirror_wall_s: float
     transport: str = "fuse"
     hydrate_wall_s: float = 0.0
+    bg_hydrated_bytes: int = 0
+    bg_hydrated_blobs: int = 0
+
+    @property
+    def fg_hydrated_bytes(self) -> int:
+        return self.hydrated_bytes - self.bg_hydrated_bytes
+
+    @property
+    def fg_hydrated_blobs(self) -> int:
+        return self.hydrated_blobs - self.bg_hydrated_blobs
 
 
 class BackingBlobBackend(Protocol):
@@ -1023,6 +1033,8 @@ class LocalStore(_IndexedStoreMixin):
         self._sync_mirror_in_flight: set[str] = set()
         self._backing_hydrated_bytes: int = 0
         self._backing_hydrated_blobs: int = 0
+        self._backing_bg_hydrated_bytes: int = 0
+        self._backing_bg_hydrated_blobs: int = 0
         self._backing_hydrate_wall_s: float = 0.0
         self._hydrate_active_count: int = 0
         self._hydrate_span_start: float | None = None
@@ -1078,6 +1090,8 @@ class LocalStore(_IndexedStoreMixin):
                     else "fuse"
                 ),
                 hydrate_wall_s=self._backing_hydrate_wall_s + extra_h,
+                bg_hydrated_bytes=self._backing_bg_hydrated_bytes,
+                bg_hydrated_blobs=self._backing_bg_hydrated_blobs,
             )
 
     def _mark_confirmed_mirrored(self, digest: str, size_bytes: int) -> None:
@@ -1138,10 +1152,13 @@ class LocalStore(_IndexedStoreMixin):
                 )
                 self._hydrate_span_start = None
 
-    def _record_backing_hydrated(self, num_bytes: int) -> None:
+    def _record_backing_hydrated(self, num_bytes: int, *, background: bool = False) -> None:
         with self._backing_lock:
             self._backing_hydrated_bytes += num_bytes
             self._backing_hydrated_blobs += 1
+            if background:
+                self._backing_bg_hydrated_bytes += num_bytes
+                self._backing_bg_hydrated_blobs += 1
 
     def _record_backing_mirrored(self, num_bytes: int) -> None:
         with self._backing_lock:
@@ -1589,6 +1606,7 @@ class LocalStore(_IndexedStoreMixin):
         hydrate_workers: int | None = None,
         expected_size: int | None = None,
         cancel_event: threading.Event | None = None,
+        background: bool = False,
     ) -> Path:
         while True:
             if (local := self.blob_path(digest)).is_file():
@@ -1678,7 +1696,7 @@ class LocalStore(_IndexedStoreMixin):
                             raise IntegrityError(f"Backing CAS blob corrupted for {digest}")
                         self._commit_blob(tmp, local, digest)
                         self._mark_confirmed_mirrored(digest, incoming_bytes)
-                        self._record_backing_hydrated(incoming_bytes)
+                        self._record_backing_hydrated(incoming_bytes, background=background)
                         self._touch_lru(digest)
                         return local
                     finally:
@@ -1702,6 +1720,7 @@ class LocalStore(_IndexedStoreMixin):
         size_hints: Mapping[str, int] | None = None,
         cancel_event: threading.Event | None = None,
         non_evicting: bool = False,
+        background: bool = False,
     ) -> tuple[int, int]:
         """Hydrate missing backing blobs into local CAS in parallel, respecting capacity."""
         if self.backing_dir is None:
@@ -1792,6 +1811,7 @@ class LocalStore(_IndexedStoreMixin):
                         hydrate_workers=per_w,
                         expected_size=sz,
                         cancel_event=cancel_event,
+                        background=background,
                     )
                 except _HydrationCancelled:
                     return
@@ -1837,9 +1857,14 @@ class LocalStore(_IndexedStoreMixin):
                     raise
 
         after = self.backing_stats()
+        if background:
+            return (
+                after.bg_hydrated_bytes - before.bg_hydrated_bytes,
+                after.bg_hydrated_blobs - before.bg_hydrated_blobs,
+            )
         return (
-            after.hydrated_bytes - before.hydrated_bytes,
-            after.hydrated_blobs - before.hydrated_blobs,
+            after.fg_hydrated_bytes - before.fg_hydrated_bytes,
+            after.fg_hydrated_blobs - before.fg_hydrated_blobs,
         )
 
     def prefetch_refs(
@@ -1848,6 +1873,7 @@ class LocalStore(_IndexedStoreMixin):
         *,
         cancel_event: threading.Event | None = None,
         non_evicting: bool = False,
+        background: bool = False,
     ) -> tuple[int, int]:
         """Hydrate missing backing blobs for a batch of blob/manifest `ArtifactRef`s."""
         if self.backing_dir is None:
@@ -1877,6 +1903,7 @@ class LocalStore(_IndexedStoreMixin):
                 size_hints=manifest_hints,
                 cancel_event=cancel_event,
                 non_evicting=non_evicting,
+                background=background,
             )
             for md in manifest_digests:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1899,11 +1926,17 @@ class LocalStore(_IndexedStoreMixin):
                 size_hints=blob_hints,
                 cancel_event=cancel_event,
                 non_evicting=non_evicting,
+                background=background,
             )
         after = self.backing_stats()
+        if background:
+            return (
+                after.bg_hydrated_bytes - before.bg_hydrated_bytes,
+                after.bg_hydrated_blobs - before.bg_hydrated_blobs,
+            )
         return (
-            after.hydrated_bytes - before.hydrated_bytes,
-            after.hydrated_blobs - before.hydrated_blobs,
+            after.fg_hydrated_bytes - before.fg_hydrated_bytes,
+            after.fg_hydrated_blobs - before.fg_hydrated_blobs,
         )
 
     def _is_mirror_pending(self, digest: str) -> bool:

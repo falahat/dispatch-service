@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -1047,6 +1047,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         git_sha: str | None = None,
         cost_usd_per_hour: Decimal = _ZERO,
         release_backed_inputs: bool = False,
+        on_hydrate_start: Callable[[], None] | None = None,
+        on_hydrate_end: Callable[[bool], None] | None = None,
         stderr: TextIO | None = None,
     ) -> None:
         if clean and dirty is True:
@@ -1074,6 +1076,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.git_sha = git_sha
         self.cost_usd_per_hour = cost_usd_per_hour
         self.release_backed_inputs = release_backed_inputs
+        self._on_hydrate_start = on_hydrate_start
+        self._on_hydrate_end = on_hydrate_end
         self._keep_backed_digests: frozenset[str] = frozenset()
         self.gpu_lock_path: Path = (
             Path(gpu_lock_path)
@@ -1281,15 +1285,23 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         )
         work_dir = Path(tempfile.mkdtemp(prefix=f"work_{stage.op[:24]}_"))
         try:
-            hyd_t0 = time.monotonic()
-            hyd_before = self.store.backing_stats()
-            if self.store.backing_dir is not None:
-                if unmat_refs := _collect_unmaterialized_refs(exec_args):
-                    self.store.prefetch_refs(unmat_refs)
-            mat_args = materialize_stage_inputs(exec_args, self.store, work_dir / "inputs")
-            hyd_after = self.store.backing_stats()
-            dh_bytes = hyd_after.hydrated_bytes - hyd_before.hydrated_bytes
-            dh_blobs = hyd_after.hydrated_blobs - hyd_before.hydrated_blobs
+            hyd_ok = False
+            if self._on_hydrate_start is not None:
+                self._on_hydrate_start()
+            try:
+                hyd_t0 = time.monotonic()
+                hyd_before = self.store.backing_stats()
+                if self.store.backing_dir is not None:
+                    if unmat_refs := _collect_unmaterialized_refs(exec_args):
+                        self.store.prefetch_refs(unmat_refs)
+                mat_args = materialize_stage_inputs(exec_args, self.store, work_dir / "inputs")
+                hyd_after = self.store.backing_stats()
+                hyd_ok = True
+            finally:
+                if self._on_hydrate_end is not None:
+                    self._on_hydrate_end(hyd_ok)
+            dh_bytes = hyd_after.fg_hydrated_bytes - hyd_before.fg_hydrated_bytes
+            dh_blobs = hyd_after.fg_hydrated_blobs - hyd_before.fg_hydrated_blobs
             if dh_bytes > 0:
                 hyd_s = max(1e-6, time.monotonic() - hyd_t0)
                 self.stderr.write(

@@ -1237,3 +1237,194 @@ def test_cold_local_prefix_to_coalesced_blackwell_batch_and_parallel_wave(
             for k in list(sys.modules):
                 if k == "coldloc" or k.startswith("coldloc."):
                     del sys.modules[k]
+
+
+def test_subgraph_background_prefetch_overlaps_future_dir_inputs_and_handles_cap_and_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coalesced subgraph prefetches step 2's Dir input during step 0 compute -> 0s hydrate at step 2."""
+    import time as time_mod
+
+    app_src = tmp_path / "pf_src"
+    pkg = app_src / "pfpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stages.py").write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "from work import Dir, File, output_dir, stage\n"
+        "WAIT_SENTINEL: Path | None = None\n"
+        "SENTINEL_READY_IN_S0: bool = False\n"
+        "FAIL_S0: bool = False\n"
+        "@stage(op='pfpkg.depth_cal')\n"
+        "def depth_cal(ingest: File[None]) -> File[None]:\n"
+        "    global SENTINEL_READY_IN_S0\n"
+        "    if WAIT_SENTINEL is not None:\n"
+        "        deadline = time.monotonic() + 5.0\n"
+        "        while not WAIT_SENTINEL.is_file() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.01)\n"
+        "        SENTINEL_READY_IN_S0 = WAIT_SENTINEL.is_file()\n"
+        "    if FAIL_S0:\n"
+        "        raise RuntimeError('abort-depth-cal')\n"
+        "    p = output_dir() / 'geom.bin'\n"
+        "    p.write_bytes(ingest.path.read_bytes()[:16] + b':geom')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='pfpkg.train_2dgs')\n"
+        "def train_2dgs(ingest: File[None], geom: File[None]) -> File[None]:\n"
+        "    p = output_dir() / 'gsplat.bin'\n"
+        "    p.write_bytes(geom.path.read_bytes() + b':2dgs')\n"
+        "    return File.from_path(p)\n"
+        "@stage(op='pfpkg.mesh_bake')\n"
+        "def mesh_bake(ingest: File[None], gsplat: File[None], media: Dir[None]) -> File[None]:\n"
+        "    parts = sorted(p.name for p in media.path.iterdir() if p.is_file())\n"
+        "    total = sum((media.path / n).stat().st_size for n in parts)\n"
+        "    p = output_dir() / 'baked.bin'\n"
+        "    p.write_bytes(gsplat.path.read_bytes() + f':bake:{len(parts)}:{total}'.encode())\n"
+        "    return File.from_path(p)\n",
+        encoding="utf-8",
+    )
+
+    backing = tmp_path / "pf_backing"
+    ingest_bytes = b"I" * (64 * 1024)
+    media_dir = tmp_path / "media_src"
+    media_dir.mkdir()
+    media_payloads = {
+        "cam0.mp4": b"M0" * (16 * 1024),
+        "cam1.mp4": b"M1" * (16 * 1024),
+        "cam2.mp4": b"M2" * (16 * 1024),
+    }
+    for fname, body in media_payloads.items():
+        (media_dir / fname).write_bytes(body)
+
+    with LocalStore(tmp_path / "pf_seed", backing_dir=backing) as seed_st:
+        ingest_ref = seed_st.put_bytes(ingest_bytes)
+        media_ref = seed_st.put_dir(media_dir)
+        media_entries = json.loads(seed_st.get_bytes(media_ref.digest).decode("utf-8"))["entries"]
+        media_child_digests = [str(e["address"]) for e in media_entries]
+
+    def _make_steps() -> tuple[SubgraphStepSpec, ...]:
+        ing_node = {
+            "__work_type__": "handle",
+            "kind": "file",
+            "ref": ingest_ref.to_dict(),
+            "filename": "ingest.npz",
+            "meta": None,
+        }
+        med_node = {
+            "__work_type__": "handle",
+            "kind": "dir",
+            "ref": media_ref.to_dict(),
+            "filename": "media",
+            "meta": None,
+        }
+        return (
+            SubgraphStepSpec("s0", "pfpkg.stages:depth_cal", {"ingest": ing_node}, {}),
+            SubgraphStepSpec(
+                "s1",
+                "pfpkg.stages:train_2dgs",
+                {
+                    "ingest": ing_node,
+                    "geom": {"__work_type__": "step_ref", "step": 0, "path": []},
+                },
+                {},
+            ),
+            SubgraphStepSpec(
+                "s2",
+                "pfpkg.stages:mesh_bake",
+                {
+                    "ingest": ing_node,
+                    "gsplat": {"__work_type__": "step_ref", "step": 1, "path": []},
+                    "media": med_node,
+                },
+                {},
+            ),
+        )
+
+    # 1. Normal run: step 2's 3-blob media Dir prefetches DURING step 0 compute -> 0s hydrate at s2!
+    monkeypatch.delenv("WORK_MAX_LOCAL_CAS_GB", raising=False)
+    cas_pf = tmp_path / "cas_pf"
+    last_media_hex = media_child_digests[-1].split(":", 1)[1]
+    last_media_blob = cas_pf / "blobs" / "sha256" / last_media_hex[:2] / last_media_hex
+
+    sys.path.insert(0, str(app_src))
+    try:
+        pf_mod = __import__(
+            "pfpkg.stages", fromlist=["WAIT_SENTINEL", "SENTINEL_READY_IN_S0", "FAIL_S0"]
+        )
+        pf_mod.WAIT_SENTINEL = last_media_blob
+        pf_mod.SENTINEL_READY_IN_S0 = False
+        pf_mod.FAIL_S0 = False
+
+        spec_p = backing / "runs" / "pfrun01" / "request.json"
+        spec_p.parent.mkdir(parents=True, exist_ok=True)
+        spec_p.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="pfrun01",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=_make_steps(),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        err_buf = io.StringIO()
+        res = execute_run_spec(
+            spec_p, cas_dir=cas_pf, backing_dir=backing, app_src=app_src, stderr=err_buf
+        )
+        assert res.status == "succeeded"
+        # Step 2's media blob finished prefetching BEFORE step 0 even exited!
+        assert pf_mod.SENTINEL_READY_IN_S0 is True
+        # And post-s2 backed release still freed dead media cleanly once no future step needed it!
+        assert not last_media_blob.exists()
+        err_text = err_buf.getvalue()
+        assert "[work] hydrate pfpkg.depth_cal:" in err_text
+        assert "[work] prefetch:" in err_text
+        # Step 2 (mesh_bake) required ZERO blocking foreground hydration!
+        assert "[work] hydrate pfpkg.mesh_bake:" not in err_text
+        assert res.container_io is not None
+        expected_total = (
+            len(ingest_bytes)
+            + media_ref.size_bytes
+            + sum(len(b) for b in media_payloads.values())
+        )
+        assert res.container_io.hydrated_bytes == expected_total
+
+        # 2. Failure in step 0 cleanly cancels & joins background prefetcher (zero leaked threads!).
+        backing_abort = tmp_path / "pf_backing_abort"
+        with LocalStore(tmp_path / "pf_seed_ab", backing_dir=backing_abort) as seed_ab:
+            seed_ab.put_bytes(ingest_bytes)
+            seed_ab.put_dir(media_dir)
+        pf_mod.WAIT_SENTINEL = None
+        pf_mod.FAIL_S0 = True
+        spec_ab = backing_abort / "runs" / "pfabort1" / "request.json"
+        spec_ab.parent.mkdir(parents=True, exist_ok=True)
+        spec_ab.write_text(
+            json.dumps(
+                RunSpec(
+                    run_id="pfabort1",
+                    target_ref=SUBGRAPH_TARGET_REF,
+                    inputs={},
+                    params={},
+                    dirty=False,
+                    target_name="cloudrun-blackwell",
+                    steps=_make_steps(),
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="abort-depth-cal"):
+            execute_run_spec(
+                spec_ab, cas_dir=tmp_path / "cas_abort", backing_dir=backing_abort, app_src=app_src
+            )
+        time_mod.sleep(0.02)
+        assert not any(t.name == "work-subgraph-prefetch" for t in threading.enumerate())
+    finally:
+        sys.path.remove(str(app_src))
+        for k in list(sys.modules):
+            if k == "pfpkg" or k.startswith("pfpkg."):
+                del sys.modules[k]
+

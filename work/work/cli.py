@@ -25,6 +25,7 @@ from .cloudrun import (
     sync_telemetry_from_target,
 )
 from .cloudrun_deploy import (
+    STAGING_TTL_DAYS,
     CloudRunDeployTransport,
     GcloudRunDeployTransport,
     prepare_container_environment,
@@ -54,12 +55,17 @@ from .executor import (
 )
 from .gc import (
     apply_gc,
+    apply_gcs_gc,
     cache_stat,
     format_cache_stat,
     format_gc_report,
+    format_gcs_cache_stat,
+    format_gcs_gc_report,
+    gcs_cache_stat,
     parse_duration_ms,
     parse_size_bytes,
     plan_gc,
+    plan_gcs_gc,
 )
 from .gcs import GcsCasClient, validate_run_id
 from .gcs_http import backing_gcs_from_env
@@ -1346,7 +1352,43 @@ def _cmd_cache_explain(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO
     return 0
 
 
+def _resolve_cache_gcs_targets(
+    raw_target: str, platform: PlatformConfig
+) -> list[CloudRunTargetSpec]:
+    t_name = raw_target.strip()
+    if t_name == "all" and "all" not in platform.targets:
+        if not platform.targets:
+            raise KeyError("No targets declared in platform.toml for --target all")
+        out: list[CloudRunTargetSpec] = []
+        seen_buckets: set[tuple[str, str]] = set()
+        for key in sorted(platform.targets):
+            spec = platform.targets[key]
+            bkey = (spec.bucket, spec.cas_prefix)
+            if bkey not in seen_buckets:
+                seen_buckets.add(bkey)
+                out.append(spec)
+        return out
+    return [platform.target_for(t_name)]
+
+
 def _cmd_cache_stat(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
+    raw_target = (getattr(args, "target", None) or "").strip()
+    if raw_target and raw_target != "local":
+        platform = _load_platform_for_cli(getattr(args, "platform", None))
+        targets = _resolve_cache_gcs_targets(raw_target, platform)
+        reports = []
+        for cr_t in targets:
+            with _make_gcs_cas_client(cr_t) as cas:
+                reports.append(gcs_cache_stat(cas, target_name=cr_t.name))
+        if args.as_json:
+            payload: Any = (
+                [r.to_dict() for r in reports] if raw_target == "all" else reports[0].to_dict()
+            )
+            stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        else:
+            stdout.write("\n".join(format_gcs_cache_stat(r).rstrip("\n") for r in reports) + "\n")
+        return 0
+
     with _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None)) as store:
         report = cache_stat(store)
     if args.as_json:
@@ -1368,6 +1410,27 @@ def _cmd_cache_gc(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> 
             "work cache gc requires --unused-for <dur> (e.g. 7d, 48h) "
             "and/or --max-size <size> (e.g. 20G)"
         )
+    raw_target = (getattr(args, "target", None) or "").strip()
+    if raw_target and raw_target != "local":
+        platform = _load_platform_for_cli(getattr(args, "platform", None))
+        targets = _resolve_cache_gcs_targets(raw_target, platform)
+        chunks: list[str] = []
+        for cr_t in targets:
+            with _make_gcs_cas_client(cr_t) as cas:
+                g_plan = plan_gcs_gc(
+                    cas,
+                    target_name=cr_t.name,
+                    unused_for_ms=unused_ms,
+                    max_size_bytes=max_bytes,
+                )
+                if args.apply:
+                    g_res = apply_gcs_gc(cas, g_plan)
+                    chunks.append(format_gcs_gc_report(g_plan, result=g_res).rstrip("\n"))
+                else:
+                    chunks.append(format_gcs_gc_report(g_plan).rstrip("\n"))
+        stdout.write("\n\n".join(chunks) + "\n")
+        return 0
+
     with _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None)) as store:
         plan = plan_gc(store, unused_for_ms=unused_ms, max_size_bytes=max_bytes)
         if args.apply:
@@ -1558,6 +1621,7 @@ def _cmd_deploy(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int
             transport=transport,
             dry_run=bool(args.dry_run),
             apply_lifecycle=bool(args.apply_lifecycle),
+            staging_ttl_days=int(args.staging_ttl_days),
             use_cache=False,
             stderr=stderr,
         )
@@ -1733,8 +1797,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sub(c_sub, "explain", _cmd_cache_explain, [cas_p]).add_argument("stage")
     p_cstat = _add_sub(c_sub, "stat", _cmd_cache_stat, [cas_p])
     p_cstat.add_argument("--json", dest="as_json", action="store_true", default=False)
+    _opts(p_cstat, ("--target", None), ("--platform", None))
     p_cgc = _add_sub(c_sub, "gc", _cmd_cache_gc, [cas_p])
-    _opts(p_cgc, ("--unused-for", None), ("--max-size", None))
+    _opts(
+        p_cgc,
+        ("--unused-for", None),
+        ("--max-size", None),
+        ("--target", None),
+        ("--platform", None),
+    )
     _flags(p_cgc, "--apply")
 
     p_dbg = _add_sub(sub, "debug", _cmd_debug, [cas_p])
@@ -1791,6 +1862,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--env-lock", None),
     )
     p_deploy.add_argument("--env", dest="env_name", default=None)
+    p_deploy.add_argument("--staging-ttl-days", type=int, default=STAGING_TTL_DAYS)
     _flags(p_deploy, "--dry-run", "--apply-lifecycle")
 
     p_smoke = _add_sub(sub, "smoke", _cmd_smoke, [cas_p, io_p])

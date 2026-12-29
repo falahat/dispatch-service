@@ -459,3 +459,323 @@ def test_cli_cache_stat_and_gc_dry_run_default(tmp_path: Path) -> None:
         stat_after = cache_stat(store)
         assert stat_after.total_blobs == 1
         assert stat_after.evictable_blobs == 0
+
+
+class _MemGcTransport:
+    """In-memory `GcsTransport` + `GcsGcTransport` for deterministic GCS GC tests."""
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], tuple[bytes, int]] = {}
+
+    def put_raw(self, bucket: str, object_path: str, data: bytes, updated_ms: int) -> None:
+        self.objects[(bucket, object_path)] = (data, updated_ms)
+
+    def set_updated_ms(self, bucket: str, object_path: str, updated_ms: int) -> None:
+        data, _ = self.objects[(bucket, object_path)]
+        self.objects[(bucket, object_path)] = (data, updated_ms)
+
+    def exists(self, bucket: str, object_path: str) -> bool:
+        return (bucket, object_path) in self.objects
+
+    def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+        entry = self.objects.get((bucket, object_path))
+        return entry[0] if entry is not None else None
+
+    def write_bytes(
+        self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+    ) -> bool:
+        if if_not_exists and (bucket, object_path) in self.objects:
+            return False
+        self.objects[(bucket, object_path)] = (bytes(data), 0)
+        return True
+
+    def upload_file(
+        self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+    ) -> bool:
+        return self.write_bytes(
+            bucket, object_path, Path(src).read_bytes(), if_not_exists=if_not_exists
+        )
+
+    def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+        data = self.read_bytes(bucket, object_path)
+        if data is None:
+            raise FileNotFoundError(object_path)
+        Path(dest).write_bytes(data)
+
+    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+        return sorted(
+            obj for (bkt, obj) in self.objects if bkt == bucket and obj.startswith(prefix)
+        )
+
+    def list_objects_meta(self, bucket: str, prefix: str) -> list[work.GcsObjectMeta]:
+        return [
+            work.GcsObjectMeta(name=obj, size_bytes=len(data), updated_ms=ts)
+            for (bkt, obj), (data, ts) in sorted(self.objects.items())
+            if bkt == bucket and obj.startswith(prefix)
+        ]
+
+    def delete_object(self, bucket: str, object_path: str) -> bool:
+        return self.objects.pop((bucket, object_path), None) is not None
+
+
+def test_gcs_delete_cas_object_refuses_protected_and_outside_prefixes() -> None:
+    tr = _MemGcTransport()
+    cas = work.GcsCasClient("demo-bkt", "staging/cas", transport=tr)
+    for bad in (
+        "weights/model.safetensors",
+        "telemetry/runs/run1.json",
+        "staging/other/file.bin",
+        "staging/cas/../weights/model.safetensors",
+    ):
+        with pytest.raises(ValueError, match="Refusing GCS delete"):
+            cas.delete_cas_object(bad)
+
+
+def test_gcs_stat_and_gc_preserves_kept_closures_and_grace_jobs() -> None:
+    tr = _MemGcTransport()
+    bkt = "demo-bkt"
+    cas = work.GcsCasClient(bkt, "staging/cas", transport=tr)
+    now_ms = 2_000_000_000_000
+    old_ms = now_ms - 5 * 86400 * 1000  # 5d old
+    recent_ms = now_ms - 12 * 3600 * 1000  # 12h old
+    grace_ms_ts = now_ms - 10 * 60 * 1000  # 10m old (< 1h GCS grace)
+
+    # Protected objects outside staging/cas -> never even listed/touched.
+    tr.put_raw(bkt, "weights/w.bin", b"W" * 1024, old_ms)
+    tr.put_raw(bkt, "telemetry/runs/r1.json", b"{}", old_ms)
+
+    # Deduplicated 5-day-old child blob referenced by a 12h-old manifest + AC -> MUST SURVIVE!
+    shared_ref = cas.put_bytes(b"S" * 4096)
+    tr.set_updated_ms(bkt, cas.blob_object(shared_ref.digest), old_ms)
+    manifest_payload = json.dumps(
+        {
+            "entries": [{"address": shared_ref.digest, "path": "a.bin", "size": 4096}],
+            "kind": "manifest/v0",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    m_ref = cas.put_bytes(manifest_payload, media_type="application/vnd.dispatch.manifest+json")
+    tr.set_updated_ms(bkt, cas.blob_object(m_ref.digest), recent_ms)
+    recent_ak = "sha256:" + "d" * 64
+    cas.ac_put(
+        _make_ac_record(
+            recent_ak,
+            "demo:recent",
+            {"out": {"address": m_ref.digest, "kind": "manifest", "size": m_ref.size_bytes}},
+        ),
+        dirty=True,
+        identity_hex="local",
+    )
+    tr.set_updated_ms(
+        bkt, cas.ac_object(recent_ak, dirty=True, identity_hex="local"), recent_ms
+    )
+
+    # In-flight Cloud Run job request (10m old) referencing an old input blob -> MUST SURVIVE!
+    inflight_in = cas.put_bytes(b"I" * 2048)
+    tr.set_updated_ms(bkt, cas.blob_object(inflight_in.digest), old_ms)
+    req_obj = cas.run_object("run_inflight", "request.json")
+    cas.write_json(
+        req_obj,
+        {
+            "inputs": {
+                "video": {
+                    "__work_type__": "handle",
+                    "kind": "file",
+                    "ref": inflight_in.to_dict(),
+                }
+            }
+        },
+    )
+    tr.set_updated_ms(bkt, req_obj, grace_ms_ts)
+
+    # Old AC + old blob + old run + stale tmp_compose -> MUST BE DELETED!
+    old_blob = cas.put_bytes(b"O" * 8192)
+    tr.set_updated_ms(bkt, cas.blob_object(old_blob.digest), old_ms)
+    old_ak = "sha256:" + "e" * 64
+    cas.ac_put(
+        _make_ac_record(
+            old_ak,
+            "demo:old",
+            {"out": {"address": old_blob.digest, "kind": "blob", "size": old_blob.size_bytes}},
+        ),
+        dirty=True,
+        identity_hex="local",
+    )
+    old_ac_obj = cas.ac_object(old_ak, dirty=True, identity_hex="local")
+    tr.set_updated_ms(bkt, old_ac_obj, old_ms)
+    old_run_res = cas.run_object("run_old", "result.json")
+    cas.write_json(old_run_res, {"outputs": [{"ref": old_blob.to_dict()}]})
+    tr.set_updated_ms(bkt, old_run_res, old_ms)
+    tmp_part = "staging/cas/tmp_compose/abc/p00"
+    tr.put_raw(bkt, tmp_part, b"T" * 1024, old_ms)
+
+    stat_rep = work.gcs_cache_stat(cas, target_name="cloudrun-test", now_ms=now_ms)
+    assert stat_rep.blob_count == 4
+    assert stat_rep.ac_dirty_count == 2
+    assert stat_rep.tmp_count == 1
+
+    plan = work.plan_gcs_gc(
+        cas,
+        target_name="cloudrun-test",
+        unused_for_ms=parse_duration_ms("24h"),
+        now_ms=now_ms,
+    )
+    assert cas.blob_object(old_blob.digest) in plan.delete_blob_objects
+    assert cas.blob_object(shared_ref.digest) not in plan.delete_blob_objects
+    assert cas.blob_object(m_ref.digest) not in plan.delete_blob_objects
+    assert cas.blob_object(inflight_in.digest) not in plan.delete_blob_objects
+    assert old_ac_obj in plan.delete_ac_objects
+    assert old_run_res in plan.delete_run_objects
+    assert req_obj not in plan.delete_run_objects
+    assert tmp_part in plan.delete_temp_objects
+
+    res = work.apply_gcs_gc(cas, plan)
+    assert res.deleted_blob_objects == 1
+    assert res.deleted_ac_objects == 1
+    assert res.deleted_run_objects == 1
+    assert res.deleted_temp_objects == 1
+    assert tr.exists(bkt, "weights/w.bin")
+    assert tr.exists(bkt, "telemetry/runs/r1.json")
+    assert tr.exists(bkt, cas.blob_object(shared_ref.digest))
+    assert tr.exists(bkt, cas.blob_object(inflight_in.digest))
+    assert not tr.exists(bkt, cas.blob_object(old_blob.digest))
+
+
+def test_cli_gcs_cache_and_deploy_staging_ttl_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plat_p = tmp_path / "platform.toml"
+    plat_p.write_text(
+        '[project]\nname = "demo"\ndefault_env = "base"\n'
+        '[envs.base]\nimage = "demo/img"\nbase_abi = "abi1"\n'
+        '[targets.t1]\nkind = "cloudrun"\nproject = "proj1"\nregion = "us-central1"\n'
+        'job = "job1"\nbucket = "bkt1"\ncas_prefix = "staging/cas"\n'
+        'cpu = 4\nram_mb = 16384\ncost_usd_per_hour = "1.00"\n',
+        encoding="utf-8",
+    )
+    lock_p = tmp_path / "env.lock.json"
+    work.write_env_lock(
+        lock_p,
+        "base",
+        image_digest="sha256:" + "a" * 64,
+        base_abi="abi1",
+        uv_lock_slice_hash="sha256:" + "b" * 64,
+        image_ref="demo/img@sha256:" + "a" * 64,
+    )
+
+    tr = _MemGcTransport()
+    cas = work.GcsCasClient("bkt1", "staging/cas", transport=tr)
+    b_old = cas.put_bytes(b"Z" * 4096)
+    tr.set_updated_ms("bkt1", cas.blob_object(b_old.digest), 1_000_000_000_000)
+
+    monkeypatch.setattr(cli, "_make_gcs_cas_client", lambda _t: cas)
+
+    rc, out, err = _run_cli(
+        ["cache", "stat", "--target", "all", "--platform", str(plat_p)]
+    )
+    assert rc == 0, err
+    assert "GCS target:    t1 (gs://bkt1/staging/cas/)" in out
+
+    # Dry-run by default: deletes nothing.
+    rc, out, err = _run_cli(
+        ["cache", "gc", "--target", "t1", "--unused-for", "24h", "--platform", str(plat_p)]
+    )
+    assert rc == 0, err
+    assert "GCS dry-run preview (pass --apply to delete):" in out
+    assert tr.exists("bkt1", cas.blob_object(b_old.digest))
+
+    # Apply deletes old blob.
+    rc, out, err = _run_cli(
+        [
+            "cache", "gc", "--target", "t1", "--unused-for", "24h",
+            "--apply", "--platform", str(plat_p),
+        ]
+    )
+    assert rc == 0, err
+    assert "GCS GC complete:" in out
+    assert not tr.exists("bkt1", cas.blob_object(b_old.digest))
+
+    # `work deploy --dry-run --apply-lifecycle --staging-ttl-days 7` reflects custom TTL!
+    rc, out, err = _run_cli(
+        [
+            "deploy", "--dry-run", "--apply-lifecycle", "--staging-ttl-days", "7",
+            "--platform", str(plat_p), "--env-lock", str(lock_p),
+        ]
+    )
+    assert rc == 0, err
+    assert '"age": 7' in out
+
+
+def test_gcs_http_transport_list_objects_meta_and_delete_roundtrip() -> None:
+    import http.server
+    import threading
+    import urllib.parse
+
+    objects: dict[str, tuple[bytes, str]] = {
+        "staging/cas/blobs/sha256/aa/" + "a" * 64: (b"AAA", "2026-12-20T00:00:00Z"),
+        "staging/cas/blobs/sha256/bb/" + "b" * 64: (b"BBBBBB", "2026-12-28T12:30:00.500Z"),
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            pfx = qs.get("prefix", [""])[0]
+            items = [
+                {"name": k, "size": str(len(v)), "updated": ts}
+                for k, (v, ts) in sorted(objects.items())
+                if k.startswith(pfx)
+            ]
+            body = json.dumps({"items": items}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            pfx = "/storage/v1/b/test-bkt/o/"
+            obj = urllib.parse.unquote(parsed.path[len(pfx):])
+            if obj in objects:
+                del objects[obj]
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if obj.endswith("bucket_miss"):
+                body = json.dumps({"error": {"message": "Not Found: bucket"}}).encode("utf-8")
+            else:
+                body = json.dumps(
+                    {"error": {"message": f"No such object: test-bkt/{obj}"}}
+                ).encode("utf-8")
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with work.GcsHttpTransport(
+            api_base_url=f"http://127.0.0.1:{port}",
+            token_provider=lambda _stale: "test-tok",
+            retry_base_delay_s=0.0,
+        ) as tr:
+            metas = tr.list_objects_meta("test-bkt", "staging/cas/")
+            assert len(metas) == 2
+            assert metas[0].size_bytes == 3
+            assert metas[1].size_bytes == 6
+            assert metas[1].updated_ms > metas[0].updated_ms
+
+            assert tr.delete_object("test-bkt", metas[0].name) is True
+            assert tr.delete_object("test-bkt", metas[0].name) is False  # idempotent 404 miss
+            with pytest.raises(RuntimeError, match="HTTP 404"):
+                tr.delete_object("test-bkt", "staging/cas/bucket_miss")
+    finally:
+        srv.shutdown()
+        srv.server_close()

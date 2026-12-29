@@ -8,11 +8,13 @@ import re
 import stat
 import time
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from .gcs import GcsCasClient, GcsObjectMeta
 from .store import (
     GcIndexSnapshot,
     LocalStore,
@@ -23,21 +25,31 @@ from .store import (
 from .types import IntegrityError, format_bytes
 
 __all__ = [
+    "DEFAULT_GCS_GRACE_MS",
     "DEFAULT_GRACE_MS",
     "AgeBucket",
     "CacheStatReport",
     "GcPlan",
     "GcResult",
+    "GcsCacheStatReport",
+    "GcsGcPlan",
+    "GcsGcResult",
     "apply_gc",
+    "apply_gcs_gc",
     "cache_stat",
     "format_cache_stat",
     "format_gc_report",
+    "format_gcs_cache_stat",
+    "format_gcs_gc_report",
+    "gcs_cache_stat",
     "parse_duration_ms",
     "parse_size_bytes",
     "plan_gc",
+    "plan_gcs_gc",
 ]
 
 DEFAULT_GRACE_MS = 10 * 60 * 1000  # 10 minutes: protects concurrent writes/temp staging.
+DEFAULT_GCS_GRACE_MS = 60 * 60 * 1000  # 1 hour: protects in-flight Cloud Run jobs.
 _MAX_MANIFEST_SNIFF_BYTES = 8 << 20
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)([smhdw])", re.IGNORECASE)
@@ -1004,5 +1016,686 @@ def format_gc_report(plan: GcPlan, *, result: GcResult | None = None) -> str:
         lines.append(
             f"  Note:          remaining size exceeds {format_bytes(plan.max_size_bytes)} because "
             f"ref:// pins{grace_note} are protected; use `work asset rm` to unpin refs."
+        )
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Remote Cloud Run GCS CAS inspection & mark-and-sweep GC
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class GcsCacheStatReport:
+    target_name: str
+    bucket: str
+    cas_prefix: str
+    total_objects: int
+    total_bytes: int
+    blob_count: int
+    blob_bytes: int
+    ac_clean_count: int
+    ac_dirty_count: int
+    ac_bytes: int
+    run_object_count: int
+    run_bytes: int
+    tmp_count: int
+    tmp_bytes: int
+    other_count: int
+    other_bytes: int
+    age_buckets: tuple[AgeBucket, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_name": self.target_name,
+            "bucket": self.bucket,
+            "cas_prefix": self.cas_prefix,
+            "total_objects": self.total_objects,
+            "total_bytes": self.total_bytes,
+            "blob_count": self.blob_count,
+            "blob_bytes": self.blob_bytes,
+            "ac_clean_count": self.ac_clean_count,
+            "ac_dirty_count": self.ac_dirty_count,
+            "ac_bytes": self.ac_bytes,
+            "run_object_count": self.run_object_count,
+            "run_bytes": self.run_bytes,
+            "tmp_count": self.tmp_count,
+            "tmp_bytes": self.tmp_bytes,
+            "other_count": self.other_count,
+            "other_bytes": self.other_bytes,
+            "age_buckets": [
+                {"label": b.label, "blob_count": b.blob_count, "size_bytes": b.size_bytes}
+                for b in self.age_buckets
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GcsGcPlan:
+    target_name: str
+    bucket: str
+    cas_prefix: str
+    unused_for_ms: int | None
+    max_size_bytes: int | None
+    grace_ms: int
+    delete_ac_objects: tuple[str, ...]
+    delete_run_objects: tuple[str, ...]
+    delete_blob_objects: tuple[str, ...]
+    delete_temp_objects: tuple[str, ...]
+    reclaim_bytes: int
+    remaining_bytes: int
+    grace_protected_bytes: int
+    pinned_exceeds_max_size: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GcsGcResult:
+    plan: GcsGcPlan
+    applied: bool
+    deleted_ac_objects: int
+    deleted_run_objects: int
+    deleted_blob_objects: int
+    deleted_temp_objects: int
+    freed_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _GcsUnit:
+    kind: str  # "ac" or "run"
+    unit_id: str
+    object_names: tuple[str, ...]
+    updated_ms: int
+    blobs: frozenset[str]
+    is_grace: bool
+
+
+def _classify_gcs_relpath(rel: str) -> tuple[str, str]:
+    """Return `(category, detail)` for an object path relative to `<cas_prefix>/`."""
+    if rel.startswith("blobs/sha256/"):
+        parts = rel.split("/")
+        if len(parts) == 4 and len(parts[2]) == 2 and _HEX64_RE.match(parts[3]):
+            return "blob", f"sha256:{parts[3]}"
+        return "other", rel
+    if rel.startswith("ac/clean/"):
+        return "ac_clean", rel
+    if rel.startswith("ac/dirty/"):
+        return "ac_dirty", rel
+    if rel.startswith("runs/"):
+        parts = rel.split("/")
+        if len(parts) >= 3 and parts[1]:
+            return "run", parts[1]
+        return "other", rel
+    if rel.startswith("tmp_compose/"):
+        return "tmp", rel
+    return "other", rel
+
+
+def _extract_wire_handles(node: Any, out_digests: set[str], out_manifests: set[str]) -> None:
+    """Recursively collect `ArtifactRef` digests from encoded `RunSpec` JSON payloads."""
+    if isinstance(node, list):
+        for item in node:
+            _extract_wire_handles(item, out_digests, out_manifests)
+        return
+    if not isinstance(node, Mapping):
+        return
+    if node.get("__work_type__") == "handle" and isinstance(ref := node.get("ref"), Mapping):
+        if isinstance(dg := ref.get("digest"), str):
+            out_digests.add(dg)
+            if ref.get("kind") == "manifest":
+                out_manifests.add(dg)
+        return
+    for val in node.values():
+        _extract_wire_handles(val, out_digests, out_manifests)
+
+
+def _extract_gcs_json_refs(
+    kind: str,
+    rel_name: str,
+    raw: bytes,
+    *,
+    include_inputs: bool,
+) -> tuple[set[str], set[str], bool]:
+    """Parse a GCS `ac/*` or `runs/*` JSON; returns `(digests, manifest_digests, valid)`."""
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return set(), set(), False
+    if not isinstance(parsed, Mapping):
+        return set(), set(), False
+
+    digests: set[str] = set()
+    manifests: set[str] = set()
+    if kind == "ac":
+        if parsed.get("kind") != "action_record/v0":
+            return set(), set(), False
+        outputs = parsed.get("outputs")
+        if isinstance(outputs, Mapping):
+            for entry in outputs.values():
+                if isinstance(entry, Mapping) and isinstance(addr := entry.get("address"), str):
+                    digests.add(addr)
+                    if entry.get("kind") == "manifest":
+                        manifests.add(addr)
+        if include_inputs:
+            inputs = parsed.get("inputs")
+            if isinstance(inputs, Mapping):
+                for entry in inputs.values():
+                    if isinstance(entry, Mapping) and isinstance(addr := entry.get("address"), str):
+                        digests.add(addr)
+                        if entry.get("kind") == "manifest":
+                            manifests.add(addr)
+        return digests, manifests, True
+
+    if rel_name.endswith("/result.json"):
+        for raw_o in parsed.get("outputs", ()):
+            if isinstance(raw_o, Mapping) and isinstance(ref := raw_o.get("ref"), Mapping):
+                if isinstance(dg := ref.get("digest"), str):
+                    digests.add(dg)
+                    if ref.get("kind") == "manifest":
+                        manifests.add(dg)
+        stage_outs = parsed.get("stage_outputs")
+        if isinstance(stage_outs, Mapping):
+            for entry in stage_outs.values():
+                if isinstance(entry, Mapping) and isinstance(addr := entry.get("address"), str):
+                    digests.add(addr)
+                    if entry.get("kind") == "manifest":
+                        manifests.add(addr)
+        return digests, manifests, True
+
+    if rel_name.endswith("/request.json") and include_inputs:
+        _extract_wire_handles(parsed.get("inputs"), digests, manifests)
+        _extract_wire_handles(parsed.get("steps"), digests, manifests)
+        if isinstance(bundle := parsed.get("dirty_bundle_ref"), Mapping):
+            if isinstance(dg := bundle.get("digest"), str):
+                digests.add(dg)
+                if bundle.get("kind") == "manifest":
+                    manifests.add(dg)
+        return digests, manifests, True
+
+    return digests, manifests, True
+
+
+def _fetch_gcs_objects_parallel(
+    cas_client: GcsCasClient,
+    object_names: Iterable[str],
+    *,
+    max_workers: int = 16,
+) -> dict[str, bytes]:
+    names = list(dict.fromkeys(object_names))
+    if not names:
+        return {}
+    out: dict[str, bytes] = {}
+    workers = min(max(1, max_workers), len(names))
+    if workers <= 1:
+        for obj in names:
+            if (raw := cas_client.transport.read_bytes(cas_client.bucket, obj)) is not None:
+                out[obj] = raw
+        return out
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="work-gcs-stat") as pool:
+        futs = {
+            obj: pool.submit(cas_client.transport.read_bytes, cas_client.bucket, obj)
+            for obj in names
+        }
+        try:
+            for obj, fut in futs.items():
+                if (raw := fut.result()) is not None:
+                    out[obj] = raw
+        except BaseException:
+            for pending in futs.values():
+                pending.cancel()
+            raise
+    return out
+
+
+def gcs_cache_stat(
+    cas_client: GcsCasClient,
+    *,
+    target_name: str,
+    now_ms: int | None = None,
+) -> GcsCacheStatReport:
+    """Inspect a Cloud Run target's GCS `<cas_prefix>/` via a single metadata list call."""
+    eff_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    prefix = f"{cas_client.cas_prefix}/"
+    metas = cas_client.list_cas_objects_meta()
+
+    blob_cnt = blob_b = 0
+    ac_clean_cnt = ac_dirty_cnt = ac_b = 0
+    run_cnt = run_b = 0
+    tmp_cnt = tmp_b = 0
+    other_cnt = other_b = 0
+
+    for meta in metas:
+        rel = meta.name[len(prefix):] if meta.name.startswith(prefix) else meta.name
+        cat, _ = _classify_gcs_relpath(rel)
+        if cat == "blob":
+            blob_cnt += 1
+            blob_b += meta.size_bytes
+        elif cat == "ac_clean":
+            ac_clean_cnt += 1
+            ac_b += meta.size_bytes
+        elif cat == "ac_dirty":
+            ac_dirty_cnt += 1
+            ac_b += meta.size_bytes
+        elif cat == "run":
+            run_cnt += 1
+            run_b += meta.size_bytes
+        elif cat == "tmp":
+            tmp_cnt += 1
+            tmp_b += meta.size_bytes
+        else:
+            other_cnt += 1
+            other_b += meta.size_bytes
+
+    hour_ms = 3600 * 1000
+    day_ms = 24 * hour_ms
+    buckets_spec: tuple[tuple[str, int, int | None], ...] = (
+        ("< 1h", 0, hour_ms),
+        ("1h - 24h", hour_ms, day_ms),
+        ("1d - 7d", day_ms, 7 * day_ms),
+        ("> 7d", 7 * day_ms, None),
+    )
+    age_buckets: list[AgeBucket] = []
+    for label, lo_ms, hi_ms in buckets_spec:
+        cnt, total_b = 0, 0
+        for meta in metas:
+            age = max(0, eff_now - meta.updated_ms)
+            if age >= lo_ms and (hi_ms is None or age < hi_ms):
+                cnt += 1
+                total_b += meta.size_bytes
+        age_buckets.append(AgeBucket(label, cnt, total_b))
+
+    return GcsCacheStatReport(
+        target_name=target_name,
+        bucket=cas_client.bucket,
+        cas_prefix=cas_client.cas_prefix,
+        total_objects=len(metas),
+        total_bytes=sum(m.size_bytes for m in metas),
+        blob_count=blob_cnt,
+        blob_bytes=blob_b,
+        ac_clean_count=ac_clean_cnt,
+        ac_dirty_count=ac_dirty_cnt,
+        ac_bytes=ac_b,
+        run_object_count=run_cnt,
+        run_bytes=run_b,
+        tmp_count=tmp_cnt,
+        tmp_bytes=tmp_b,
+        other_count=other_cnt,
+        other_bytes=other_b,
+        age_buckets=tuple(age_buckets),
+    )
+
+
+def plan_gcs_gc(
+    cas_client: GcsCasClient,
+    *,
+    target_name: str,
+    unused_for_ms: int | None = None,
+    max_size_bytes: int | None = None,
+    grace_ms: int = DEFAULT_GCS_GRACE_MS,
+    now_ms: int | None = None,
+    max_workers: int = 16,
+) -> GcsGcPlan:
+    """Compute a reference-safe, read-only GC plan for a GCS `<cas_prefix>/` store."""
+    if unused_for_ms is None and max_size_bytes is None:
+        raise ValueError("work cache gc requires --unused-for <dur> and/or --max-size <size>")
+    if unused_for_ms is not None and unused_for_ms <= 0:
+        raise ValueError(f"unused_for_ms must be > 0, got {unused_for_ms}")
+    if max_size_bytes is not None and max_size_bytes <= 0:
+        raise ValueError(f"max_size_bytes must be > 0, got {max_size_bytes}")
+    if grace_ms < 0:
+        raise ValueError(f"grace_ms must be >= 0, got {grace_ms}")
+
+    eff_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    prefix = f"{cas_client.cas_prefix}/"
+    metas = cas_client.list_cas_objects_meta()
+
+    blob_objs: dict[str, GcsObjectMeta] = {}
+    ac_objs: list[GcsObjectMeta] = []
+    run_groups: dict[str, list[GcsObjectMeta]] = {}
+    tmp_objs: list[GcsObjectMeta] = []
+    other_bytes = 0
+
+    for meta in metas:
+        rel = meta.name[len(prefix):] if meta.name.startswith(prefix) else meta.name
+        cat, detail = _classify_gcs_relpath(rel)
+        if cat == "blob":
+            blob_objs[detail] = meta
+        elif cat in ("ac_clean", "ac_dirty"):
+            ac_objs.append(meta)
+        elif cat == "run":
+            run_groups.setdefault(detail, []).append(meta)
+        elif cat == "tmp":
+            tmp_objs.append(meta)
+        else:
+            other_bytes += meta.size_bytes
+
+    cutoff_ms = (eff_now - unused_for_ms) if unused_for_ms is not None else None
+    delete_ac_objs: set[str] = set()
+    delete_run_objs: set[str] = set()
+
+    # Select metadata objects that survive Pass 1 (or all when only --max-size is set).
+    kept_ac_metas: list[GcsObjectMeta] = []
+    for meta in ac_objs:
+        is_grace = (eff_now - meta.updated_ms) < grace_ms
+        if cutoff_ms is not None and meta.updated_ms < cutoff_ms and not is_grace:
+            delete_ac_objs.add(meta.name)
+        else:
+            kept_ac_metas.append(meta)
+
+    kept_run_groups: list[tuple[str, list[GcsObjectMeta], int, bool]] = []
+    for run_id, grp in sorted(run_groups.items()):
+        grp_ts = max(m.updated_ms for m in grp)
+        is_grace = (eff_now - grp_ts) < grace_ms
+        if cutoff_ms is not None and grp_ts < cutoff_ms and not is_grace:
+            delete_run_objs.update(m.name for m in grp)
+        else:
+            kept_run_groups.append((run_id, grp, grp_ts, is_grace))
+
+    # Fetch surviving metadata JSONs in parallel to resolve referenced blob & manifest closures.
+    to_fetch: list[str] = [m.name for m in kept_ac_metas]
+    for _rid, grp, _ts, is_grace in kept_run_groups:
+        for m in grp:
+            if m.name.endswith("/result.json") or (is_grace and m.name.endswith("/request.json")):
+                to_fetch.append(m.name)
+    meta_bodies = _fetch_gcs_objects_parallel(cas_client, to_fetch, max_workers=max_workers)
+
+    raw_units: list[tuple[str, str, tuple[str, ...], int, set[str], bool]] = []
+    manifest_digests: set[str] = set()
+    for meta in kept_ac_metas:
+        is_grace = (eff_now - meta.updated_ms) < grace_ms
+        raw = meta_bodies.get(meta.name)
+        if raw is None:
+            continue
+        digests, manifests, valid = _extract_gcs_json_refs(
+            "ac", meta.name, raw, include_inputs=is_grace
+        )
+        if not valid:
+            if not is_grace:
+                delete_ac_objs.add(meta.name)
+            continue
+        manifest_digests.update(m for m in manifests if m in blob_objs)
+        raw_units.append(("ac", meta.name, (meta.name,), meta.updated_ms, digests, is_grace))
+
+    for run_id, grp, grp_ts, is_grace in kept_run_groups:
+        digests_run: set[str] = set()
+        valid_any = True
+        for m in grp:
+            if m.name not in meta_bodies:
+                continue
+            d_set, m_set, ok = _extract_gcs_json_refs(
+                "run", m.name, meta_bodies[m.name], include_inputs=is_grace
+            )
+            if not ok and m.name.endswith("/result.json"):
+                valid_any = False
+            digests_run.update(d_set)
+            manifest_digests.update(md for md in m_set if md in blob_objs)
+        if not valid_any and not is_grace:
+            delete_run_objs.update(m.name for m in grp)
+            continue
+        raw_units.append(
+            ("run", run_id, tuple(sorted(m.name for m in grp)), grp_ts, digests_run, is_grace)
+        )
+
+    # Fetch manifest JSON blobs in parallel to expand transitive child blobs.
+    manifest_children: dict[str, tuple[str, ...]] = {}
+    if manifest_digests:
+        m_obj_to_digest = {blob_objs[d].name: d for d in manifest_digests}
+        m_bodies = _fetch_gcs_objects_parallel(
+            cas_client, m_obj_to_digest.keys(), max_workers=max_workers
+        )
+        for obj_name, m_digest in m_obj_to_digest.items():
+            raw_m = m_bodies.get(obj_name)
+            if raw_m is None:
+                continue
+            try:
+                entries = _validate_manifest(json.loads(raw_m.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                continue
+            manifest_children[m_digest] = tuple(
+                dict.fromkeys(str(e["address"]) for e in entries)
+            )
+
+    def _expand_gcs(roots: Iterable[str]) -> frozenset[str]:
+        present: set[str] = set()
+        visited: set[str] = set()
+        stack = list(roots)
+        while stack:
+            d = stack.pop()
+            if d in visited:
+                continue
+            visited.add(d)
+            if d not in blob_objs:
+                continue
+            present.add(d)
+            if (kids := manifest_children.get(d)) is not None:
+                stack.extend(kids)
+        return frozenset(present)
+
+    hard_pinned_blobs: set[str] = {
+        d for d, m in blob_objs.items() if (eff_now - m.updated_ms) < grace_ms
+    }
+    blob_last_used: dict[str, int] = {d: m.updated_ms for d, m in blob_objs.items()}
+    surviving_units: list[_GcsUnit] = []
+    for kind, uid, obj_names, ts, roots, is_grace in raw_units:
+        closure = _expand_gcs(roots)
+        for d in closure:
+            if ts > blob_last_used[d]:
+                blob_last_used[d] = ts
+        if is_grace:
+            hard_pinned_blobs.update(closure)
+        surviving_units.append(_GcsUnit(kind, uid, obj_names, ts, closure, is_grace))
+
+    # Pass 1: evict blobs older than cutoff that are not pinned by any surviving unit/grace.
+    delete_blob_digests: set[str] = set()
+    if cutoff_ms is not None:
+        unit_blobs: set[str] = set()
+        for u in surviving_units:
+            unit_blobs.update(u.blobs)
+        kept_blobs = hard_pinned_blobs | unit_blobs
+        for d in blob_objs:
+            if d not in kept_blobs and blob_last_used[d] < cutoff_ms:
+                delete_blob_digests.add(d)
+
+    delete_temp_objs = tuple(
+        sorted(m.name for m in tmp_objs if (eff_now - m.updated_ms) >= grace_ms)
+    )
+    kept_temp_bytes = sum(
+        m.size_bytes for m in tmp_objs if (eff_now - m.updated_ms) < grace_ms
+    )
+
+    # Pass 2: LRU size cap (--max-size).
+    pinned_exceeds = False
+    obj_sizes: dict[str, int] = {m.name: m.size_bytes for m in metas}
+    if max_size_bytes is not None:
+        surviving_bytes = (
+            sum(m.size_bytes for d, m in blob_objs.items() if d not in delete_blob_digests)
+            + sum(m.size_bytes for m in ac_objs if m.name not in delete_ac_objs)
+            + sum(
+                m.size_bytes
+                for grp in run_groups.values()
+                for m in grp
+                if m.name not in delete_run_objs
+            )
+            + kept_temp_bytes
+            + other_bytes
+        )
+        if surviving_bytes > max_size_bytes:
+            unit_refcount: dict[str, int] = {}
+            for u in surviving_units:
+                for d in u.blobs:
+                    unit_refcount[d] = unit_refcount.get(d, 0) + 1
+            unowned = [
+                d
+                for d in blob_objs
+                if d not in delete_blob_digests
+                and d not in hard_pinned_blobs
+                and unit_refcount.get(d, 0) == 0
+            ]
+            unowned.sort(key=lambda d: (blob_last_used[d], d))
+            for d in unowned:
+                if surviving_bytes <= max_size_bytes:
+                    break
+                delete_blob_digests.add(d)
+                surviving_bytes -= blob_objs[d].size_bytes
+
+            if surviving_bytes > max_size_bytes:
+                ordered = sorted(
+                    surviving_units,
+                    key=lambda u: (u.updated_ms, 0 if u.kind == "run" else 1, u.unit_id),
+                )
+                for u in ordered:
+                    if surviving_bytes <= max_size_bytes:
+                        break
+                    if u.is_grace:
+                        continue
+                    if u.kind == "ac":
+                        delete_ac_objs.update(u.object_names)
+                    else:
+                        delete_run_objs.update(u.object_names)
+                    surviving_bytes -= sum(obj_sizes.get(n, 0) for n in u.object_names)
+                    for d in u.blobs:
+                        rem = unit_refcount.get(d, 0) - 1
+                        unit_refcount[d] = rem
+                        if (
+                            rem <= 0
+                            and d not in hard_pinned_blobs
+                            and d not in delete_blob_digests
+                        ):
+                            delete_blob_digests.add(d)
+                            surviving_bytes -= blob_objs[d].size_bytes
+        if surviving_bytes > max_size_bytes:
+            pinned_exceeds = True
+
+    delete_blob_objects = tuple(sorted(blob_objs[d].name for d in delete_blob_digests))
+    all_del_names = (
+        delete_ac_objs
+        | delete_run_objs
+        | set(delete_blob_objects)
+        | set(delete_temp_objs)
+    )
+    reclaim_bytes = sum(obj_sizes.get(n, 0) for n in all_del_names)
+    total_bytes = sum(m.size_bytes for m in metas)
+    remaining_bytes = max(0, total_bytes - reclaim_bytes)
+    grace_protected_bytes = sum(
+        blob_objs[d].size_bytes for d in hard_pinned_blobs if d in blob_objs
+    )
+
+    return GcsGcPlan(
+        target_name=target_name,
+        bucket=cas_client.bucket,
+        cas_prefix=cas_client.cas_prefix,
+        unused_for_ms=unused_for_ms,
+        max_size_bytes=max_size_bytes,
+        grace_ms=grace_ms,
+        delete_ac_objects=tuple(sorted(delete_ac_objs)),
+        delete_run_objects=tuple(sorted(delete_run_objs)),
+        delete_blob_objects=delete_blob_objects,
+        delete_temp_objects=delete_temp_objs,
+        reclaim_bytes=reclaim_bytes,
+        remaining_bytes=remaining_bytes,
+        grace_protected_bytes=grace_protected_bytes,
+        pinned_exceeds_max_size=pinned_exceeds,
+    )
+
+
+def apply_gcs_gc(
+    cas_client: GcsCasClient, plan: GcsGcPlan, *, max_workers: int = 16
+) -> GcsGcResult:
+    """Execute a `GcsGcPlan` in crash-safe order: AC/run JSONs first, then blobs & temps."""
+    del_ac = cas_client.delete_cas_objects(plan.delete_ac_objects, max_workers=max_workers)
+    del_runs = cas_client.delete_cas_objects(plan.delete_run_objects, max_workers=max_workers)
+    del_blobs = cas_client.delete_cas_objects(plan.delete_blob_objects, max_workers=max_workers)
+    del_temps = cas_client.delete_cas_objects(plan.delete_temp_objects, max_workers=max_workers)
+    return GcsGcResult(
+        plan=plan,
+        applied=True,
+        deleted_ac_objects=del_ac,
+        deleted_run_objects=del_runs,
+        deleted_blob_objects=del_blobs,
+        deleted_temp_objects=del_temps,
+        freed_bytes=plan.reclaim_bytes,
+    )
+
+
+def format_gcs_cache_stat(report: GcsCacheStatReport) -> str:
+    """Format a human-readable `work cache stat --target <name>` summary."""
+    lines = [
+        f"GCS target:    {report.target_name} (gs://{report.bucket}/{report.cas_prefix}/)",
+        f"Total in CAS:  {format_bytes(report.total_bytes)} ({report.total_objects} objects)",
+        "",
+        "Breakdown (weights/ and telemetry/ untouched):",
+        f"  Blobs:       {format_bytes(report.blob_bytes):>10}  ({report.blob_count} objects)",
+        (
+            f"  Action cache:{format_bytes(report.ac_bytes):>10}  "
+            f"({report.ac_clean_count} clean, {report.ac_dirty_count} dirty)"
+        ),
+        (
+            f"  Runs:        {format_bytes(report.run_bytes):>10}  "
+            f"({report.run_object_count} objects)"
+        ),
+    ]
+    if report.tmp_count > 0:
+        lines.append(
+            f"  Compose tmp: {format_bytes(report.tmp_bytes):>10}  ({report.tmp_count} objects)"
+        )
+    if report.other_count > 0:
+        lines.append(
+            f"  Other:       {format_bytes(report.other_bytes):>10}  ({report.other_count} objects)"
+        )
+    lines.append("")
+    lines.append("Objects by updated age:")
+    for bucket in report.age_buckets:
+        lines.append(
+            f"  {bucket.label:<10} {format_bytes(bucket.size_bytes):>10}  "
+            f"({bucket.blob_count} objects)"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def format_gcs_gc_report(plan: GcsGcPlan, *, result: GcsGcResult | None = None) -> str:
+    """Format a dry-run preview or applied summary for `work cache gc --target <name>`."""
+    policy_parts: list[str] = []
+    if plan.unused_for_ms is not None:
+        policy_parts.append(f"unused > {_format_duration_short(plan.unused_for_ms)}")
+    if plan.max_size_bytes is not None:
+        policy_parts.append(f"max-size {format_bytes(plan.max_size_bytes)}")
+    policy_s = ", ".join(policy_parts)
+
+    has_work = bool(
+        plan.delete_ac_objects
+        or plan.delete_run_objects
+        or plan.delete_blob_objects
+        or plan.delete_temp_objects
+    )
+    applied = result is not None and result.applied
+    header = "GCS GC complete:" if applied else "GCS dry-run preview (pass --apply to delete):"
+    lines = [
+        header,
+        f"  Target:        {plan.target_name} (gs://{plan.bucket}/{plan.cas_prefix}/)",
+        f"  Policy:        {policy_s}",
+    ]
+    if not has_work:
+        lines.append("  Action:        nothing to delete")
+    elif applied:
+        assert result is not None
+        lines.append(
+            f"  Freed:         {format_bytes(result.freed_bytes)} "
+            f"({result.deleted_blob_objects} blobs, {result.deleted_ac_objects} ac, "
+            f"{result.deleted_run_objects} run objs, {result.deleted_temp_objects} temps)"
+        )
+    else:
+        lines.append(
+            f"  Would free:    {format_bytes(plan.reclaim_bytes)} "
+            f"({len(plan.delete_blob_objects)} blobs, {len(plan.delete_ac_objects)} ac, "
+            f"{len(plan.delete_run_objects)} run objs, {len(plan.delete_temp_objects)} temps)"
+        )
+    rem_lbl = "Remaining:" if applied else "Would keep:"
+    lines.append(
+        f"  {rem_lbl:<14} {format_bytes(plan.remaining_bytes)} "
+        f"(weights/ and telemetry/ untouched)"
+    )
+    if plan.pinned_exceeds_max_size and plan.max_size_bytes is not None:
+        lines.append(
+            f"  Note:          remaining size exceeds {format_bytes(plan.max_size_bytes)} because "
+            f"recent (<{_format_duration_short(plan.grace_ms)}) in-flight objects are protected."
         )
     return "\n".join(lines) + "\n"

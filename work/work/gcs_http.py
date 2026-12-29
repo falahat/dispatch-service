@@ -13,23 +13,26 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Mapping
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, BinaryIO, TypeVar
+from typing import Any, BinaryIO, Self, TypeVar
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
-from .store import _hydrate_chunks_to_temp
+from .store import _hydrate_chunks_to_temp, _replace_path_retry, _unlink_force
 from .types import CasMissError, IntegrityError, validate_digest
 
 __all__ = [
     "GcsDirectBlobBackend",
+    "GcsHttpTransport",
     "backing_gcs_from_env",
 ]
 
@@ -74,6 +77,140 @@ _DIRECT_COMPOSE_MAX_PARTS = 16
 _DIRECT_UPLOAD_WORKERS = 16
 _DIRECT_UPLOAD_STREAM_CHUNK = 4 << 20
 _POOL_MAX_IDLE = 32
+_GCLOUD_TOKEN_TTL_S = 2700.0
+_GCLOUD_TOKEN_TIMEOUT_S = 30.0
+_MAX_404_BODY_BYTES = 4096
+_GCE_ENV_VARS = ("K_SERVICE", "CLOUD_RUN_JOB", "GCE_METADATA_HOST")
+_NO_SUCH_OBJECT_PREFIX_RE = re.compile(r"\Ano such object\s*:", re.IGNORECASE)
+_RESUMABLE_RANGE_RE = re.compile(r"\Abytes=0-(\d+)\Z")
+
+
+def _validate_bucket_and_object(bucket: str, object_path: str) -> tuple[str, str]:
+    """Validate GCS bucket and object path for HTTP JSON API calls."""
+    _validate_list_args(bucket, "")
+    if not isinstance(object_path, str):
+        raise ValueError(f"Invalid GCS object path: {object_path!r}")
+    clean = object_path.lstrip("/")
+    if (
+        not clean
+        or ".." in clean.split("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+    ):
+        raise ValueError(f"Invalid GCS URI parts: bucket={bucket!r}, object={object_path!r}")
+    return bucket, clean
+
+
+def _verify_http_404_object_miss(body: bytes, op_label: str) -> None:
+    """Allowlist genuine GCS object-not-found HTTP 404s; fail loud on bucket/endpoint/proxy 404s."""
+    msg = ""
+    if body:
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+            if isinstance(parsed, Mapping):
+                err = parsed.get("error")
+                if isinstance(err, Mapping) and isinstance(err.get("message"), str):
+                    msg = err["message"]
+                elif isinstance(err, str):
+                    msg = err
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            msg = body.decode("utf-8", errors="replace").strip()
+    if _NO_SUCH_OBJECT_PREFIX_RE.match(msg.strip()):
+        return
+    fallback = body.decode("utf-8", errors="replace").strip() if body else ""
+    detail = (msg.strip() or fallback)[:256] or "<empty 404 body>"
+    raise RuntimeError(f"GCS {op_label} failed (HTTP 404): {detail}")
+
+
+def _is_gce_or_cloudrun_env(env: Mapping[str, str] | None = None) -> bool:
+    eff = os.environ if env is None else env
+    return any(bool(eff.get(var, "").strip()) for var in _GCE_ENV_VARS)
+
+
+def _resolve_metadata_token_url(
+    metadata_token_url: str | None, env: Mapping[str, str]
+) -> str:
+    if metadata_token_url is not None:
+        return metadata_token_url
+    host = env.get("GCE_METADATA_HOST", "").strip()
+    if host:
+        base = (
+            host.rstrip("/")
+            if host.startswith(("http://", "https://"))
+            else f"http://{host.rstrip('/')}"
+        )
+        return f"{base}/computeMetadata/v1/instance/service-accounts/default/token"
+    return _DEFAULT_METADATA_TOKEN_URL
+
+
+class _GcloudCliTokenProvider:
+    """Thread-safe OAuth2 Bearer token cache backed by `gcloud auth print-access-token`."""
+
+    def __init__(
+        self,
+        *,
+        gcloud_prefix: Sequence[str] | None = None,
+        ttl_s: float = _GCLOUD_TOKEN_TTL_S,
+        timeout_s: float = _GCLOUD_TOKEN_TIMEOUT_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if isinstance(ttl_s, bool) or not math.isfinite(float(ttl_s)) or float(ttl_s) <= 0.0:
+            raise ValueError(f"ttl_s must be finite > 0, got {ttl_s!r}")
+        if (
+            isinstance(timeout_s, bool)
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0.0
+        ):
+            raise ValueError(f"timeout_s must be finite > 0, got {timeout_s!r}")
+        self._prefix: tuple[str, ...] | None = (
+            tuple(gcloud_prefix) if gcloud_prefix is not None else None
+        )
+        self._ttl_s = float(ttl_s)
+        self._timeout_s = float(timeout_s)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._token = ""
+        self._expires_at = 0.0
+
+    def _cmd_base(self) -> tuple[str, ...]:
+        if self._prefix is None:
+            self._prefix, _ = resolve_gcloud_command()
+        return self._prefix
+
+    def get_token(self, *, stale_token: str | None = None) -> str:
+        with self._lock:
+            now = self._clock()
+            if self._token and now < self._expires_at:
+                if stale_token is None or self._token != stale_token:
+                    return self._token
+            self._token = ""
+            self._expires_at = 0.0
+            cmd = [*self._cmd_base(), "auth", "print-access-token"]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self._timeout_s,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"gcloud auth print-access-token timed out after {self._timeout_s:.1f}s"
+                ) from exc
+            if proc.returncode != 0:
+                err = proc.stderr.strip() or proc.stdout.strip()
+                raise RuntimeError(
+                    f"gcloud auth print-access-token failed ({proc.returncode}): {err}. "
+                    "Run 'gcloud auth login' to authenticate."
+                )
+            tok = proc.stdout.strip()
+            if not tok or any(ord(ch) <= 32 or ord(ch) == 127 for ch in tok):
+                raise RuntimeError(
+                    "gcloud auth print-access-token returned an empty or malformed token"
+                )
+            self._token = tok
+            self._expires_at = self._clock() + self._ttl_s
+            return self._token
 
 
 def resolve_gcloud_command() -> tuple[tuple[str, ...], bool]:
@@ -582,6 +719,7 @@ class GcsDirectBlobBackend:
         self._pool = _HttpConnPool(
             api_base_url, timeout_s=timeout_s, idle_ttl_s=idle_ttl_s, clock=clock
         )
+        self._pool_finalizer = weakref.finalize(self, self._pool.close)
         self._retry_base_delay_s = max(0.0, float(retry_base_delay_s))
         self._upload_sem = threading.BoundedSemaphore(_DIRECT_UPLOAD_WORKERS)
         if token_provider is not None:
@@ -962,7 +1100,558 @@ class GcsDirectBlobBackend:
                     pass
 
     def close(self) -> None:
-        self._pool.close()
+        self._pool_finalizer()
+
+
+def _upload_resumable_http(
+    pool: _HttpConnPool,
+    get_token: Callable[[str | None], str],
+    retry_base_delay_s: float,
+    bucket: str,
+    object_name: str,
+    src: Path,
+    size: int,
+    *,
+    if_not_exists: bool,
+    extra_headers: Mapping[str, str] | None,
+) -> bool:
+    """Stream a large file via GCS JSON resumable upload (`uploadType=resumable`)."""
+    eff_chunk = _DIRECT_DOWNLOAD_CHUNK_BYTES
+    q_bkt, q_obj = urllib.parse.quote(bucket, safe=""), urllib.parse.quote(object_name, safe="")
+    query = f"uploadType=resumable&name={q_obj}"
+    if if_not_exists:
+        query += "&ifGenerationMatch=0"
+    init_path = f"{pool.base_path}/upload/storage/v1/b/{q_bkt}/o?{query}"
+    init_hdrs = dict(extra_headers or {})
+    init_hdrs.update(
+        {
+            "X-Upload-Content-Type": "application/octet-stream",
+            "X-Upload-Content-Length": str(size),
+            "Content-Length": "0",
+        }
+    )
+
+    def _handle_init(resp: http.client.HTTPResponse) -> tuple[bool, str | None]:
+        if resp.status == 412 and if_not_exists:
+            if not resp.will_close:
+                resp.read()
+                return True, None
+            return False, None
+        if resp.status not in (200, 201):
+            body = resp.read(256)
+            raise RuntimeError(
+                f"GCS resumable init {object_name} failed (HTTP {resp.status}): "
+                f"{body.decode('utf-8', errors='replace')}"
+            )
+        loc = resp.getheader("Location")
+        if not resp.will_close:
+            resp.read()
+        if not loc or not loc.strip():
+            raise IntegrityError(f"GCS resumable init for {object_name} missing Location header")
+        return not resp.will_close, loc.strip()
+
+    session_url = _http_request_with_retry(
+        pool,
+        get_token,
+        retry_base_delay_s,
+        f"resumable init {object_name}",
+        "POST",
+        init_path,
+        _handle_init,
+        body=b"",
+        extra_headers=init_hdrs,
+    )
+    if session_url is None:
+        return False
+
+    parsed_loc = urllib.parse.urlsplit(session_url)
+    if parsed_loc.scheme not in ("http", "https") or not parsed_loc.hostname:
+        raise IntegrityError(f"Invalid GCS resumable Location URL: {session_url!r}")
+    loc_port = (
+        parsed_loc.port
+        if parsed_loc.port is not None
+        else (443 if parsed_loc.scheme == "https" else 80)
+    )
+    session_path = (parsed_loc.path or "/") + (f"?{parsed_loc.query}" if parsed_loc.query else "")
+    same_origin = (parsed_loc.scheme, parsed_loc.hostname, loc_port) == (
+        pool.scheme,
+        pool.host,
+        pool.port,
+    )
+    if not same_origin and not (
+        parsed_loc.scheme == "https" and parsed_loc.hostname.endswith(".googleapis.com")
+    ):
+        raise IntegrityError(
+            f"Refusing GCS resumable Location redirect to untrusted host: {session_url!r}"
+        )
+    sess_pool = (
+        pool
+        if same_origin
+        else _HttpConnPool(
+            f"{parsed_loc.scheme}://{parsed_loc.hostname}:{loc_port}",
+            timeout_s=pool._timeout_s,
+            idle_ttl_s=pool._idle_ttl_s,
+            clock=pool._clock,
+        )
+    )
+
+    def _query_offset(min_offset: int, max_offset: int) -> tuple[str, int]:
+        def _handle_q(resp: http.client.HTTPResponse) -> tuple[bool, tuple[str, int]]:
+            if resp.status in (200, 201):
+                if not resp.will_close:
+                    resp.read()
+                if max_offset < size:
+                    raise IntegrityError(
+                        f"GCS resumable status query {object_name} returned premature "
+                        f"HTTP {resp.status} before final chunk "
+                        f"(max_offset={max_offset}, size={size})"
+                    )
+                return not resp.will_close, ("done", size)
+            if resp.status == 412 and if_not_exists:
+                if not resp.will_close:
+                    resp.read()
+                return not resp.will_close, ("exists", 0)
+            if resp.status == 308:
+                rng = resp.getheader("Range")
+                if not resp.will_close:
+                    resp.read()
+                if not rng:
+                    q_next = 0
+                else:
+                    m = _RESUMABLE_RANGE_RE.match(rng.strip())
+                    if m is None:
+                        raise IntegrityError(f"Malformed GCS resumable Range header: {rng!r}")
+                    q_next = int(m.group(1)) + 1
+                if q_next < min_offset or q_next > max_offset or q_next >= size:
+                    raise IntegrityError(
+                        f"GCS resumable status offset out of bounds: {q_next} "
+                        f"(expected in [{min_offset}, {min(max_offset, size - 1)}])"
+                    )
+                return not resp.will_close, ("resume", q_next)
+            body = resp.read(256)
+            raise RuntimeError(
+                f"GCS resumable status query {object_name} failed (HTTP {resp.status}): "
+                f"{body.decode('utf-8', errors='replace')}"
+            )
+
+        q_hdrs = dict(extra_headers or {})
+        q_hdrs.update({"Content-Length": "0", "Content-Range": f"bytes */{size}"})
+        return _http_request_with_retry(
+            sess_pool,
+            get_token,
+            retry_base_delay_s,
+            f"resumable status {object_name}",
+            "PUT",
+            session_path,
+            _handle_q,
+            body=b"",
+            extra_headers=q_hdrs,
+        )
+
+    try:
+        offset = 0
+        while offset < size:
+            end = min(size, offset + eff_chunk) - 1
+            length = end - offset + 1
+            cr_hdr = f"bytes {offset}-{end}/{size}"
+            chunk_hdrs = dict(extra_headers or {})
+            chunk_hdrs["Content-Range"] = cr_hdr
+            needs_query = False
+
+            def _put_once(fresh: bool, token: str) -> tuple[bool, tuple[str, int]]:
+                nonlocal needs_query
+                if needs_query:
+                    needs_query = False
+                    state, q_off = _query_offset(offset, end + 1)
+                    if state != "resume" or q_off > offset:
+                        return True, (state, q_off)
+                with src.open("rb") as fh:
+                    fh.seek(offset)
+                    conn, reused = sess_pool.acquire(fresh=fresh)
+                    reusable = False
+                    try:
+                        resp, send_aborted = _stream_request_http(
+                            conn,
+                            reused,
+                            "PUT",
+                            session_path,
+                            token,
+                            fh=fh,
+                            src_label=src,
+                            offset=offset,
+                            total_len=length,
+                            extra_headers=chunk_hdrs,
+                            allow_post_send_stale_retry=False,
+                        )
+                        if resp.status == 401:
+                            needs_query = True
+                            return False, ("resume", offset)
+                        if resp.status == 412 and if_not_exists:
+                            if not send_aborted and not resp.will_close:
+                                resp.read()
+                                reusable = True
+                            return True, ("exists", 0)
+                        if resp.status in _RETRY_STATUSES:
+                            body = resp.read(256)
+                            needs_query = True
+                            raise _RetryableHttpError(f"HTTP {resp.status}: {body!r}")
+                        if resp.status in (200, 201):
+                            if end + 1 < size:
+                                raise IntegrityError(
+                                    f"GCS resumable upload {object_name} returned premature "
+                                    f"HTTP {resp.status} at {cr_hdr}"
+                                )
+                            if send_aborted:
+                                needs_query = True
+                                raise _RetryableHttpError(
+                                    f"GCS resumable chunk returned HTTP {resp.status} after aborted send"
+                                )
+                            if not resp.will_close:
+                                resp.read()
+                                reusable = True
+                            return True, ("done", size)
+                        if resp.status == 308:
+                            rng = resp.getheader("Range")
+                            if not send_aborted and not resp.will_close:
+                                resp.read()
+                                reusable = True
+                            if not rng:
+                                acked_next = 0
+                            else:
+                                m = _RESUMABLE_RANGE_RE.match(rng.strip())
+                                if m is None:
+                                    raise IntegrityError(
+                                        f"Malformed GCS resumable Range header: {rng!r}"
+                                    )
+                                acked_next = int(m.group(1)) + 1
+                            if acked_next < offset or acked_next > end + 1 or acked_next >= size:
+                                raise IntegrityError(
+                                    f"GCS resumable Range out of bounds: {rng!r} "
+                                    f"(offset={offset}, end={end}, size={size})"
+                                )
+                            if acked_next == offset:
+                                needs_query = True
+                                raise _RetryableHttpError(
+                                    f"GCS resumable upload made zero progress at offset {offset}"
+                                )
+                            return True, ("resume", acked_next)
+                        body = resp.read(256)
+                        raise RuntimeError(
+                            f"GCS resumable upload {object_name} ({cr_hdr}) failed "
+                            f"(HTTP {resp.status}): {body.decode('utf-8', errors='replace')}"
+                        )
+                    except _TRANSIENT_IO_ERRORS:
+                        needs_query = True
+                        raise
+                    finally:
+                        sess_pool.release(conn, reusable=reusable)
+
+            state, next_off = _run_http_with_retry(
+                f"resumable upload {object_name} {cr_hdr}",
+                get_token,
+                retry_base_delay_s,
+                _put_once,
+            )
+            if state == "done":
+                return True
+            if state == "exists":
+                return False
+            offset = next_off
+        raise IntegrityError(
+            f"GCS resumable upload {object_name} reached EOF without HTTP 200/201 confirmation"
+        )
+    finally:
+        if not same_origin:
+            sess_pool.close()
+
+
+class GcsHttpTransport:
+    """Zero-dependency direct stdlib HTTPS `GcsTransport` with keep-alive connection pooling."""
+
+    def __init__(
+        self,
+        *,
+        project: str | None = None,
+        api_base_url: str = _DEFAULT_API_BASE_URL,
+        metadata_token_url: str | None = None,
+        token_provider: Callable[[str | None], str] | None = None,
+        gcloud_prefix: Sequence[str] | None = None,
+        retry_base_delay_s: float = _RETRY_BASE_DELAY_S,
+        timeout_s: float = _IO_TIMEOUT_S,
+        idle_ttl_s: float = _DEFAULT_IDLE_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self._project: str | None = (
+            _validate_gcp_ident("project", project) if project is not None else None
+        )
+        self._base_headers: dict[str, str] = (
+            {"X-Goog-User-Project": self._project} if self._project is not None else {}
+        )
+        self._pool = _HttpConnPool(
+            api_base_url, timeout_s=timeout_s, idle_ttl_s=idle_ttl_s, clock=clock
+        )
+        self._pool_finalizer = weakref.finalize(self, self._pool.close)
+        self._retry_base_delay_s = max(0.0, float(retry_base_delay_s))
+        eff_env: Mapping[str, str] = os.environ if env is None else env
+        if token_provider is not None:
+            self._get_token: Callable[[str | None], str] = token_provider
+        elif gcloud_prefix is not None:
+            cli_prov = _GcloudCliTokenProvider(gcloud_prefix=gcloud_prefix, clock=clock)
+            self._get_token = lambda stale: cli_prov.get_token(stale_token=stale)
+        elif metadata_token_url is not None or _is_gce_or_cloudrun_env(eff_env):
+            meta_prov = _MetadataTokenProvider(
+                _resolve_metadata_token_url(metadata_token_url, eff_env),
+                clock=clock,
+                retry_base_delay_s=self._retry_base_delay_s,
+            )
+            self._get_token = lambda stale: meta_prov.get_token(stale_token=stale)
+        else:
+            cli_prov = _GcloudCliTokenProvider(clock=clock)
+            self._get_token = lambda stale: cli_prov.get_token(stale_token=stale)
+
+    @property
+    def project(self) -> str | None:
+        return self._project
+
+    def _api_path(self, suffix: str) -> str:
+        return f"{self._pool.base_path}{suffix}"
+
+    def _get(
+        self,
+        op_label: str,
+        path: str,
+        on_response: Callable[[http.client.HTTPResponse], tuple[bool, _T]],
+    ) -> _T:
+        return _http_request_with_retry(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            op_label,
+            "GET",
+            path,
+            on_response,
+            extra_headers=self._base_headers or None,
+        )
+
+    def exists(self, bucket: str, object_path: str) -> bool:
+        bkt, obj = _validate_bucket_and_object(bucket, object_path)
+        q_bkt, q_obj = urllib.parse.quote(bkt, safe=""), urllib.parse.quote(obj, safe="")
+        path = self._api_path(f"/storage/v1/b/{q_bkt}/o/{q_obj}?fields=size")
+
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bool]:
+            if resp.status == 404:
+                body = resp.read(_MAX_404_BODY_BYTES + 1)
+                _verify_http_404_object_miss(body, f"exists gs://{bkt}/{obj}")
+                return (not resp.will_close and len(body) <= _MAX_404_BODY_BYTES), False
+            if resp.status != 200:
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS exists gs://{bkt}/{obj} failed (HTTP {resp.status}): "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            resp.read()
+            return not resp.will_close, True
+
+        return self._get(f"exists gs://{bkt}/{obj}", path, _handle)
+
+    def read_bytes(self, bucket: str, object_path: str) -> bytes | None:
+        bkt, obj = _validate_bucket_and_object(bucket, object_path)
+        q_bkt, q_obj = urllib.parse.quote(bkt, safe=""), urllib.parse.quote(obj, safe="")
+        path = self._api_path(f"/storage/v1/b/{q_bkt}/o/{q_obj}?alt=media")
+
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bytes | None]:
+            if resp.status == 404:
+                body = resp.read(_MAX_404_BODY_BYTES + 1)
+                _verify_http_404_object_miss(body, f"GET gs://{bkt}/{obj}")
+                return (not resp.will_close and len(body) <= _MAX_404_BODY_BYTES), None
+            if resp.status != 200:
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS GET gs://{bkt}/{obj} failed (HTTP {resp.status}): "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            cl_val = _parse_content_length(resp.getheader("Content-Length"), f"gs://{bkt}/{obj}")
+            data = resp.read(cl_val + 1) if cl_val is not None else resp.read()
+            if cl_val is not None:
+                if len(data) > cl_val:
+                    raise IntegrityError(
+                        f"Oversize GCS GET for gs://{bkt}/{obj}: "
+                        f"expected {cl_val} bytes, received > {cl_val}"
+                    )
+                if len(data) < cl_val:
+                    raise _RetryableHttpError(
+                        f"Truncated GCS GET for gs://{bkt}/{obj}: "
+                        f"expected {cl_val} bytes, got {len(data)}"
+                    )
+            return not resp.will_close, bytes(data)
+
+        return self._get(f"GET gs://{bkt}/{obj}", path, _handle)
+
+    def write_bytes(
+        self, bucket: str, object_path: str, data: bytes, *, if_not_exists: bool = False
+    ) -> bool:
+        bkt, obj = _validate_bucket_and_object(bucket, object_path)
+        return _upload_media_http(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            bkt,
+            obj,
+            data=bytes(data),
+            if_not_exists=if_not_exists,
+            extra_headers=self._base_headers or None,
+        )
+
+    def upload_file(
+        self, src: Path, bucket: str, object_path: str, *, if_not_exists: bool = False
+    ) -> bool:
+        bkt, obj = _validate_bucket_and_object(bucket, object_path)
+        src_p = Path(src)
+        st = src_p.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"upload_file requires a regular file: {src_p}")
+        size = st.st_size
+        if size >= _DIRECT_DOWNLOAD_CHUNK_BYTES:
+            return _upload_resumable_http(
+                self._pool,
+                self._get_token,
+                self._retry_base_delay_s,
+                bkt,
+                obj,
+                src_p,
+                size,
+                if_not_exists=if_not_exists,
+                extra_headers=self._base_headers or None,
+            )
+        return _upload_media_http(
+            self._pool,
+            self._get_token,
+            self._retry_base_delay_s,
+            bkt,
+            obj,
+            src=src_p,
+            offset=0,
+            length=size,
+            if_not_exists=if_not_exists,
+            extra_headers=self._base_headers or None,
+        )
+
+    def download_file(self, bucket: str, object_path: str, dest: Path) -> None:
+        bkt, obj = _validate_bucket_and_object(bucket, object_path)
+        q_bkt, q_obj = urllib.parse.quote(bkt, safe=""), urllib.parse.quote(obj, safe="")
+        path = self._api_path(f"/storage/v1/b/{q_bkt}/o/{q_obj}?alt=media")
+        dest_p = Path(dest)
+        dest_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest_p.with_name(f".{dest_p.name}.http.{os.getpid()}.{uuid.uuid4().hex}")
+
+        def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bool]:
+            if resp.status == 404:
+                body = resp.read(_MAX_404_BODY_BYTES + 1)
+                _verify_http_404_object_miss(body, f"download gs://{bkt}/{obj}")
+                return (not resp.will_close and len(body) <= _MAX_404_BODY_BYTES), False
+            if resp.status != 200:
+                body = resp.read(256)
+                raise RuntimeError(
+                    f"GCS download gs://{bkt}/{obj} failed (HTTP {resp.status}): "
+                    f"{body.decode('utf-8', errors='replace')}"
+                )
+            cl_val = _parse_content_length(resp.getheader("Content-Length"), f"gs://{bkt}/{obj}")
+            got = 0
+            with tmp.open("wb") as wfh:
+                while True:
+                    chunk = resp.read(_DIRECT_UPLOAD_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    if cl_val is not None and got > cl_val:
+                        raise IntegrityError(
+                            f"Oversize GCS download for gs://{bkt}/{obj}: "
+                            f"expected {cl_val} bytes, received > {cl_val}"
+                        )
+                    wfh.write(chunk)
+            if cl_val is not None and got < cl_val:
+                raise _RetryableHttpError(
+                    f"Truncated GCS download for gs://{bkt}/{obj}: "
+                    f"expected {cl_val} bytes, got {got}"
+                )
+            return not resp.will_close, True
+
+        try:
+            found = self._get(f"download gs://{bkt}/{obj}", path, _handle)
+            if not found:
+                raise CasMissError(f"gs://{bkt}/{obj}")
+            _replace_path_retry(tmp, dest_p)
+        except BaseException:
+            _unlink_force(tmp)
+            raise
+
+    def list_objects(self, bucket: str, prefix: str) -> list[str]:
+        norm = _validate_list_args(bucket, prefix)
+        q_bkt = urllib.parse.quote(bucket, safe="")
+        out: list[str] = []
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        while True:
+            params: list[tuple[str, str]] = [("fields", "items(name),nextPageToken")]
+            if norm:
+                params.append(("prefix", norm))
+            if page_token is not None:
+                params.append(("pageToken", page_token))
+            path = self._api_path(f"/storage/v1/b/{q_bkt}/o?{urllib.parse.urlencode(params)}")
+
+            def _handle(resp: http.client.HTTPResponse) -> tuple[bool, Mapping[str, Any]]:
+                if resp.status != 200:
+                    body = resp.read(256)
+                    raise RuntimeError(
+                        f"GCS list gs://{bucket}/{norm} failed (HTTP {resp.status}): "
+                        f"{body.decode('utf-8', errors='replace')}"
+                    )
+                body = resp.read()
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise IntegrityError(
+                        f"Malformed GCS list JSON for gs://{bucket}/{norm}: {exc}"
+                    ) from exc
+                if not isinstance(parsed, Mapping):
+                    raise IntegrityError(f"Expected JSON object from GCS list gs://{bucket}/{norm}")
+                return not resp.will_close, parsed
+
+            payload = self._get(f"list gs://{bucket}/{norm}", path, _handle)
+            items = payload.get("items")
+            if items is not None:
+                if not isinstance(items, list):
+                    raise IntegrityError(
+                        f"Malformed GCS list 'items' for gs://{bucket}/{norm}: {type(items).__name__}"
+                    )
+                for entry in items:
+                    if not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str):
+                        raise IntegrityError(
+                            f"Malformed GCS list item for gs://{bucket}/{norm}: {entry!r}"
+                        )
+                    name = entry["name"]
+                    if name.startswith(norm):
+                        out.append(name)
+            raw_next = payload.get("nextPageToken")
+            if raw_next is None or raw_next == "":
+                break
+            if not isinstance(raw_next, str) or raw_next in seen_tokens:
+                raise IntegrityError(
+                    f"Invalid or cyclic GCS list nextPageToken for gs://{bucket}/{norm}: {raw_next!r}"
+                )
+            seen_tokens.add(raw_next)
+            page_token = raw_next
+        return sorted(set(out))
+
+    def close(self) -> None:
+        self._pool_finalizer()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def backing_gcs_from_env(

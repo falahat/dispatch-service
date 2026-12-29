@@ -2175,8 +2175,25 @@ def test_round4_bug3_gcs_client_threads_target_project(monkeypatch: pytest.Monke
     monkeypatch.setattr(importlib, "import_module", _fake_import)
     bw = _make_target("cloudrun-blackwell")
     platform = PlatformConfig("demo", "pose", envs={"pose": EnvSpec("pose", "img", "cu130")})
-    ex = CloudRunPushExecutor(bw, platform, budget_usd=Decimal("1.00"))
-    assert ex.cas_client.project == bw.project
+
+    # 1. Default env (no GOOGLE_APPLICATION_CREDENTIALS) selects GcsHttpTransport with project.
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    ex_http = CloudRunPushExecutor(bw, platform, budget_usd=Decimal("1.00"))
+    try:
+        assert ex_http.cas_client.project == bw.project
+        from work.gcs_http import GcsHttpTransport
+
+        assert isinstance(ex_http.cas_client.transport, GcsHttpTransport)
+        assert ex_http.cas_client.transport.project == bw.project
+        assert ex_http.cas_client.transport._base_headers == {"X-Goog-User-Project": bw.project}
+    finally:
+        if isinstance(ex_http.cas_client.transport, GcsHttpTransport):
+            ex_http.cas_client.transport.close()
+
+    # 2. Explicit GOOGLE_APPLICATION_CREDENTIALS selects GoogleCloudStorageTransport with project.
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/fake-sa.json")
+    ex_sdk = CloudRunPushExecutor(bw, platform, budget_usd=Decimal("1.00"))
+    assert ex_sdk.cas_client.project == bw.project
     assert seen_projects == [bw.project]
 
 
@@ -2674,7 +2691,8 @@ def test_round6_bug2_gcloud_cli_transport_threads_project(
         with pytest.raises(ValueError, match="Invalid Cloud Run target project"):
             GcloudCliTransport(gcloud_prefix=("gcloud",), uses_wsl=False, project=bad_proj)
 
-    # default_gcs_transport(project=...) preserves project on ImportError fallback to CLI!
+    # default_gcs_transport(project=...) defaults to zero-dep GcsHttpTransport and fails loud on
+    # explicit GOOGLE_APPLICATION_CREDENTIALS when google-cloud-storage is absent (no CLI fallback).
     real_import = importlib.import_module
 
     def _no_gcs_sdk(name: str, package: str | None = None) -> Any:
@@ -2683,9 +2701,21 @@ def test_round6_bug2_gcloud_cli_transport_threads_project(
         return real_import(name, package)
 
     monkeypatch.setattr(importlib, "import_module", _no_gcs_sdk)
-    fallback = default_gcs_transport(project="my-proj-1")
-    assert isinstance(fallback, GcloudCliTransport)
-    assert fallback._project == "my-proj-1"
+    from work.gcs_http import GcsHttpTransport
+
+    default_tr = default_gcs_transport(project="my-proj-1", env={})
+    try:
+        assert isinstance(default_tr, GcsHttpTransport)
+        assert default_tr.project == "my-proj-1"
+    finally:
+        if isinstance(default_tr, GcsHttpTransport):
+            default_tr.close()
+
+    with pytest.raises(ImportError, match="no google-cloud-storage"):
+        default_gcs_transport(
+            project="my-proj-1",
+            env={"GOOGLE_APPLICATION_CREDENTIALS": "/tmp/service-account.json"},
+        )
 
 
 def test_round6_bug3_multi_env_local_clean_and_workflow_plan_clean(

@@ -91,6 +91,7 @@ from .gcs import (
 )
 from .gcs_http import (
     GcsDirectBlobBackend,
+    GcsHttpTransport,
     backing_gcs_from_env,
 )
 from .graph_plan import (
@@ -219,7 +220,7 @@ __all__ = [
     "DryRunPlanExecutor", "EnvLock", "EnvLockEntry", "EnvSpec", "ExecSpecConfig",
     "ExecutionStatus",
     "Executor", "File", "GcloudCliTransport", "GcloudRunDeployTransport",
-    "GcloudRunJobTransport", "GcsCasClient", "GcsDirectBlobBackend",
+    "GcloudRunJobTransport", "GcsCasClient", "GcsDirectBlobBackend", "GcsHttpTransport",
     "GcsTransport", "GoogleCloudStorageTransport", "InputTransferSource", "IntegrityError",
     "LinkProfile",
     "LocalInProcExecutor", "LocalStore", "Model", "ModelLockEntry", "ModelRef",

@@ -17,6 +17,9 @@ from typing import Any, Protocol
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
 from .gcs_http import (
+    GcsHttpTransport as GcsHttpTransport,
+)
+from .gcs_http import (
     _validate_list_args as _validate_list_args,
 )
 from .gcs_http import (
@@ -312,12 +315,14 @@ class GcloudCliTransport:
         return sorted(set(out))
 
 
-def default_gcs_transport(*, project: str | None = None) -> GcsTransport:
-    """Prefer native `google-cloud-storage` when installed; fall back cleanly to `gcloud` CLI."""
-    try:
+def default_gcs_transport(
+    *, project: str | None = None, env: Mapping[str, str] | None = None
+) -> GcsTransport:
+    """Return canonical direct HTTPS GCS transport, honoring explicit ADC env without fallbacks."""
+    eff_env: Mapping[str, str] = os.environ if env is None else env
+    if eff_env.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip():
         return GoogleCloudStorageTransport(project=project)
-    except ImportError:
-        return GcloudCliTransport(project=project)
+    return GcsHttpTransport(project=project, env=eff_env)
 
 
 class GcsCasClient:

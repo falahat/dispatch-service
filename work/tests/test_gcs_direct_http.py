@@ -22,7 +22,9 @@ import pytest
 from work import (
     ActionRecord,
     CasMissError,
+    GcsCasClient,
     GcsDirectBlobBackend,
+    GcsHttpTransport,
     IntegrityError,
     LocalStore,
     Provenance,
@@ -33,7 +35,7 @@ from work import (
     run_parallel,
 )
 from work import gcs_http as gcs_http_mod
-from work.gcs_http import _MetadataTokenProvider
+from work.gcs_http import _GcloudCliTokenProvider, _MetadataTokenProvider
 from work.hashing import sha256_bytes, sha256_file
 
 
@@ -68,8 +70,26 @@ class _MockGcsServer:
         self.range_requests = 0
         self.whole_get_requests = 0
         self.upload_requests = 0
+        self.list_requests = 0
         self.compose_requests = 0
         self.delete_requests = 0
+        self.resumable_init_requests = 0
+        self.resumable_put_requests = 0
+        self.resumable_sessions: dict[str, dict[str, Any]] = {}
+        self.seen_user_projects: list[str | None] = []
+        self.list_page_size: int | None = None
+        self.raw_404_body_override: bytes | None = None
+        self.fail_resumable_put_once: int = 0
+        self.drop_resumable_put_once: int = 0
+        self.drop_resumable_put_after_commit: bool = False
+        self.resumable_308_missing_range: bool = False
+        self.resumable_308_on_final_chunk: bool = False
+        self.resumable_zero_progress_308_count: int = 0
+        self.resumable_rewind_range: bool = False
+        self.resumable_premature_200_on_chunk0: bool = False
+        self.resumable_query_premature_200: bool = False
+        self.resumable_query_overshoot_range: bool = False
+        self.resumable_location_override: str | None = None
         self.unique_client_ports: set[int] = set()
         self.active_sockets: list[socket.socket] = []
         # Optional fault injection hooks:
@@ -132,6 +152,7 @@ class _MockGcsServer:
                 auth = self.headers.get("Authorization", "")
                 with parent.lock:
                     parent.unique_client_ports.add(self.client_address[1])
+                    parent.seen_user_projects.append(self.headers.get("X-Goog-User-Project"))
                     if parent.reject_all_auth:
                         self._send(401, b'{"error":"always unauthorized"}', close_conn=True)
                         return False
@@ -180,8 +201,45 @@ class _MockGcsServer:
                 if not self._check_auth():
                     return
 
+                list_path = f"/storage/v1/b/{parent.bucket}/o"
+                if parsed.path == list_path:
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    pfx = qs.get("prefix", [""])[0]
+                    tok = qs.get("pageToken", [None])[0]
+                    with parent.lock:
+                        parent.list_requests += 1
+                        matched = sorted(k for k in parent.objects if k.startswith(pfx))
+                        page_sz = parent.list_page_size
+                    start_idx = int(tok) if tok is not None else 0
+                    if page_sz is not None and page_sz > 0:
+                        page = matched[start_idx : start_idx + page_sz]
+                        next_tok = (
+                            str(start_idx + page_sz)
+                            if start_idx + page_sz < len(matched)
+                            else None
+                        )
+                    else:
+                        page = matched[start_idx:]
+                        next_tok = None
+                    payload_d: dict[str, Any] = {"items": [{"name": n} for n in page]}
+                    if next_tok is not None:
+                        payload_d["nextPageToken"] = next_tok
+                    self._send(200, json.dumps(payload_d).encode("utf-8"))
+                    return
+
                 prefix = f"/storage/v1/b/{parent.bucket}/o/"
                 if not parsed.path.startswith(prefix):
+                    if parsed.path.startswith("/storage/v1/b/"):
+                        bkt_err = json.dumps(
+                            {
+                                "error": {
+                                    "code": 404,
+                                    "message": "The specified bucket does not exist.",
+                                }
+                            }
+                        ).encode("utf-8")
+                        self._send(404, bkt_err)
+                        return
                     self._send(404, b'{"error":"not found"}')
                     return
                 obj = urllib.parse.unquote(parsed.path[len(prefix) :])
@@ -193,11 +251,29 @@ class _MockGcsServer:
                         self._send(503, b'{"error":"transient"}')
                         return
                     data = parent.objects.get(obj)
+                    raw_404 = parent.raw_404_body_override
 
                 if data is None:
                     with parent.lock:
                         parent.not_found_requests += 1
-                    self._send(404, b'{"error":"not found"}')
+                    if raw_404 is not None:
+                        self._send(404, raw_404)
+                    elif qs.get("alt") == ["media"]:
+                        self._send(
+                            404,
+                            f"No such object: {parent.bucket}/{obj}".encode("utf-8"),
+                            content_type="text/html; charset=UTF-8",
+                        )
+                    else:
+                        err_b = json.dumps(
+                            {
+                                "error": {
+                                    "code": 404,
+                                    "message": f"No such object: {parent.bucket}/{obj}",
+                                }
+                            }
+                        ).encode("utf-8")
+                        self._send(404, err_b)
                     return
 
                 if qs.get("alt") != ["media"]:
@@ -306,6 +382,28 @@ class _MockGcsServer:
                     return
 
                 if parsed.path == f"/upload/storage/v1/b/{parent.bucket}/o":
+                    if qs.get("uploadType") == ["resumable"]:
+                        obj = urllib.parse.unquote(qs["name"][0])
+                        if_not_exists = qs.get("ifGenerationMatch") == ["0"]
+                        total_len = int(self.headers.get("X-Upload-Content-Length", "0"))
+                        with parent.lock:
+                            parent.resumable_init_requests += 1
+                            if if_not_exists and obj in parent.objects:
+                                self._send(412, b'{"error":"precondition failed"}')
+                                return
+                            sid = f"sess-{parent.resumable_init_requests}"
+                            parent.resumable_sessions[sid] = {
+                                "obj": obj,
+                                "total": total_len,
+                                "if_not_exists": if_not_exists,
+                                "buf": bytearray(),
+                            }
+                            loc = (
+                                parent.resumable_location_override
+                                or f"{parent.base_url}/upload/resumable/{sid}"
+                            )
+                        self._send(200, b"", extra_headers={"Location": loc})
+                        return
                     assert qs.get("uploadType") == ["media"]
                     obj = urllib.parse.unquote(qs["name"][0])
                     if_not_exists = qs.get("ifGenerationMatch") == ["0"]
@@ -363,6 +461,101 @@ class _MockGcsServer:
                     return
 
                 self._send(404, b'{"error":"unknown POST endpoint"}')
+
+            def do_PUT(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if not self._check_auth():
+                    return
+                prefix = "/upload/resumable/"
+                if not parsed.path.startswith(prefix):
+                    self._send(404, b'{"error":"unknown PUT endpoint"}')
+                    return
+                sid = parsed.path[len(prefix) :]
+                clen = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(clen) if clen > 0 else b""
+                if len(body) < clen:
+                    self.close_connection = True
+                    return
+                cr = self.headers.get("Content-Range", "").strip()
+                with parent.lock:
+                    sess = parent.resumable_sessions.get(sid)
+                    if sess is None:
+                        self._send(404, b'{"error":"unknown session"}')
+                        return
+                    parent.resumable_put_requests += 1
+                    total = int(sess["total"])
+                    buf: bytearray = sess["buf"]
+                    if cr == f"bytes */{total}":
+                        if parent.resumable_query_premature_200:
+                            self._send(200, b'{"status":"premature"}')
+                            return
+                        if parent.resumable_query_overshoot_range:
+                            over_end = min(total - 2, len(buf) + 20 * 1024)
+                            self._send(308, b"", extra_headers={"Range": f"bytes=0-{over_end}"})
+                            return
+                        if len(buf) == total:
+                            self._send(200, b'{"status":"done"}')
+                            return
+                        hdrs: dict[str, str] = {}
+                        if len(buf) > 0:
+                            hdrs["Range"] = f"bytes=0-{len(buf) - 1}"
+                        self._send(308, b"", extra_headers=hdrs)
+                        return
+                    assert cr.startswith("bytes ")
+                    span, tot_s = cr[6:].split("/", 1)
+                    assert int(tot_s) == total
+                    s_start, s_end = span.split("-", 1)
+                    start, end = int(s_start), int(s_end)
+                    assert len(body) == end - start + 1
+                    if parent.resumable_premature_200_on_chunk0 and start == 0 and end + 1 < total:
+                        self._send(200, b'{"status":"premature"}')
+                        return
+                    if parent.drop_resumable_put_once > 0:
+                        parent.drop_resumable_put_once -= 1
+                        if parent.drop_resumable_put_after_commit and start == len(buf):
+                            buf.extend(body)
+                        self.close_connection = True
+                        return
+                    if parent.fail_resumable_put_once > 0:
+                        parent.fail_resumable_put_once -= 1
+                        self._send(503, b'{"error":"transient resumable put"}')
+                        return
+                    if parent.resumable_308_missing_range:
+                        self._send(308, b"")
+                        return
+                    if parent.resumable_rewind_range and start > 0:
+                        rewind_end = max(0, start - 2)
+                        self._send(308, b"", extra_headers={"Range": f"bytes=0-{rewind_end}"})
+                        return
+                    if parent.resumable_zero_progress_308_count > 0:
+                        parent.resumable_zero_progress_308_count -= 1
+                        if start == 0:
+                            self._send(308, b"")
+                        else:
+                            self._send(308, b"", extra_headers={"Range": f"bytes=0-{start - 1}"})
+                        return
+                    if start == len(buf):
+                        buf.extend(body)
+                    elif start < len(buf):
+                        overlap_end = min(end + 1, len(buf))
+                        assert body[: overlap_end - start] == bytes(buf[start:overlap_end])
+                        if end + 1 > len(buf):
+                            buf.extend(body[overlap_end - start :])
+                    else:
+                        self._send(400, b'{"error":"gap in resumable upload"}')
+                        return
+                    if len(buf) < total:
+                        self._send(308, b"", extra_headers={"Range": f"bytes=0-{len(buf) - 1}"})
+                        return
+                    if parent.resumable_308_on_final_chunk:
+                        self._send(308, b"", extra_headers={"Range": f"bytes=0-{total - 1}"})
+                        return
+                    obj = str(sess["obj"])
+                    if sess["if_not_exists"] and obj in parent.objects:
+                        self._send(412, b'{"error":"precondition failed"}')
+                        return
+                    parent.objects[obj] = bytes(buf)
+                self._send(200, json.dumps({"name": obj, "size": str(total)}).encode("utf-8"))
 
             def do_DELETE(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
@@ -1214,3 +1407,285 @@ def test_exec_spec_lru_eviction_zero_fuse_access_and_cli_env_wiring(
         finally:
             st_err.close()
         assert not (backing_dir / "ac" / "clean" / f"{ak_abort[7:]}.json").exists()
+
+
+def test_gcs_http_transport_crud_list_404_allowlist_and_token_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as sp
+
+    # Use a bucket name containing "bucket" to verify allowlist does not false-positive on it!
+    with _MockGcsServer("http-transport-bucket") as srv:
+        srv.list_page_size = 2
+        with GcsHttpTransport(
+            project="demo-proj-1",
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+            env={},
+        ) as tr:
+            assert tr.project == "demo-proj-1"
+            assert tr.exists("http-transport-bucket", "staging/cas/missing.bin") is False
+            assert tr.read_bytes("http-transport-bucket", "staging/cas/missing.bin") is None
+            with pytest.raises(CasMissError):
+                tr.download_file(
+                    "http-transport-bucket", "staging/cas/missing.bin", tmp_path / "nope.bin"
+                )
+            # Keep-alive connection was reused across 404 object misses!
+            assert len(srv.unique_client_ports) == 1
+
+            # CRUD + write-once 412 + X-Goog-User-Project header threaded on every call.
+            assert tr.write_bytes(
+                "http-transport-bucket", "staging/cas/a.bin", b"alpha", if_not_exists=True
+            ) is True
+            assert tr.write_bytes(
+                "http-transport-bucket", "staging/cas/a.bin", b"beta", if_not_exists=True
+            ) is False
+            assert tr.exists("http-transport-bucket", "staging/cas/a.bin") is True
+            assert tr.read_bytes("http-transport-bucket", "staging/cas/a.bin") == b"alpha"
+
+            small_src = tmp_path / "small.bin"
+            small_src.write_bytes(b"small-file-payload")
+            assert tr.upload_file(
+                small_src, "http-transport-bucket", "staging/cas/b.bin", if_not_exists=True
+            ) is True
+            assert tr.upload_file(
+                small_src, "http-transport-bucket", "staging/cas/b.bin", if_not_exists=True
+            ) is False
+            dl_dest = tmp_path / "dl" / "b.bin"
+            tr.download_file("http-transport-bucket", "staging/cas/b.bin", dl_dest)
+            assert dl_dest.read_bytes() == b"small-file-payload"
+
+            # Non-regular path (directory) rejected by upload_file!
+            with pytest.raises(ValueError, match="regular file"):
+                tr.upload_file(tmp_path, "http-transport-bucket", "staging/cas/dir.bin")
+
+            # Paginated list_objects across >1 page!
+            for idx in range(5):
+                tr.write_bytes(
+                    "http-transport-bucket", f"staging/cas/list/k{idx}.json", f"{idx}".encode()
+                )
+            listed = tr.list_objects("http-transport-bucket", "staging/cas/list/")
+            assert listed == [f"staging/cas/list/k{idx}.json" for idx in range(5)]
+            assert srv.list_requests == 3
+            assert all(p == "demo-proj-1" for p in srv.seen_user_projects)
+
+            # 404 allowlist: bucket 404, proxy HTML 404, plain JSON 404, and empty 404 MUST fail!
+            with pytest.raises(RuntimeError, match="specified bucket does not exist"):
+                tr.exists("wrong-bucket", "staging/cas/missing.bin")
+            with pytest.raises(RuntimeError, match="specified bucket does not exist"):
+                tr.read_bytes("wrong-bucket", "staging/cas/missing.bin")
+            with pytest.raises(RuntimeError, match="specified bucket does not exist"):
+                tr.download_file("wrong-bucket", "staging/cas/missing.bin", tmp_path / "w.bin")
+
+            for bad_404 in (
+                b"<html><body>404 Not Found</body></html>",
+                b'{"error":"not found"}',
+                b"",
+            ):
+                srv.raw_404_body_override = bad_404
+                with pytest.raises(RuntimeError, match="HTTP 404"):
+                    tr.exists("http-transport-bucket", "staging/cas/proxy404.bin")
+                with pytest.raises(RuntimeError, match="HTTP 404"):
+                    tr.read_bytes("http-transport-bucket", "staging/cas/proxy404.bin")
+            srv.raw_404_body_override = None
+
+        # GCE_METADATA_HOST activates metadata token provider even without CLOUD_RUN_JOB!
+        host_port = urllib.parse.urlsplit(srv.base_url).netloc
+        with GcsHttpTransport(
+            api_base_url=srv.base_url,
+            retry_base_delay_s=0.002,
+            env={"GCE_METADATA_HOST": host_port},
+        ) as tr_meta:
+            assert tr_meta.exists("http-transport-bucket", "staging/cas/a.bin") is True
+
+    # _GcloudCliTokenProvider: TTL caching, 401 eviction on failed refresh, and bad bounds!
+    for bad_val in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="ttl_s"):
+            _GcloudCliTokenProvider(gcloud_prefix=("gcloud",), ttl_s=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="timeout_s"):
+            _GcloudCliTokenProvider(gcloud_prefix=("gcloud",), timeout_s=bad_val)  # type: ignore[arg-type]
+
+    now = [100.0]
+    calls = [0]
+    fail_next = [False]
+
+    def _fake_gcloud(cmd: list[str], **_kw: Any) -> sp.CompletedProcess[str]:
+        calls[0] += 1
+        if fail_next[0]:
+            return sp.CompletedProcess(cmd, 1, "", "reauth required")
+        return sp.CompletedProcess(cmd, 0, f"cli-tok-{calls[0]}\n", "")
+
+    monkeypatch.setattr(sp, "run", _fake_gcloud)
+    prov = _GcloudCliTokenProvider(
+        gcloud_prefix=("gcloud",), ttl_s=60.0, timeout_s=5.0, clock=lambda: now[0]
+    )
+    assert prov.get_token() == "cli-tok-1"
+    assert prov.get_token() == "cli-tok-1"
+    assert calls[0] == 1
+    # Failed refresh on stale_token MUST evict the rejected token so later callers do NOT reuse it!
+    fail_next[0] = True
+    with pytest.raises(RuntimeError, match="reauth required"):
+        prov.get_token(stale_token="cli-tok-1")
+    fail_next[0] = False
+    assert prov.get_token() == "cli-tok-3"
+    assert calls[0] == 3
+
+
+def test_gcs_http_transport_resumable_upload_protocol_and_fault_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk_sz = 16 * 1024
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_DOWNLOAD_CHUNK_BYTES", chunk_sz)
+    monkeypatch.setattr(gcs_http_mod, "_DIRECT_UPLOAD_STREAM_CHUNK", 4 * 1024)
+
+    with _MockGcsServer("demo-bucket") as srv:
+        payload = _pattern_bytes(chunk_sz * 3 + 777, seed=42)
+        src = tmp_path / "big.bin"
+        src.write_bytes(payload)
+
+        with GcsHttpTransport(
+            api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url,
+            retry_base_delay_s=0.002,
+        ) as tr:
+            # 1. Multi-chunk resumable upload with transient 503 + post-send disconnect recovery!
+            srv.fail_resumable_put_once = 1
+            srv.drop_resumable_put_once = 1
+            srv.drop_resumable_put_after_commit = True
+            assert tr.upload_file(src, "demo-bucket", "staging/cas/res1.bin", if_not_exists=True) is True
+            assert srv.objects["staging/cas/res1.bin"] == payload
+
+            # 2. Write-once 412 on init -> returns False with 0 PUTs!
+            puts_before = srv.resumable_put_requests
+            assert tr.upload_file(src, "demo-bucket", "staging/cas/res1.bin", if_not_exists=True) is False
+            assert srv.resumable_put_requests == puts_before
+
+            # 3. Post-send disconnect where chunk was NOT committed -> _query_offset retries chunk!
+            srv.drop_resumable_put_once = 1
+            srv.drop_resumable_put_after_commit = False
+            assert tr.upload_file(src, "demo-bucket", "staging/cas/res2.bin", if_not_exists=True) is True
+            assert srv.objects["staging/cas/res2.bin"] == payload
+
+            # 4. Zero-progress 308 (acked_next == offset) -> bounded retry recovers cleanly!
+            srv.resumable_zero_progress_308_count = 2
+            assert tr.upload_file(src, "demo-bucket", "staging/cas/res3.bin", if_not_exists=True) is True
+            assert srv.objects["staging/cas/res3.bin"] == payload
+
+            # 5. 308 missing Range header -> MUST NOT advance offset (fails loud after bounded retries)!
+            srv.resumable_308_missing_range = True
+            with pytest.raises(RuntimeError, match="zero progress"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_norange.bin")
+            assert "staging/cas/bad_norange.bin" not in srv.objects
+            srv.resumable_308_missing_range = False
+
+            # 6. 308 rewinding Range behind offset on chunk 1+ -> immediate IntegrityError!
+            srv.resumable_rewind_range = True
+            with pytest.raises(IntegrityError, match="out of bounds"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_rewind.bin")
+            assert "staging/cas/bad_rewind.bin" not in srv.objects
+            srv.resumable_rewind_range = False
+
+            # 7. 308 on final chunk instead of 200/201 -> IntegrityError (NEVER returns True)!
+            srv.resumable_308_on_final_chunk = True
+            with pytest.raises(IntegrityError, match="out of bounds"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_final308.bin")
+            assert "staging/cas/bad_final308.bin" not in srv.objects
+            srv.resumable_308_on_final_chunk = False
+
+            # 8. Untrusted external Location redirect host -> IntegrityError!
+            srv.resumable_location_override = "http://evil.example.com/upload/sess-1"
+            with pytest.raises(IntegrityError, match="untrusted host"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_redirect.bin")
+            srv.resumable_location_override = None
+
+            # 9. Premature HTTP 200 on non-final chunk -> IntegrityError (never silent truncation)!
+            srv.resumable_premature_200_on_chunk0 = True
+            with pytest.raises(IntegrityError, match="premature HTTP 200"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_premature200.bin")
+            assert "staging/cas/bad_premature200.bin" not in srv.objects
+            srv.resumable_premature_200_on_chunk0 = False
+
+            # 10. Premature HTTP 200 from _query_offset before final chunk -> IntegrityError!
+            srv.fail_resumable_put_once = 1
+            srv.resumable_query_premature_200 = True
+            with pytest.raises(IntegrityError, match="premature HTTP 200"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_q200.bin")
+            assert "staging/cas/bad_q200.bin" not in srv.objects
+            srv.resumable_query_premature_200 = False
+
+            # 11. _query_offset returning Range beyond end + 1 -> IntegrityError (no chunk skip)!
+            srv.fail_resumable_put_once = 1
+            srv.resumable_query_overshoot_range = True
+            with pytest.raises(IntegrityError, match="out of bounds"):
+                tr.upload_file(src, "demo-bucket", "staging/cas/bad_qover.bin")
+            assert "staging/cas/bad_qover.bin" not in srv.objects
+            srv.resumable_query_overshoot_range = False
+
+            # 12. Pooled stale socket that resets mid-send during media upload gets free retry!
+            sleep_calls: list[tuple[float, int]] = []
+            monkeypatch.setattr(
+                gcs_http_mod,
+                "_jittered_backoff_sleep",
+                lambda base_s, att: sleep_calls.append((base_s, att)),
+            )
+
+            class _StaleSendConn(http.client.HTTPConnection):
+                calls = 0
+
+                def __init__(self) -> None:
+                    super().__init__("127.0.0.1", 80)
+                    _StaleSendConn.calls += 1
+                    self._n = _StaleSendConn.calls
+
+                def putrequest(self, *_a: Any, **_kw: Any) -> None:
+                    return
+
+                def putheader(self, *_a: Any, **_kw: Any) -> None:
+                    return
+
+                def endheaders(self, *_a: Any, **_kw: Any) -> None:
+                    return
+
+                def send(self, _buf: Any) -> None:
+                    if self._n == 1:
+                        raise BrokenPipeError("peer closed idle socket mid-send")
+
+                def getresponse(self) -> Any:
+                    if self._n == 1:
+                        raise http.client.RemoteDisconnected("peer closed idle socket")
+
+                    class _OkResp:
+                        status = 200
+                        will_close = True
+
+                        def read(self, _n: int = -1) -> bytes:
+                            return b"{}"
+
+                    return _OkResp()
+
+                def close(self) -> None:
+                    return
+
+            b_stale = GcsDirectBlobBackend(
+                "demo-bucket",
+                "staging/cas",
+                token_provider=lambda _s: "t1",
+                retry_base_delay_s=1.0,
+            )
+            try:
+                stale_conn = _StaleSendConn()
+                b_stale._pool.release(stale_conn, reusable=True)
+                monkeypatch.setattr(b_stale._pool, "_new_conn", _StaleSendConn)
+                small_f = tmp_path / "stale_small.bin"
+                small_f.write_bytes(b"stale-media-upload-bytes")
+                assert (
+                    b_stale.upload_blob_write_once(
+                        small_f, sha256_bytes(b"stale-media-upload-bytes"), 24
+                    )
+                    is True
+                )
+                assert sleep_calls == []
+                assert _StaleSendConn.calls == 2
+            finally:
+                b_stale.close()

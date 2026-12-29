@@ -65,7 +65,9 @@ from work.cloudrun_deploy import (
     DEFAULT_CONTAINER_BACKING_CAS_DIR,
     DEFAULT_CONTAINER_CAS_DIR,
     DEFAULT_CONTAINER_MODELS_ROOT,
+    READONLY_WEIGHTS_MOUNT_OPTIONS,
     SMOKE_RENAME_ENV_VARS,
+    CloudRunVolumeSpec,
 )
 from work.hashing import sha256_bytes
 
@@ -489,10 +491,21 @@ def test_build_cloudrun_job_spec_3_mounts_hardened_env_and_lifecycle() -> None:
     assert [v.mount_path for v in spec.volumes] == ["/scratch", "/weights", "/gcs/cas"]
     assert spec.volumes[0].volume_type == "ephemeral-disk" and spec.volumes[0].size == "46Gi"
     assert spec.volumes[1].readonly is True and spec.volumes[1].only_dir == "weights"
+    assert spec.volumes[1].mount_options == READONLY_WEIGHTS_MOUNT_OPTIONS
     assert spec.volumes[2].readonly is False and spec.volumes[2].only_dir == "staging/cas"
+    assert spec.volumes[2].mount_options == ()
 
     args = spec.build_gcloud_args("create")
     joined = " ".join(args)
+    assert (
+        f"--add-volume=name=weights,type=cloud-storage,bucket={target.bucket},"
+        "readonly=true,mount-options=only-dir=weights;"
+        "enable-buffered-read=true;metadata-cache-ttl-secs=-1"
+    ) in args
+    assert (
+        f"--add-volume=name=cas,type=cloud-storage,bucket={target.bucket},"
+        "mount-options=only-dir=staging/cas"
+    ) in args
     assert "jit-cache" not in joined
     assert f"--labels={CLOUDRUN_SPEC_HASH_LABEL}={spec.spec_hash}" in args
     assert len(spec.spec_hash) == 16 and all(c in "0123456789abcdef" for c in spec.spec_hash)
@@ -1380,16 +1393,86 @@ def test_direct_vpc_egress_declarative_config_args_and_spec_hash(tmp_path: Path)
     assert "--clear-network" in base_update
 
     # Fail-loud validation on invalid VPC fields and vpc_egress without network/subnet!
-    for bad_kw in (
+    bad_vpc_cases: tuple[dict[str, Any], ...] = (
         {"vpc_egress": "all-traffic"},
         {"vpc_network": "default", "vpc_egress": "invalid-mode"},
         {"vpc_network": "--bad-flag"},
         {"vpc_subnet": "bad subnet"},
-    ):
+    )
+    for bad_kw in bad_vpc_cases:
         with pytest.raises(ValueError):
             CloudRunTargetSpec(
                 name="bad-vpc", project="p", region="r", job="j", bucket="b", **bad_kw
             )
+
+    # Readonly /weights GCSFuse mount_options validation & spec_hash sensitivity!
+    plain_weights = CloudRunVolumeSpec(
+        name="weights",
+        volume_type="cloud-storage",
+        mount_path="/weights",
+        bucket=base_t.bucket,
+        readonly=True,
+        only_dir="weights",
+    )
+    tuned_weights = CloudRunVolumeSpec(
+        name="weights",
+        volume_type="cloud-storage",
+        mount_path="/weights",
+        bucket=base_t.bucket,
+        readonly=True,
+        only_dir="weights",
+        mount_options=READONLY_WEIGHTS_MOUNT_OPTIONS,
+    )
+    assert "mount_options" not in plain_weights.to_dict()
+    assert tuned_weights.to_dict()["mount_options"] == list(READONLY_WEIGHTS_MOUNT_OPTIONS)
+    assert plain_weights.add_volume_flag().endswith("mount-options=only-dir=weights")
+    assert tuned_weights.add_volume_flag().endswith(
+        "mount-options=only-dir=weights;enable-buffered-read=true;metadata-cache-ttl-secs=-1"
+    )
+    alt_spec = CloudRunJobSpec(
+        **{
+            **base_spec.__dict__,
+            "volumes": (base_spec.volumes[0], plain_weights, base_spec.volumes[2]),
+        }
+    )
+    assert alt_spec.spec_hash != base_spec.spec_hash
+
+    with pytest.raises(ValueError, match="only valid on cloud-storage"):
+        CloudRunVolumeSpec(
+            name="scratch",
+            volume_type="ephemeral-disk",
+            mount_path="/scratch",
+            size="10Gi",
+            mount_options=("enable-buffered-read=true",),
+        )
+    for bad_opt in (
+        "--enable-buffered-read=true",
+        "only-dir=weights",
+        "enable-buffered-read=true;bad=1",
+        "enable-buffered-read=true,bad=1",
+        "enable-buffered-read",
+        "bad opt=1",
+    ):
+        with pytest.raises(ValueError, match="Invalid Cloud Run GCSFuse mount option"):
+            CloudRunVolumeSpec(
+                name="weights",
+                volume_type="cloud-storage",
+                mount_path="/weights",
+                bucket="b",
+                readonly=True,
+                only_dir="weights",
+                mount_options=(bad_opt,),
+            )
+    with pytest.raises(ValueError, match="Duplicate Cloud Run GCSFuse mount option"):
+        CloudRunVolumeSpec(
+            name="weights",
+            volume_type="cloud-storage",
+            mount_path="/weights",
+            bucket="b",
+            readonly=True,
+            only_dir="weights",
+            mount_options=("metadata-cache-ttl-secs=-1", "metadata-cache-ttl-secs=60"),
+        )
 
     bad_toml = tmp_path / "bad_vpc.toml"
     bad_toml.write_text(

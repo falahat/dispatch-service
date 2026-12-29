@@ -34,6 +34,7 @@ __all__ = [
     "DEFAULT_CONTAINER_CAS_DIR",
     "DEFAULT_CONTAINER_MODELS_ROOT",
     "PROTECTED_BUCKET_PREFIXES",
+    "READONLY_WEIGHTS_MOUNT_OPTIONS",
     "SCRATCH_DIR_ENV_VARS",
     "SMOKE_RENAME_ENV_VARS",
     "STAGING_TTL_DAYS",
@@ -83,9 +84,14 @@ SMOKE_RENAME_ENV_VARS: tuple[str, ...] = (
     "TMPDIR",
 )
 PROTECTED_BUCKET_PREFIXES: tuple[str, ...] = ("weights", "telemetry")
+READONLY_WEIGHTS_MOUNT_OPTIONS: tuple[str, ...] = (
+    "enable-buffered-read=true",
+    "metadata-cache-ttl-secs=-1",
+)
 STAGING_TTL_DAYS = 30
 
 _ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_GCSFUSE_MOUNT_OPT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}=[A-Za-z0-9._:/-]{1,128}\Z")
 _IMAGE_REF_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/:@-]{1,511}\Z")
 _NONCE_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 _RUN_JOB_INFRA_ERR_RE = re.compile(
@@ -340,6 +346,27 @@ class CloudRunVolumeSpec:
     bucket: str | None = None
     readonly: bool = False
     only_dir: str | None = None
+    mount_options: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.mount_options:
+            if self.volume_type != "cloud-storage":
+                raise ValueError(
+                    "mount_options is only valid on cloud-storage volumes, "
+                    f"got {self.volume_type!r}"
+                )
+            seen_keys: set[str] = set()
+            for opt in self.mount_options:
+                if (
+                    not isinstance(opt, str)
+                    or not _GCSFUSE_MOUNT_OPT_RE.match(opt)
+                    or opt.startswith("only-dir=")
+                ):
+                    raise ValueError(f"Invalid Cloud Run GCSFuse mount option: {opt!r}")
+                opt_key = opt.split("=", 1)[0]
+                if opt_key in seen_keys:
+                    raise ValueError(f"Duplicate Cloud Run GCSFuse mount option: {opt_key!r}")
+                seen_keys.add(opt_key)
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -353,6 +380,8 @@ class CloudRunVolumeSpec:
             d["bucket"] = self.bucket
             d["readonly"] = self.readonly
             d["only_dir"] = self.only_dir
+            if self.mount_options:
+                d["mount_options"] = list(self.mount_options)
         return d
 
     def add_volume_flag(self) -> str:
@@ -365,7 +394,8 @@ class CloudRunVolumeSpec:
         parts = [f"name={self.name}", "type=cloud-storage", f"bucket={self.bucket}"]
         if self.readonly:
             parts.append("readonly=true")
-        parts.append(f"mount-options=only-dir={self.only_dir}")
+        opts = [f"only-dir={self.only_dir}", *self.mount_options]
+        parts.append(f"mount-options={';'.join(opts)}")
         return f"--add-volume={','.join(parts)}"
 
     def add_volume_mount_flag(self) -> str:
@@ -578,6 +608,7 @@ def build_cloudrun_job_spec(
             bucket=target.bucket,
             readonly=True,
             only_dir=target.weights_prefix,
+            mount_options=READONLY_WEIGHTS_MOUNT_OPTIONS,
         ),
         CloudRunVolumeSpec(
             name="cas",

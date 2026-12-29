@@ -52,6 +52,15 @@ from .executor import (
     TargetSpec,
     validate_clean_env,
 )
+from .gc import (
+    apply_gc,
+    cache_stat,
+    format_cache_stat,
+    format_gc_report,
+    parse_duration_ms,
+    parse_size_bytes,
+    plan_gc,
+)
 from .gcs import GcsCasClient, validate_run_id
 from .gcs_http import backing_gcs_from_env
 from .graph_plan import optimize_workflow_plan
@@ -1337,6 +1346,38 @@ def _cmd_cache_explain(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO
     return 0
 
 
+def _cmd_cache_stat(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
+    with _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None)) as store:
+        report = cache_stat(store)
+    if args.as_json:
+        stdout.write(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
+    else:
+        stdout.write(format_cache_stat(report))
+    return 0
+
+
+def _cmd_cache_gc(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
+    unused_ms = (
+        parse_duration_ms(args.unused_for) if args.unused_for is not None else None
+    )
+    max_bytes = (
+        parse_size_bytes(args.max_size) if args.max_size is not None else None
+    )
+    if unused_ms is None and max_bytes is None:
+        raise ValueError(
+            "work cache gc requires --unused-for <dur> (e.g. 7d, 48h) "
+            "and/or --max-size <size> (e.g. 20G)"
+        )
+    with _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None)) as store:
+        plan = plan_gc(store, unused_for_ms=unused_ms, max_size_bytes=max_bytes)
+        if args.apply:
+            result = apply_gc(store, plan)
+            stdout.write(format_gc_report(plan, result=result))
+        else:
+            stdout.write(format_gc_report(plan))
+    return 0
+
+
 def _cmd_debug(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> int:
     store = _open_local_store(args.cas_dir, getattr(args, "backing_cas_dir", None))
     if (inv := store.get_invocation(args.job)) is None:
@@ -1690,6 +1731,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     c_sub = sub.add_parser("cache").add_subparsers(dest="cache_cmd", required=True)
     _add_sub(c_sub, "explain", _cmd_cache_explain, [cas_p]).add_argument("stage")
+    p_cstat = _add_sub(c_sub, "stat", _cmd_cache_stat, [cas_p])
+    p_cstat.add_argument("--json", dest="as_json", action="store_true", default=False)
+    p_cgc = _add_sub(c_sub, "gc", _cmd_cache_gc, [cas_p])
+    _opts(p_cgc, ("--unused-for", None), ("--max-size", None))
+    _flags(p_cgc, "--apply")
 
     p_dbg = _add_sub(sub, "debug", _cmd_debug, [cas_p])
     p_dbg.add_argument("--job", required=True)

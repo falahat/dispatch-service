@@ -60,10 +60,12 @@ from .types import (
     ArtifactRef,
     BudgetExceededError,
     CacheHit,
+    CasMissError,
     Dir,
     DirtyTreeError,
     EgressPolicy,
     File,
+    IntegrityError,
     ModelRef,
     NoQualifiedTargetError,
     Provenance,
@@ -1211,11 +1213,23 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                 protected.update(self._expand_local_manifest_digests(h.ref.digest))
         return digests - protected
 
-    def _check_hit(self, prep: _PreparedCall) -> ActionRecord | None:
-        rec = self.store.ac_get(prep.action_key, dirty=self.dirty)
+    def _has_output_entry(self, entry: Mapping[str, Any]) -> bool:
+        addr = str(entry["address"])
+        if not self.store.has_blob(addr):
+            return False
+        if str(entry.get("kind", "blob")) != "manifest":
+            return True
+        try:
+            items = _validate_manifest(json.loads(self.store.get_bytes(addr).decode("utf-8")))
+        except (CasMissError, IntegrityError, ValueError, UnicodeDecodeError):
+            return False
+        return all(self.store.has_blob(str(item["address"])) for item in items)
+
+    def _check_hit(self, prep: _PreparedCall, *, touch: bool = True) -> ActionRecord | None:
+        rec = self.store.ac_get(prep.action_key, dirty=self.dirty, touch=touch)
         if rec is None:
             return None
-        if not all(self.store.has_blob(str(e["address"])) for e in rec.outputs.values()):
+        if not all(self._has_output_entry(e) for e in rec.outputs.values()):
             return None
         return rec
 
@@ -1262,7 +1276,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                     )
                 )
                 return val_hit, prov_hit
-            if self.store.ac_get(prep.action_key, dirty=self.dirty) is not None:
+            if self.store.ac_get(prep.action_key, dirty=self.dirty, touch=False) is not None:
                 self.store.ac_invalidate(prep.action_key, dirty=self.dirty)
         if self.explain_miss and (hist := self.store.ac_get_history(stage.op, limit=1)):
             if diffs := explain_key_diff(hist[0][1], prep.components):

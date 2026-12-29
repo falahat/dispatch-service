@@ -2213,7 +2213,7 @@ class DryRunPlanExecutor:
             )
             if not has_sym:
                 prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
-                rec = self.local_executor._check_hit(prep)
+                rec = self.local_executor._check_hit(prep, touch=False)
                 if rec is not None:
                     val = cast(
                         R,
@@ -2688,7 +2688,7 @@ class DryRunPlanExecutor:
                 self.local_executor._validate_stage_clean(stage)
                 return None
             prep = self.local_executor._prepare(stage, args, kwargs, digest_only=True)
-            rec = self.local_executor._check_hit(prep)
+            rec = self.local_executor._check_hit(prep, touch=False)
             if rec is not None:
                 return cast(
                     R,

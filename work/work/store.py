@@ -246,6 +246,10 @@ def _hydrate_chunks_to_temp(
     ready_budget: _ReadyMemBudget | None = None,
 ) -> str:
     """Hydrate `size` bytes into `tmp` via parallel `read_chunk(offset, length, is_last)`."""
+    if (mem_sem is None) != (ready_budget is None):
+        raise ValueError(
+            "mem_sem and ready_budget must either both be provided or both be None"
+        )
     if cancel_event is not None and cancel_event.is_set():
         raise _HydrationCancelled()
     n_chunks = (size + chunk_bytes - 1) // chunk_bytes
@@ -2168,8 +2172,6 @@ class LocalStore(_IndexedStoreMixin):
         cancel_event: threading.Event | None = None,
         non_evicting: bool = False,
         background: bool = False,
-        mem_sem: threading.BoundedSemaphore | None = None,
-        ready_budget: _ReadyMemBudget | None = None,
     ) -> Path:
         while True:
             if (local := self.blob_path(digest)).is_file():
@@ -2234,11 +2236,7 @@ class LocalStore(_IndexedStoreMixin):
                     if cancel_event is not None and cancel_event.is_set():
                         raise _HydrationCancelled()
                     tmp = self.blobs_dir / f".hyd.{os.getpid()}.{uuid.uuid4().hex}"
-                    eff_mem_sem, eff_ready_budget = (
-                        (mem_sem, ready_budget)
-                        if mem_sem is not None
-                        else self._get_hydrate_mem_budget()
-                    )
+                    eff_mem_sem, eff_ready_budget = self._get_hydrate_mem_budget()
                     span_id, span_t0 = self._begin_hydrate_span()
                     span_completed = False
                     try:

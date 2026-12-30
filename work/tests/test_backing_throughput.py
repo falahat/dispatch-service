@@ -1979,6 +1979,30 @@ def test_hydrate_chunks_deadlock_free_single_and_multi_blob_stress(
         if sem_cap >= 2:
             assert chunk0_released.is_set()
 
+    # Unpaired mem_sem / ready_budget must fail loud before creating tmp!
+    unpaired_tmp = tmp_path / "r5_unpaired.tmp"
+    with pytest.raises(ValueError, match="mem_sem and ready_budget"):
+        store_mod._hydrate_chunks_to_temp(
+            unpaired_tmp,
+            len(payload),
+            chunk_bytes=chunk_sz,
+            max_workers=2,
+            max_inflight_cap=2,
+            read_chunk=lambda off, length, _last: payload[off : off + length],
+            mem_sem=threading.BoundedSemaphore(2),
+        )
+    with pytest.raises(ValueError, match="mem_sem and ready_budget"):
+        store_mod._hydrate_chunks_to_temp(
+            unpaired_tmp,
+            len(payload),
+            chunk_bytes=chunk_sz,
+            max_workers=2,
+            max_inflight_cap=2,
+            read_chunk=lambda off, length, _last: payload[off : off + length],
+            ready_budget=store_mod._ReadyMemBudget(1),
+        )
+    assert not unpaired_tmp.exists()
+
     # 2. Multi-blob deadlock stress: 4 concurrent blobs sharing ONE semaphore (M=3 and M=2),
     #    ONE ready_budget (cap = M // 2), and ONE shared 6-worker chunk pool with staggered delays.
     n_blobs = 4

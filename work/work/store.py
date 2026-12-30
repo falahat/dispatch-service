@@ -15,9 +15,10 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -46,11 +47,20 @@ _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 _GIB = Decimal(1024 * 1024 * 1024)
 # Execution hints for tiered backing_dir I/O (zero semantic or cache-key effect).
 _HYDRATE_CHUNK_BYTES = 16 << 20
+_HYDRATE_STREAM_READ_CHUNK = 256 << 10
 _HYDRATE_WORKERS = 16
 _HYDRATE_MAX_INFLIGHT = 20
 _MIRROR_CHUNK_BYTES = 16 << 20
 _MIRROR_WORKERS = 8
 _ACCESS_TOUCH_INTERVAL_MS = 60_000
+
+
+class _HydrationCancelled(Exception):
+    """Internal signal raised when a background hydration/prefetch is cancelled."""
+
+
+class _PrefetchSkippedNoSpace(Exception):
+    """Internal signal raised when a `non_evicting` reservation cannot fit without evicting."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +74,16 @@ class BackingTransferStats:
     mirror_wall_s: float
     transport: str = "fuse"
     hydrate_wall_s: float = 0.0
+    bg_hydrated_bytes: int = 0
+    bg_hydrated_blobs: int = 0
+
+    @property
+    def fg_hydrated_bytes(self) -> int:
+        return self.hydrated_bytes - self.bg_hydrated_bytes
+
+    @property
+    def fg_hydrated_blobs(self) -> int:
+        return self.hydrated_blobs - self.bg_hydrated_blobs
 
 
 class BackingBlobBackend(Protocol):
@@ -71,9 +91,19 @@ class BackingBlobBackend(Protocol):
 
     @property
     def transport_label(self) -> str: ...
-    def blob_size(self, digest: str) -> int | None: ...
+    def blob_size(
+        self, digest: str, *, cancel_event: threading.Event | None = None
+    ) -> int | None: ...
     def hydrate_blob_to_temp(
-        self, digest: str, tmp: Path, size: int, *, max_workers: int | None = None
+        self,
+        digest: str,
+        tmp: Path,
+        size: int,
+        *,
+        max_workers: int | None = None,
+        cancel_event: threading.Event | None = None,
+        mem_sem: threading.BoundedSemaphore | None = None,
+        ready_budget: _ReadyMemBudget | None = None,
     ) -> str: ...
     def upload_blob_write_once(self, local_blob: Path, digest: str, size: int) -> bool: ...
     def close(self) -> None: ...
@@ -141,6 +171,67 @@ def _pwrite_all(wfd: int, data: bytes, offset: int) -> None:
         raise RuntimeError("_pwrite_all is POSIX-only")
 
 
+def _pread_all(rfd: int, length: int, offset: int) -> bytes:
+    if sys.platform != "win32":
+        parts: list[bytes] = []
+        got = 0
+        while got < length:
+            part = os.pread(rfd, length - got, offset + got)
+            if not part:
+                raise OSError(errno.EIO, f"Short pread at offset {offset + got}")
+            parts.append(part)
+            got += len(part)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+    raise RuntimeError("_pread_all is POSIX-only")
+
+
+def _acquire_sem_cancelable(
+    sem: threading.BoundedSemaphore, cancel_event: threading.Event | None
+) -> None:
+    """Acquire a RAM-budget semaphore slot, aborting promptly when `cancel_event` is set."""
+    if cancel_event is None:
+        sem.acquire()
+        return
+    while True:
+        if cancel_event.is_set():
+            raise _HydrationCancelled()
+        if sem.acquire(timeout=0.05):
+            if cancel_event.is_set():
+                sem.release()
+                raise _HydrationCancelled()
+            return
+
+
+class _ReadyMemBudget:
+    """Shared lock + counter capping permits retained in `ready_mem` strictly below sem capacity."""
+
+    __slots__ = ("lock", "cap", "held")
+
+    def __init__(self, cap: int) -> None:
+        if cap < 0:
+            raise ValueError(f"_ReadyMemBudget cap must be >= 0, got {cap}")
+        self.lock = threading.Lock()
+        self.cap = cap
+        self.held = 0
+
+    def try_acquire(self) -> bool:
+        with self.lock:
+            if self.held < self.cap:
+                self.held += 1
+                return True
+            return False
+
+    def release(self, n: int = 1) -> None:
+        if n <= 0:
+            return
+        with self.lock:
+            if n > self.held:
+                raise RuntimeError(
+                    f"_ReadyMemBudget underflow: release({n}) with held={self.held}"
+                )
+            self.held -= n
+
+
 def _hydrate_chunks_to_temp(
     tmp: Path,
     size: int,
@@ -149,8 +240,18 @@ def _hydrate_chunks_to_temp(
     max_workers: int,
     max_inflight_cap: int,
     read_chunk: Callable[[int, int, bool], bytes],
+    chunk_pool: ThreadPoolExecutor | None = None,
+    cancel_event: threading.Event | None = None,
+    mem_sem: threading.BoundedSemaphore | None = None,
+    ready_budget: _ReadyMemBudget | None = None,
 ) -> str:
     """Hydrate `size` bytes into `tmp` via parallel `read_chunk(offset, length, is_last)`."""
+    if (mem_sem is None) != (ready_budget is None):
+        raise ValueError(
+            "mem_sem and ready_budget must either both be provided or both be None"
+        )
+    if cancel_event is not None and cancel_event.is_set():
+        raise _HydrationCancelled()
     n_chunks = (size + chunk_bytes - 1) // chunk_bytes
     eff_workers = max(1, min(max_workers, n_chunks, max_inflight_cap))
     window_cap = min(max_inflight_cap, eff_workers + max(1, eff_workers // 4))
@@ -161,71 +262,244 @@ def _hydrate_chunks_to_temp(
         offset = idx * chunk_bytes
         return offset, min(chunk_bytes, size - offset), idx == n_chunks - 1
 
-    def _run_window(
-        fetch_fn: Callable[[int], bytes], commit_fn: Callable[[bytes], None]
-    ) -> None:
-        with ThreadPoolExecutor(
-            max_workers=eff_workers, thread_name_prefix="work-cas-hyd"
-        ) as pool:
-            inflight: dict[int, Future[bytes]] = {}
-            next_submit = 0
-            try:
-                while next_submit < max_inflight:
-                    inflight[next_submit] = pool.submit(fetch_fn, next_submit)
-                    next_submit += 1
-                for idx in range(n_chunks):
-                    data = inflight.pop(idx).result()
-                    commit_fn(data)
-                    del data
-                    if next_submit < n_chunks:
-                        inflight[next_submit] = pool.submit(fetch_fn, next_submit)
-                        next_submit += 1
-            except BaseException:
-                for pending in inflight.values():
-                    pending.cancel()
-                raise
-
+    write_at: Callable[[bytes, int], None]
+    read_at: Callable[[int, int], bytes]
+    close_target: Callable[[], None]
     if sys.platform != "win32":
-        wfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        wfd = os.open(str(tmp), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.ftruncate(wfd, size)
+        except BaseException:
+            os.close(wfd)
+            raise
 
-            def _fetch_pwrite(idx: int) -> bytes:
+        def _posix_write(data: bytes, offset: int) -> None:
+            _pwrite_all(wfd, data, offset)
+
+        def _posix_read(length: int, offset: int) -> bytes:
+            return _pread_all(wfd, length, offset)
+
+        write_at, read_at, close_target = _posix_write, _posix_read, lambda: os.close(wfd)
+    else:
+        wfh = tmp.open("x+b")
+        try:
+            wfh.truncate(size)
+        except BaseException:
+            wfh.close()
+            raise
+        io_lock = threading.Lock()
+
+        def _win_write(data: bytes, offset: int) -> None:
+            with io_lock:
+                wfh.seek(offset)
+                mv = memoryview(data)
+                written, total = 0, len(data)
+                while written < total:
+                    n = wfh.write(mv[written:])
+                    if n <= 0:
+                        raise OSError(errno.EIO, f"Short write at offset {offset + written}")
+                    written += n
+
+        def _win_read(length: int, offset: int) -> bytes:
+            with io_lock:
+                wfh.seek(offset)
+                parts: list[bytes] = []
+                got = 0
+                while got < length:
+                    part = wfh.read(length - got)
+                    if not part:
+                        raise OSError(errno.EIO, f"Short read at offset {offset + got}")
+                    parts.append(part)
+                    got += len(part)
+                return parts[0] if len(parts) == 1 else b"".join(parts)
+
+        write_at, read_at, close_target = _win_write, _win_read, wfh.close
+
+    try:
+        # Unified decoupled out-of-order write + in-order SHA-256 across POSIX and Windows:
+        # - Workers acquire a slot from `eff_mem_sem` BEFORE downloading.
+        # - Across ALL concurrent blobs sharing `eff_mem_sem`, `ready_mem` may retain at most
+        #   `eff_ready_budget.cap = sem_cap // 2 < sem_cap` permits, so at least
+        #   `sem_cap - ready_cap >= 1` permits ALWAYS remain available for active downloads.
+        # - The main thread processes chunks sequentially at `next_hash_idx` and NEVER blocks
+        #   on `eff_mem_sem` (disk rereads hash 1 chunk directly and drop it immediately).
+        #   Deadlock is therefore impossible for any sem_cap >= 1, n_blobs >= 1, and order.
+        mem_cap = max_inflight
+        eff_mem_sem = (
+            mem_sem if mem_sem is not None else threading.BoundedSemaphore(mem_cap)
+        )
+        eff_ready_budget = (
+            ready_budget if ready_budget is not None else _ReadyMemBudget(mem_cap // 2)
+        )
+        cond = threading.Condition()
+        ready_mem: dict[int, bytes] = {}
+        ready_disk: set[int] = set()
+        next_hash_idx = 0
+        active_count = 0
+        aborted = False
+        first_error: BaseException | None = None
+        pending: dict[int, Future[None]] = {}
+
+        def _fetch_pwrite(idx: int) -> None:
+            nonlocal active_count, first_error
+            holds_permit = False
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled()
+                _acquire_sem_cancelable(eff_mem_sem, cancel_event)
+                holds_permit = True
                 offset, length, is_last = _chunk_bounds(idx)
                 data = read_chunk(offset, length, is_last)
-                _pwrite_all(wfd, data, offset)
-                return data
+                write_at(data, offset)
+            except BaseException as exc:
+                if holds_permit:
+                    eff_mem_sem.release()
+                with cond:
+                    if first_error is None:
+                        first_error = exc
+                    active_count -= 1
+                    pending.pop(idx, None)
+                    cond.notify_all()
+                return
+            with cond:
+                if not aborted and first_error is None and eff_ready_budget.try_acquire():
+                    ready_mem[idx] = data
+                    holds_permit = False
+                else:
+                    ready_disk.add(idx)
+                if holds_permit:
+                    del data
+                    eff_mem_sem.release()
+                active_count -= 1
+                pending.pop(idx, None)
+                cond.notify_all()
 
-            _run_window(_fetch_pwrite, h.update)
-        finally:
-            os.close(wfd)
-    else:
-        with tmp.open("wb") as wfh:
-            def _fetch_read(idx: int) -> bytes:
-                offset, length, is_last = _chunk_bounds(idx)
-                return read_chunk(offset, length, is_last)
-
-            def _commit_seq(data: bytes) -> None:
-                h.update(data)
-                wfh.write(data)
-
-            _run_window(_fetch_read, _commit_seq)
+        pool_cm: Any = (
+            nullcontext(chunk_pool)
+            if chunk_pool is not None
+            else ThreadPoolExecutor(
+                max_workers=eff_workers, thread_name_prefix="work-cas-hyd"
+            )
+        )
+        with pool_cm as pool:
+            next_submit = 0
+            try:
+                while True:
+                    h_idx: int | None = None
+                    h_data: bytes | None = None
+                    with cond:
+                        while (
+                            first_error is None
+                            and active_count < eff_workers
+                            and next_submit < n_chunks
+                        ):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise _HydrationCancelled()
+                            idx_sub = next_submit
+                            fut = pool.submit(_fetch_pwrite, idx_sub)
+                            active_count += 1
+                            pending[idx_sub] = fut
+                            next_submit += 1
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _HydrationCancelled()
+                        if first_error is not None:
+                            raise first_error
+                        if next_hash_idx in ready_mem:
+                            h_idx = next_hash_idx
+                            h_data = ready_mem.pop(next_hash_idx)
+                            next_hash_idx += 1
+                        elif next_hash_idx in ready_disk:
+                            h_idx = next_hash_idx
+                            ready_disk.remove(next_hash_idx)
+                            next_hash_idx += 1
+                        else:
+                            if next_hash_idx >= n_chunks:
+                                break
+                            cond.wait(timeout=0.05 if cancel_event is not None else None)
+                            continue
+                    if h_data is not None:
+                        try:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise _HydrationCancelled()
+                            h.update(h_data)
+                        finally:
+                            h_data = None
+                            eff_ready_budget.release()
+                            eff_mem_sem.release()
+                    else:
+                        assert h_idx is not None
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _HydrationCancelled()
+                        off, ln, _ = _chunk_bounds(h_idx)
+                        reread = read_at(ln, off)
+                        h.update(reread)
+                        del reread
+            except BaseException:
+                with cond:
+                    aborted = True
+                    to_cancel = list(pending.values())
+                    held_mem = len(ready_mem)
+                    ready_mem.clear()
+                if held_mem > 0:
+                    eff_ready_budget.release(held_mem)
+                    for _ in range(held_mem):
+                        eff_mem_sem.release()
+                for fut in to_cancel:
+                    fut.cancel()
+                # Join already-running workers BEFORE closing `wfd`/`wfh` (shared pool safety!).
+                for fut in to_cancel:
+                    try:
+                        fut.result()
+                    except BaseException:
+                        pass
+                raise
+    finally:
+        close_target()
     return "sha256:" + h.hexdigest()
 
 
 def _hydrate_backing_blob(
-    bp: Path, tmp: Path, size: int, *, max_workers: int | None = None
+    bp: Path,
+    tmp: Path,
+    size: int,
+    *,
+    max_workers: int | None = None,
+    cancel_event: threading.Event | None = None,
+    mem_sem: threading.BoundedSemaphore | None = None,
+    ready_budget: _ReadyMemBudget | None = None,
 ) -> str:
     """Hydrate `bp` -> `tmp` with exact single-pass SHA-256 (parallel chunks when large)."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise _HydrationCancelled()
     chunk_bytes = _HYDRATE_CHUNK_BYTES
     eff_max_workers = _HYDRATE_WORKERS if max_workers is None else max_workers
     if size <= chunk_bytes or eff_max_workers <= 1:
         h = hashlib.sha256()
-        read_sz = min(max(size, 1), chunk_bytes)
+        read_sz = min(
+            max(size, 1),
+            chunk_bytes if cancel_event is None else _HYDRATE_STREAM_READ_CHUNK,
+        )
+        bytes_read = 0
         with bp.open("rb") as rfh, tmp.open("wb") as wfh:
-            for chunk in iter(lambda: rfh.read(read_sz), b""):
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled()
+                chunk = rfh.read(read_sz)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                if bytes_read > size:
+                    raise IntegrityError(
+                        f"Backing CAS blob size mismatch during hydration of {bp.name}: "
+                        f"expected {size} bytes, read > {size}"
+                    )
                 h.update(chunk)
                 wfh.write(chunk)
+        if bytes_read != size:
+            raise IntegrityError(
+                f"Backing CAS blob size mismatch during hydration of {bp.name}: "
+                f"expected {size} bytes, read {bytes_read}"
+            )
         return "sha256:" + h.hexdigest()
 
     return _hydrate_chunks_to_temp(
@@ -235,6 +509,9 @@ def _hydrate_backing_blob(
         max_workers=eff_max_workers,
         max_inflight_cap=_HYDRATE_MAX_INFLIGHT,
         read_chunk=lambda off, ln, is_last: _read_file_chunk(bp, off, ln, check_eof=is_last),
+        cancel_event=cancel_event,
+        mem_sem=mem_sem,
+        ready_budget=ready_budget,
     )
 
 
@@ -1127,6 +1404,7 @@ class _LocalBlobEntry:
 @dataclass(slots=True)
 class _InFlightHydration:
     event: threading.Event
+    is_background: bool = False
     error: BaseException | None = None
 
 
@@ -1180,9 +1458,12 @@ class LocalStore(_IndexedStoreMixin):
         self._sync_mirror_in_flight: set[str] = set()
         self._backing_hydrated_bytes: int = 0
         self._backing_hydrated_blobs: int = 0
+        self._backing_bg_hydrated_bytes: int = 0
+        self._backing_bg_hydrated_blobs: int = 0
         self._backing_hydrate_wall_s: float = 0.0
-        self._hydrate_active_count: int = 0
-        self._hydrate_span_start: float | None = None
+        self._hydrate_span_seq: int = 0
+        self._active_hydrate_starts: dict[int, float] = {}
+        self._pending_hydrate_spans: list[tuple[float, float]] = []
         self._backing_mirrored_bytes: int = 0
         self._backing_mirrored_blobs: int = 0
         self._backing_mirror_wall_s: float = 0.0
@@ -1191,6 +1472,8 @@ class LocalStore(_IndexedStoreMixin):
         self._verified_local: dict[str, tuple[int, int, int, int, int]] = {}
         self._hydrate_lock = threading.Lock()
         self._in_flight_hydrations: dict[str, _InFlightHydration] = {}
+        self._hydrate_mem_sem: threading.BoundedSemaphore | None = None
+        self._hydrate_ready_budget: _ReadyMemBudget | None = None
         self._evict_cond = threading.Condition()
         self._lru_seq: int = 0
         self._lru_access: dict[str, int] = {}
@@ -1218,11 +1501,7 @@ class LocalStore(_IndexedStoreMixin):
                 if self._mirror_span_start is not None
                 else 0.0
             )
-            extra_h = (
-                max(0.0, time.monotonic() - self._hydrate_span_start)
-                if self._hydrate_span_start is not None
-                else 0.0
-            )
+            extra_h = sum(e - s for s, e in self._pending_hydrate_spans)
             return BackingTransferStats(
                 hydrated_bytes=self._backing_hydrated_bytes,
                 hydrated_blobs=self._backing_hydrated_blobs,
@@ -1235,19 +1514,39 @@ class LocalStore(_IndexedStoreMixin):
                     else "fuse"
                 ),
                 hydrate_wall_s=self._backing_hydrate_wall_s + extra_h,
+                bg_hydrated_bytes=self._backing_bg_hydrated_bytes,
+                bg_hydrated_blobs=self._backing_bg_hydrated_blobs,
             )
 
     def _mark_confirmed_mirrored(self, digest: str, size_bytes: int) -> None:
         with self._backing_lock:
             self._confirmed_mirrored[digest] = size_bytes
 
-    def _backing_blob_size(self, digest: str) -> int | None:
+    def _get_hydrate_mem_budget(
+        self,
+    ) -> tuple[threading.BoundedSemaphore, _ReadyMemBudget]:
+        with self._hydrate_lock:
+            if self._hydrate_mem_sem is None or self._hydrate_ready_budget is None:
+                sem_cap = _HYDRATE_MAX_INFLIGHT
+                self._hydrate_mem_sem = threading.BoundedSemaphore(sem_cap)
+                self._hydrate_ready_budget = _ReadyMemBudget(sem_cap // 2)
+            return self._hydrate_mem_sem, self._hydrate_ready_budget
+
+    def _backing_blob_size(
+        self, digest: str, *, cancel_event: threading.Event | None = None
+    ) -> int | None:
         """Return backing blob byte size (direct GCS when configured, else FUSE backing_dir)."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         with self._backing_lock:
             if (confirmed := self._confirmed_mirrored.get(digest)) is not None:
                 return confirmed
         if self._backing_gcs is not None:
-            sz = self._backing_gcs.blob_size(digest)
+            sz = (
+                self._backing_gcs.blob_size(digest)
+                if cancel_event is None
+                else self._backing_gcs.blob_size(digest, cancel_event=cancel_event)
+            )
             if sz is not None:
                 self._mark_confirmed_mirrored(digest, sz)
             return sz
@@ -1280,25 +1579,63 @@ class LocalStore(_IndexedStoreMixin):
                 confirmed_any = True
         return confirmed_any
 
-    def _begin_hydrate_span(self) -> None:
+    def _begin_hydrate_span(self) -> tuple[int, float]:
         with self._backing_lock:
-            if self._hydrate_active_count == 0 and self._hydrate_span_start is None:
-                self._hydrate_span_start = time.monotonic()
-            self._hydrate_active_count += 1
+            self._hydrate_span_seq += 1
+            span_id = self._hydrate_span_seq
+            t0 = time.monotonic()
+            self._active_hydrate_starts[span_id] = t0
+            return span_id, t0
 
-    def _end_hydrate_span(self) -> None:
+    def _merge_completed_hydrate_span_locked(self, t0: float, t1: float) -> None:
+        merged: list[tuple[float, float]] = []
+        cur_s, cur_e = t0, t1
+        inserted = False
+        for s, e in self._pending_hydrate_spans:
+            if e < cur_s:
+                merged.append((s, e))
+            elif cur_e < s:
+                if not inserted:
+                    merged.append((cur_s, cur_e))
+                    inserted = True
+                merged.append((s, e))
+            else:
+                cur_s = min(cur_s, s)
+                cur_e = max(cur_e, e)
+        if not inserted:
+            merged.append((cur_s, cur_e))
+        self._pending_hydrate_spans = merged
+
+    def _flush_completed_hydrate_spans_locked(self) -> None:
+        if not self._active_hydrate_starts:
+            for s, e in self._pending_hydrate_spans:
+                self._backing_hydrate_wall_s += e - s
+            self._pending_hydrate_spans.clear()
+            return
+        min_active = min(self._active_hydrate_starts.values())
+        keep: list[tuple[float, float]] = []
+        for s, e in self._pending_hydrate_spans:
+            if e <= min_active:
+                self._backing_hydrate_wall_s += e - s
+            else:
+                keep.append((s, e))
+        self._pending_hydrate_spans = keep
+
+    def _end_hydrate_span(self, span_id: int, t0: float, *, completed: bool) -> None:
+        t1 = time.monotonic()
         with self._backing_lock:
-            self._hydrate_active_count = max(0, self._hydrate_active_count - 1)
-            if self._hydrate_active_count == 0 and self._hydrate_span_start is not None:
-                self._backing_hydrate_wall_s += max(
-                    0.0, time.monotonic() - self._hydrate_span_start
-                )
-                self._hydrate_span_start = None
+            self._active_hydrate_starts.pop(span_id, None)
+            if completed and t1 > t0:
+                self._merge_completed_hydrate_span_locked(t0, t1)
+            self._flush_completed_hydrate_spans_locked()
 
-    def _record_backing_hydrated(self, num_bytes: int) -> None:
+    def _record_backing_hydrated(self, num_bytes: int, *, background: bool = False) -> None:
         with self._backing_lock:
             self._backing_hydrated_bytes += num_bytes
             self._backing_hydrated_blobs += 1
+            if background:
+                self._backing_bg_hydrated_bytes += num_bytes
+                self._backing_bg_hydrated_blobs += 1
 
     def _record_backing_mirrored(self, num_bytes: int) -> None:
         with self._backing_lock:
@@ -1352,6 +1689,106 @@ class LocalStore(_IndexedStoreMixin):
         with self._evict_cond:
             self._lru_seq += 1
             self._lru_access[digest] = self._lru_seq
+
+    def expand_local_manifest_digests(
+        self, digest: str, *, ignore_corrupt: bool = False
+    ) -> tuple[str, ...] | None:
+        """Return child blob digests for a locally cached manifest, or `None` if absent.
+
+        Never hydrates from `backing_dir`. When `ignore_corrupt=False` (default), corrupt
+        local bytes or invalid manifest JSON raise loudly; when `ignore_corrupt=True`,
+        corrupt/unreadable local manifests return `None` so callers can defer failure to
+        the owning step's demand read.
+        """
+        try:
+            raw = self.read_local_bytes_if_present(digest)
+            if raw is None:
+                return None
+            entries = _validate_manifest(json.loads(raw.decode("utf-8")))
+        except (
+            IntegrityError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            OSError,
+        ):
+            if not ignore_corrupt:
+                raise
+            return None
+        return tuple(str(item["address"]) for item in entries)
+
+    def touch_refs(
+        self, refs: Iterable[ArtifactRef], *, ignore_corrupt_manifests: bool = False
+    ) -> None:
+        """Refresh LRU recency for locally present `refs` (and local manifest children).
+
+        Only reads local bytes for `kind == "manifest"` refs; never reads or hashes data blobs.
+        When `ignore_corrupt_manifests=True`, SHA-corrupted or invalid manifest payloads are
+        skipped during LRU expansion so future steps never crash earlier stages.
+        """
+        if not self._eviction_active:
+            return
+        expanded: list[str] = []
+        manifest_children_cache: dict[str, tuple[str, ...]] = {}
+        for ref in refs:
+            raw_d = ref.digest
+            if not self.blob_path(raw_d).is_file():
+                continue
+            expanded.append(raw_d)
+            if ref.kind == "manifest":
+                children = manifest_children_cache.get(raw_d)
+                if children is None:
+                    loaded = self.expand_local_manifest_digests(
+                        raw_d, ignore_corrupt=ignore_corrupt_manifests
+                    )
+                    children = () if loaded is None else loaded
+                    manifest_children_cache[raw_d] = children
+                for cd in children:
+                    if self.blob_path(cd).is_file():
+                        expanded.append(cd)
+        if not expanded:
+            return
+        with self._evict_cond:
+            for d in expanded:
+                if self.blob_path(d).is_file():
+                    self._lru_seq += 1
+                    self._lru_access[d] = self._lru_seq
+
+    def missing_ref_digests(
+        self, refs: Iterable[ArtifactRef], *, ignore_corrupt_manifests: bool = False
+    ) -> frozenset[str]:
+        """Return digests for `refs` (and local manifest children) not yet on local disk.
+
+        When a locally present manifest has missing child blobs, both the manifest digest
+        and its missing child digests are returned so callers can match either level.
+        Raises loudly on corrupt local manifests unless `ignore_corrupt_manifests=True`.
+        """
+        missing: set[str] = set()
+        seen_manifests: set[str] = set()
+        for ref in refs:
+            d = ref.digest
+            if ref.kind != "manifest":
+                if not self.blob_path(d).is_file():
+                    missing.add(d)
+                continue
+            if d in seen_manifests:
+                continue
+            seen_manifests.add(d)
+            if not self.blob_path(d).is_file():
+                missing.add(d)
+                continue
+            children = self.expand_local_manifest_digests(
+                d, ignore_corrupt=ignore_corrupt_manifests
+            )
+            if children is None:
+                if not self.blob_path(d).is_file():
+                    missing.add(d)
+                continue
+            child_missing = [cd for cd in children if not self.blob_path(cd).is_file()]
+            if child_missing:
+                missing.add(d)
+                missing.update(child_missing)
+        return frozenset(missing)
 
     def _iter_local_blobs(self) -> list[_LocalBlobEntry]:
         items: list[_LocalBlobEntry] = []
@@ -1433,13 +1870,19 @@ class LocalStore(_IndexedStoreMixin):
         *,
         protect_digests: frozenset[str] = frozenset(),
         target_digest: str | None = None,
+        non_evicting: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> Iterator[bool]:
         """Reserve local capacity; yields `True` if `target_digest` already exists on disk."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise _HydrationCancelled()
         if not self._eviction_active or incoming_bytes <= 0:
             yield False
             return
         assert self.max_local_bytes is not None
         if incoming_bytes > self.max_local_bytes:
+            if non_evicting:
+                raise _PrefetchSkippedNoSpace()
             raise OSError(
                 errno.ENOSPC,
                 f"Blob ({incoming_bytes} bytes) exceeds max_local_bytes={self.max_local_bytes}",
@@ -1452,9 +1895,18 @@ class LocalStore(_IndexedStoreMixin):
                 need_flush = False
                 probe_candidates: list[str] = []
                 with self._evict_cond:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _HydrationCancelled()
                     if target_digest is not None and self.blob_path(target_digest).is_file():
                         already_present = True
                         break
+                    if non_evicting:
+                        total = sum(e.size_bytes for e in self._iter_local_blobs())
+                        if total + self._reserved_bytes + incoming_bytes <= self.max_local_bytes:
+                            self._reserved_bytes += incoming_bytes
+                            reserved_here = incoming_bytes
+                            break
+                        raise _PrefetchSkippedNoSpace()
                     total, blocked_by_reader = self._evict_mirrored_lru_locked(
                         incoming_bytes, protect_digests
                     )
@@ -1477,14 +1929,15 @@ class LocalStore(_IndexedStoreMixin):
                     if not probe_candidates:
                         with self._backing_lock:
                             has_pending = bool(self._pending_mirror_counts)
+                        wait_timeout = 0.05 if cancel_event is not None else 5.0
                         if self._reserved_bytes > 0 or blocked_by_reader:
-                            self._evict_cond.wait(timeout=5.0)
+                            self._evict_cond.wait(timeout=wait_timeout)
                             continue
                         if has_pending:
                             if self._backing_pool is not None:
                                 need_flush = True
                             else:
-                                self._evict_cond.wait(timeout=5.0)
+                                self._evict_cond.wait(timeout=wait_timeout)
                                 continue
                         else:
                             raise OSError(
@@ -1493,6 +1946,8 @@ class LocalStore(_IndexedStoreMixin):
                                 f"max_local_bytes={self.max_local_bytes} "
                                 f"({total} bytes un-mirrored/pinned on local disk)",
                             )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled()
                 if probe_candidates:
                     probed_gcs.update(probe_candidates)
                     self._probe_unconfirmed_gcs_off_lock(probe_candidates)
@@ -1714,11 +2169,17 @@ class LocalStore(_IndexedStoreMixin):
         *,
         hydrate_workers: int | None = None,
         expected_size: int | None = None,
+        cancel_event: threading.Event | None = None,
+        non_evicting: bool = False,
+        background: bool = False,
     ) -> Path:
         while True:
             if (local := self.blob_path(digest)).is_file():
-                self._touch_lru(digest)
+                if not background:
+                    self._touch_lru(digest)
                 return local
+            if cancel_event is not None and cancel_event.is_set():
+                raise _HydrationCancelled()
             if (bp := self._backing_blob_path(digest)) is None:
                 raise CasMissError(digest)
             if self._backing_gcs is None and not bp.is_file():
@@ -1727,70 +2188,120 @@ class LocalStore(_IndexedStoreMixin):
             my_flight: _InFlightHydration | None = None
             with self._hydrate_lock:
                 if local.is_file():
-                    self._touch_lru(digest)
+                    if not background:
+                        self._touch_lru(digest)
                     return local
                 existing = self._in_flight_hydrations.get(digest)
                 if existing is not None:
                     wait_flight = existing
                 else:
-                    my_flight = _InFlightHydration(event=threading.Event())
+                    my_flight = _InFlightHydration(
+                        event=threading.Event(), is_background=background
+                    )
                     self._in_flight_hydrations[digest] = my_flight
             if wait_flight is not None:
-                wait_flight.event.wait()
+                if cancel_event is None:
+                    wait_flight.event.wait()
+                else:
+                    while not wait_flight.event.wait(timeout=0.05):
+                        if cancel_event.is_set():
+                            raise _HydrationCancelled()
                 if wait_flight.error is not None:
                     raise wait_flight.error
                 continue
             assert my_flight is not None
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _HydrationCancelled()
                 incoming_bytes = (
                     expected_size
                     if expected_size is not None
-                    else self._backing_blob_size(digest)
+                    else self._backing_blob_size(digest, cancel_event=cancel_event)
                 )
                 if incoming_bytes is None:
                     raise CasMissError(digest)
                 with self._reserve_local_capacity(
-                    incoming_bytes, protect_digests=frozenset({digest}), target_digest=digest
+                    incoming_bytes,
+                    protect_digests=frozenset({digest}),
+                    target_digest=digest,
+                    non_evicting=non_evicting,
+                    cancel_event=cancel_event,
                 ) as already_present:
                     if local.is_file():
-                        self._touch_lru(digest)
+                        if not background:
+                            self._touch_lru(digest)
                         return local
                     if already_present:
                         continue
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _HydrationCancelled()
                     tmp = self.blobs_dir / f".hyd.{os.getpid()}.{uuid.uuid4().hex}"
-                    self._begin_hydrate_span()
+                    eff_mem_sem, eff_ready_budget = self._get_hydrate_mem_budget()
+                    span_id, span_t0 = self._begin_hydrate_span()
+                    span_completed = False
                     try:
                         if self._backing_gcs is not None:
                             actual_digest = self._backing_gcs.hydrate_blob_to_temp(
-                                digest, tmp, incoming_bytes, max_workers=hydrate_workers
+                                digest,
+                                tmp,
+                                incoming_bytes,
+                                max_workers=hydrate_workers,
+                                cancel_event=cancel_event,
+                                mem_sem=eff_mem_sem,
+                                ready_budget=eff_ready_budget,
                             )
                         else:
                             actual_digest = _hydrate_backing_blob(
-                                bp, tmp, incoming_bytes, max_workers=hydrate_workers
+                                bp,
+                                tmp,
+                                incoming_bytes,
+                                max_workers=hydrate_workers,
+                                cancel_event=cancel_event,
+                                mem_sem=eff_mem_sem,
+                                ready_budget=eff_ready_budget,
                             )
                         if actual_digest != digest:
                             raise IntegrityError(f"Backing CAS blob corrupted for {digest}")
                         self._commit_blob(tmp, local, digest)
                         self._mark_confirmed_mirrored(digest, incoming_bytes)
-                        self._record_backing_hydrated(incoming_bytes)
-                        self._touch_lru(digest)
+                        self._record_backing_hydrated(incoming_bytes, background=background)
+                        span_completed = True
+                        if not background:
+                            self._touch_lru(digest)
                         return local
                     finally:
-                        self._end_hydrate_span()
+                        self._end_hydrate_span(span_id, span_t0, completed=span_completed)
                         _unlink_force(tmp)
+            except (_HydrationCancelled, _PrefetchSkippedNoSpace):
+                # Leave my_flight.error=None so any coalesced foreground waiter retries cleanly.
+                raise
             except BaseException as exc:
-                my_flight.error = exc
+                # Never propagate speculative background failures (e.g., bad size_hint or
+                # transient errors) to coalesced foreground waiters; let foreground retry with
+                # authoritative parameters while foreground-owned errors still propagate.
+                if not my_flight.is_background:
+                    my_flight.error = exc
                 raise
             finally:
                 with self._hydrate_lock:
                     self._in_flight_hydrations.pop(digest, None)
                     my_flight.event.set()
 
-    def prefetch_blobs(self, digests: Iterable[str]) -> tuple[int, int]:
+    def prefetch_blobs(
+        self,
+        digests: Iterable[str],
+        *,
+        size_hints: Mapping[str, int] | None = None,
+        cancel_event: threading.Event | None = None,
+        non_evicting: bool = False,
+        background: bool = False,
+    ) -> tuple[int, int]:
         """Hydrate missing backing blobs into local CAS in parallel, respecting capacity."""
         if self.backing_dir is None:
             return 0, 0
-        missing: list[tuple[str, int]] = []
+        if cancel_event is not None and cancel_event.is_set():
+            return 0, 0
+        candidates: list[str] = []
         seen: set[str] = set()
         for raw_d in digests:
             if raw_d in seen:
@@ -1798,86 +2309,310 @@ class LocalStore(_IndexedStoreMixin):
             seen.add(raw_d)
             if self.blob_path(raw_d).is_file():
                 continue
-            sz = self._backing_blob_size(raw_d)
-            if sz is not None:
-                missing.append((raw_d, sz))
+            candidates.append(raw_d)
+        if not candidates:
+            return 0, 0
+
+        resolved_sizes: dict[str, tuple[int, bool]] = {}
+        need_stat: list[str] = []
+        for d in candidates:
+            hint_sz = size_hints.get(d) if size_hints is not None else None
+            if (
+                hint_sz is not None
+                and not isinstance(hint_sz, bool)
+                and isinstance(hint_sz, int)
+                and hint_sz >= 0
+            ):
+                resolved_sizes[d] = (hint_sz, True)
+            else:
+                need_stat.append(d)
+        if len(need_stat) == 1:
+            if not (cancel_event is not None and cancel_event.is_set()):
+                try:
+                    sz = self._backing_blob_size(need_stat[0], cancel_event=cancel_event)
+                except _HydrationCancelled:
+                    return 0, 0
+                if sz is not None:
+                    resolved_sizes[need_stat[0]] = (sz, False)
+        elif len(need_stat) > 1:
+            def _stat_one(digest: str) -> int | None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                try:
+                    return self._backing_blob_size(digest, cancel_event=cancel_event)
+                except _HydrationCancelled:
+                    return None
+
+            with ThreadPoolExecutor(
+                max_workers=min(len(need_stat), _HYDRATE_WORKERS),
+                thread_name_prefix="work-cas-stat",
+            ) as stat_pool:
+                for d, sz in zip(
+                    need_stat, stat_pool.map(_stat_one, need_stat), strict=True
+                ):
+                    if sz is not None:
+                        resolved_sizes[d] = (sz, False)
+        if cancel_event is not None and cancel_event.is_set():
+            return 0, 0
+
+        missing: list[tuple[str, int, bool]] = [
+            (d, resolved_sizes[d][0], resolved_sizes[d][1])
+            for d in candidates
+            if d in resolved_sizes
+        ]
         if not missing:
             return 0, 0
         if self._eviction_active:
             assert self.max_local_bytes is not None
-            if sum(sz for _, sz in missing) > self.max_local_bytes:
+            if non_evicting:
+                with self._evict_cond:
+                    used = sum(e.size_bytes for e in self._iter_local_blobs())
+                    free_budget = self.max_local_bytes - used - self._reserved_bytes
+                fitting: list[tuple[str, int, bool]] = []
+                acc = 0
+                for item in missing:
+                    if acc + item[1] <= free_budget:
+                        fitting.append(item)
+                        acc += item[1]
+                missing = fitting
+                if not missing:
+                    return 0, 0
+            elif sum(sz for _, sz, _ in missing) > self.max_local_bytes:
                 return 0, 0
 
         chunk_bytes = _HYDRATE_CHUNK_BYTES
-        full_parallel_bytes = chunk_bytes * _HYDRATE_WORKERS
-        small = [(d, sz) for d, sz in missing if sz <= chunk_bytes]
-        medium = [(d, sz) for d, sz in missing if chunk_bytes < sz < full_parallel_bytes]
-        large = [(d, sz) for d, sz in missing if sz >= full_parallel_bytes]
-
         before = self.backing_stats()
 
-        def _run_batch(items: list[tuple[str, int]], outer_w: int, per_blob_w: int) -> None:
-            if len(items) == 1:
-                d0, sz0 = items[0]
-                self._require_blob(d0, hydrate_workers=per_blob_w, expected_size=sz0)
+        def _hydrate_one(
+            d: str,
+            sz: int,
+            from_hint: bool,
+            per_w: int,
+        ) -> None:
+            if cancel_event is not None and cancel_event.is_set():
                 return
-            with ThreadPoolExecutor(
-                max_workers=min(len(items), outer_w), thread_name_prefix="work-cas-pre"
-            ) as pool:
-                futs = [
-                    pool.submit(
-                        self._require_blob, d, hydrate_workers=per_blob_w, expected_size=sz
-                    )
-                    for d, sz in items
-                ]
-                try:
-                    for fut in futs:
-                        fut.result()
-                except BaseException:
-                    for pending in futs:
-                        pending.cancel()
+            try:
+                self._require_blob(
+                    d,
+                    hydrate_workers=per_w,
+                    expected_size=sz,
+                    cancel_event=cancel_event,
+                    non_evicting=non_evicting,
+                    background=background,
+                )
+            except (_HydrationCancelled, _PrefetchSkippedNoSpace):
+                return
+            except CasMissError:
+                if not from_hint:
                     raise
 
-        if small:
-            _run_batch(small, _HYDRATE_WORKERS, 1)
-        if medium:
-            per_w = (
-                _HYDRATE_WORKERS
-                if len(medium) == 1
-                else max(2, _HYDRATE_WORKERS // min(len(medium), 4))
+        if len(missing) == 1:
+            d0, sz0, fh0 = missing[0]
+            _hydrate_one(d0, sz0, fh0, _HYDRATE_WORKERS)
+        elif self._backing_gcs is None:
+            # FUSE backing: preserve exact small/medium/large batching so multi-chunk
+            # stragglers retain parallel chunk workers without oversubscribing threads.
+            full_parallel_bytes = chunk_bytes * _HYDRATE_WORKERS
+            small = [item for item in missing if item[1] <= chunk_bytes]
+            medium = [item for item in missing if chunk_bytes < item[1] < full_parallel_bytes]
+            large = [item for item in missing if item[1] >= full_parallel_bytes]
+
+            def _run_fuse_batch(
+                items: list[tuple[str, int, bool]], outer_w: int, per_blob_w: int
+            ) -> None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if len(items) == 1:
+                    d0, sz0, fh0 = items[0]
+                    _hydrate_one(d0, sz0, fh0, per_blob_w)
+                    return
+                with ThreadPoolExecutor(
+                    max_workers=min(len(items), outer_w), thread_name_prefix="work-cas-pre"
+                ) as pool:
+                    futs = [
+                        pool.submit(_hydrate_one, d, sz, fh, per_blob_w)
+                        for d, sz, fh in items
+                    ]
+                    try:
+                        for fut in futs:
+                            fut.result()
+                    except BaseException:
+                        for pending_f in futs:
+                            pending_f.cancel()
+                        raise
+
+            if small:
+                _run_fuse_batch(small, _HYDRATE_WORKERS, 1)
+            if medium and not (cancel_event is not None and cancel_event.is_set()):
+                per_w = (
+                    _HYDRATE_WORKERS
+                    if len(medium) == 1
+                    else max(
+                        min(2, _HYDRATE_WORKERS),
+                        _HYDRATE_WORKERS // min(len(medium), 4),
+                    )
+                )
+                outer_w = max(1, _HYDRATE_WORKERS // per_w)
+                _run_fuse_batch(medium, outer_w, per_w)
+            for d, sz, fh in large:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                _hydrate_one(d, sz, fh, _HYDRATE_WORKERS)
+        else:
+            # Direct GCS HTTP shares one bounded `_dl_pool` and store-wide RAM budget:
+            # interleave small single-chunk blobs with priority so manifests/small files
+            # never starve behind large blobs, while staying work-conserving once drained.
+            single = [item for item in missing if item[1] <= chunk_bytes]
+            multi = [item for item in missing if item[1] > chunk_bytes]
+            outer_w = min(len(missing), _HYDRATE_WORKERS)
+            max_multi_while_single = (
+                outer_w - min(len(single), max(1, outer_w // 2))
+                if single
+                else outer_w
             )
-            outer_w = max(1, _HYDRATE_WORKERS // per_w)
-            _run_batch(medium, outer_w, per_w)
-        for d, sz in large:
-            self._require_blob(d, hydrate_workers=_HYDRATE_WORKERS, expected_size=sz)
+            single_q: deque[tuple[str, int, bool]] = deque(single)
+            multi_q: deque[tuple[str, int, bool]] = deque(multi)
+            q_lock = threading.Lock()
+            multi_active = 0
+            first_err: BaseException | None = None
+
+            def _worker() -> None:
+                nonlocal multi_active, first_err
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    with q_lock:
+                        if first_err is not None:
+                            return
+                        if multi_q and (not single_q or multi_active < max_multi_while_single):
+                            item = multi_q.popleft()
+                            is_multi = True
+                            multi_active += 1
+                        elif single_q:
+                            item = single_q.popleft()
+                            is_multi = False
+                        else:
+                            return
+                    try:
+                        d, sz, fh = item
+                        _hydrate_one(d, sz, fh, _HYDRATE_WORKERS if is_multi else 1)
+                    except BaseException as exc:
+                        with q_lock:
+                            if first_err is None:
+                                first_err = exc
+                        return
+                    finally:
+                        if is_multi:
+                            with q_lock:
+                                multi_active -= 1
+
+            with ThreadPoolExecutor(
+                max_workers=outer_w, thread_name_prefix="work-cas-pre"
+            ) as pool:
+                futs = [pool.submit(_worker) for _ in range(outer_w)]
+                for fut in futs:
+                    fut.result()
+            if first_err is not None:
+                raise first_err
 
         after = self.backing_stats()
+        if background:
+            return (
+                after.bg_hydrated_bytes - before.bg_hydrated_bytes,
+                after.bg_hydrated_blobs - before.bg_hydrated_blobs,
+            )
         return (
-            after.hydrated_bytes - before.hydrated_bytes,
-            after.hydrated_blobs - before.hydrated_blobs,
+            after.fg_hydrated_bytes - before.fg_hydrated_bytes,
+            after.fg_hydrated_blobs - before.fg_hydrated_blobs,
         )
 
-    def prefetch_refs(self, refs: Iterable[ArtifactRef]) -> tuple[int, int]:
+    def prefetch_refs(
+        self,
+        refs: Iterable[ArtifactRef],
+        *,
+        cancel_event: threading.Event | None = None,
+        non_evicting: bool = False,
+        background: bool = False,
+    ) -> tuple[int, int]:
         """Hydrate missing backing blobs for a batch of blob/manifest `ArtifactRef`s."""
         if self.backing_dir is None:
+            return 0, 0
+        if cancel_event is not None and cancel_event.is_set():
             return 0, 0
         ref_list = list(refs)
         if not ref_list:
             return 0, 0
-        manifest_digests = list(dict.fromkeys(r.digest for r in ref_list if r.kind == "manifest"))
-        blob_digests: list[str] = [r.digest for r in ref_list if r.kind == "blob"]
+        manifest_digests: list[str] = []
+        manifest_seen: set[str] = set()
+        blob_digests: list[str] = []
+        blob_seen: set[str] = set()
+        # Drop any size hint where two refs/manifest entries disagree so authoritative stat runs.
+        hints: dict[str, int | None] = {}
+
+        def _record_hint(digest: str, size: int) -> None:
+            if digest not in hints:
+                hints[digest] = size
+            elif hints[digest] != size:
+                hints[digest] = None
+
+        for r in ref_list:
+            _record_hint(r.digest, r.size_bytes)
+            if r.kind == "manifest":
+                if r.digest not in manifest_seen:
+                    manifest_seen.add(r.digest)
+                    manifest_digests.append(r.digest)
+            else:
+                if r.digest not in blob_seen:
+                    blob_seen.add(r.digest)
+                    blob_digests.append(r.digest)
         before = self.backing_stats()
         if manifest_digests:
-            self.prefetch_blobs(manifest_digests)
+            manifest_hints = {
+                d: sz for d in manifest_digests if (sz := hints.get(d)) is not None
+            }
+            self.prefetch_blobs(
+                manifest_digests,
+                size_hints=manifest_hints,
+                cancel_event=cancel_event,
+                non_evicting=non_evicting,
+                background=background,
+            )
             for md in manifest_digests:
-                entries = _validate_manifest(json.loads(self.get_bytes(md).decode("utf-8")))
-                blob_digests.extend(str(e["address"]) for e in entries)
-        if blob_digests:
-            self.prefetch_blobs(blob_digests)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if non_evicting:
+                    raw_m = self.read_local_bytes_if_present(md)
+                    if raw_m is None:
+                        continue
+                else:
+                    raw_m = self.get_bytes(md)
+                entries = _validate_manifest(json.loads(raw_m.decode("utf-8")))
+                for e in entries:
+                    cd = str(e["address"])
+                    _record_hint(cd, int(e["size"]))
+                    if cd not in blob_seen:
+                        blob_seen.add(cd)
+                        blob_digests.append(cd)
+        if blob_digests and not (cancel_event is not None and cancel_event.is_set()):
+            blob_hints = {
+                d: sz for d in blob_digests if (sz := hints.get(d)) is not None
+            }
+            self.prefetch_blobs(
+                blob_digests,
+                size_hints=blob_hints,
+                cancel_event=cancel_event,
+                non_evicting=non_evicting,
+                background=background,
+            )
         after = self.backing_stats()
+        if background:
+            return (
+                after.bg_hydrated_bytes - before.bg_hydrated_bytes,
+                after.bg_hydrated_blobs - before.bg_hydrated_blobs,
+            )
         return (
-            after.hydrated_bytes - before.hydrated_bytes,
-            after.hydrated_blobs - before.hydrated_blobs,
+            after.fg_hydrated_bytes - before.fg_hydrated_bytes,
+            after.fg_hydrated_blobs - before.fg_hydrated_blobs,
         )
 
     def _is_mirror_pending(self, digest: str) -> bool:

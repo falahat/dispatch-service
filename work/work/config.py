@@ -21,9 +21,17 @@ from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
 RoutingPolicy = Literal["cheapest", "fastest"]
+VpcEgressMode = Literal["private-ranges-only", "all-traffic"]
 
 _TARGET_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GCP_IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+_VPC_NETWORK_PATH_RE = re.compile(
+    r"\Aprojects/[a-z0-9][a-z0-9._-]{0,127}/global/networks/[a-z0-9][a-z0-9._-]{0,127}\Z"
+)
+_VPC_SUBNET_PATH_RE = re.compile(
+    r"\Aprojects/[a-z0-9][a-z0-9._-]{0,127}/regions/[a-z0-9][a-z0-9._-]{0,127}"
+    r"/subnetworks/[a-z0-9][a-z0-9._-]{0,127}\Z"
+)
 _GCS_PREFIX_SEG_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _MOUNT_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/-]+\Z")
 _GIT_REV_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
@@ -55,6 +63,43 @@ def _validate_gcp_ident(field_name: str, value: str) -> str:
     if not isinstance(value, str) or not _GCP_IDENT_RE.match(value):
         raise ValueError(f"Invalid Cloud Run target {field_name}: {value!r}")
     return value
+
+
+def _validate_vpc_config(
+    owner: str,
+    vpc_network: str | None,
+    vpc_subnet: str | None,
+    vpc_egress: str | None,
+) -> tuple[str | None, str | None, VpcEgressMode | None]:
+    """Strictly validate Direct VPC fields (short names or Shared VPC resource paths)."""
+    if vpc_network is not None:
+        if not isinstance(vpc_network, str) or not (
+            _GCP_IDENT_RE.match(vpc_network) or _VPC_NETWORK_PATH_RE.match(vpc_network)
+        ):
+            raise ValueError(f"Invalid {owner} vpc_network: {vpc_network!r}")
+    if vpc_subnet is not None:
+        if not isinstance(vpc_subnet, str) or not (
+            _GCP_IDENT_RE.match(vpc_subnet) or _VPC_SUBNET_PATH_RE.match(vpc_subnet)
+        ):
+            raise ValueError(f"Invalid {owner} vpc_subnet: {vpc_subnet!r}")
+    egress_typed: VpcEgressMode | None = None
+    if vpc_egress is not None:
+        if not isinstance(vpc_egress, str) or vpc_egress not in (
+            "private-ranges-only",
+            "all-traffic",
+        ):
+            raise ValueError(
+                f"Invalid {owner} vpc_egress: {vpc_egress!r}; "
+                "expected 'private-ranges-only' or 'all-traffic'"
+            )
+        egress_typed = (
+            "all-traffic" if vpc_egress == "all-traffic" else "private-ranges-only"
+        )
+    if egress_typed is not None and vpc_network is None and vpc_subnet is None:
+        raise ValueError(
+            f"{owner} sets vpc_egress={egress_typed!r} without vpc_network or vpc_subnet"
+        )
+    return vpc_network, vpc_subnet, egress_typed
 
 
 def _validate_gcs_prefix(field_name: str, prefix: str) -> str:
@@ -142,6 +187,9 @@ class CloudRunTargetSpec:
     gcs_cas_mount: str = "/gcs/cas"
     gcs_bandwidth_mb_s: float | None = None
     cold_start_s: float | None = None
+    vpc_network: str | None = None
+    vpc_subnet: str | None = None
+    vpc_egress: VpcEgressMode | None = None
 
     def __post_init__(self) -> None:
         if not _TARGET_NAME_RE.match(self.name) or self.name in ("auto", "local"):
@@ -216,6 +264,12 @@ class CloudRunTargetSpec:
                     f"cold_start_s must be a finite number >= 0 or None, got {self.cold_start_s!r}"
                 )
             object.__setattr__(self, "cold_start_s", float(self.cold_start_s))
+        _validate_vpc_config(
+            f"Cloud Run target {self.name!r}",
+            self.vpc_network,
+            self.vpc_subnet,
+            self.vpc_egress,
+        )
 
 
 @dataclass(frozen=True)
@@ -371,6 +425,24 @@ def load_platform_config(path: Path) -> PlatformConfig:
             raise ValueError(
                 f"[targets.{name}] cold_start_s must be a number, got {raw_cold_s!r}"
             )
+        raw_vpc_net = t.get("vpc_network")
+        if raw_vpc_net is not None and not isinstance(raw_vpc_net, str):
+            raise ValueError(
+                f"[targets.{name}] vpc_network must be a string, got {raw_vpc_net!r}"
+            )
+        raw_vpc_sub = t.get("vpc_subnet")
+        if raw_vpc_sub is not None and not isinstance(raw_vpc_sub, str):
+            raise ValueError(
+                f"[targets.{name}] vpc_subnet must be a string, got {raw_vpc_sub!r}"
+            )
+        raw_vpc_eg = t.get("vpc_egress")
+        if raw_vpc_eg is not None and not isinstance(raw_vpc_eg, str):
+            raise ValueError(
+                f"[targets.{name}] vpc_egress must be a string, got {raw_vpc_eg!r}"
+            )
+        _, _, vpc_eg_typed = _validate_vpc_config(
+            f"[targets.{name}]", raw_vpc_net, raw_vpc_sub, raw_vpc_eg
+        )
         targets[name] = CloudRunTargetSpec(
             name=name,
             kind="cloudrun",
@@ -392,6 +464,9 @@ def load_platform_config(path: Path) -> PlatformConfig:
             gcs_cas_mount=str(t.get("gcs_cas_mount", "/gcs/cas")),
             gcs_bandwidth_mb_s=float(raw_gcs_bw) if raw_gcs_bw is not None else None,
             cold_start_s=float(raw_cold_s) if raw_cold_s is not None else None,
+            vpc_network=raw_vpc_net,
+            vpc_subnet=raw_vpc_sub,
+            vpc_egress=vpc_eg_typed,
         )
     raw_policy = proj.get("default_policy", "cheapest")
     if not isinstance(raw_policy, str) or raw_policy not in ("cheapest", "fastest"):

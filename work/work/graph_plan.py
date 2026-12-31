@@ -105,6 +105,7 @@ class _WaveProgress:
 
     branch_s: float = 0.0
     local_gpu_s: float = 0.0
+    first_gpu_ready_s: float = math.inf
     branch_uses_gpu: bool = False
     local_gpu_branches: int = 0
 
@@ -381,7 +382,7 @@ def _evaluate_batch(
         known_compute_s=known_s,
         known_compute_usd=known_usd,
         minimum_budget_usd=minimum_budget,
-        planned_charge_usd=minimum_budget if first_node.parallel_branch else planned_charge,
+        planned_charge_usd=planned_charge,
         n_containers=1 if is_cloud else 0,
     )
 
@@ -605,11 +606,16 @@ def _optimize_segment(
                         local_gpu = gpu and ev.cr_target is None
                         branch_s = wave.branch_s + add_wall
                         gpu_s = wave.local_gpu_s + (ev.known_compute_s if local_gpu else 0.0)
-                        wall_s = max(st.wall_s, branch_s, gpu_s)
+                        # No branch can occupy the GPU during shared CPU/transfer lead time.
+                        ready = wave.first_gpu_ready_s
+                        if local_gpu:
+                            ready = min(ready, branch_s - ev.known_compute_s)
+                        wall_s = max(st.wall_s, branch_s, ready + gpu_s if gpu_s else 0.0)
                         more = b + 1 < branch_end
                         wave = _WaveProgress(
                             branch_s=branch_s if more else 0.0,
                             local_gpu_s=gpu_s,
+                            first_gpu_ready_s=ready,
                             branch_uses_gpu=more and (wave.branch_uses_gpu or local_gpu),
                             local_gpu_branches=wave.local_gpu_branches
                             + int(local_gpu and not wave.branch_uses_gpu),
@@ -620,7 +626,11 @@ def _optimize_segment(
                         n_containers=st.n_containers + ev.n_containers,
                         busy_gpu_stages=st.busy_gpu_stages + int(busy),
                         cold_rank=cold_rank,
-                        required_usd=st.required_usd + ev.planned_charge_usd,
+                        # Siblings reserve their launch floors together. Later segments
+                        # see only the expected charges after the wave has settled.
+                        required_usd=st.required_usd + (
+                            ev.minimum_budget_usd if branch else ev.planned_charge_usd
+                        ),
                         tie_key=(*st.tie_key, (tier_rank, ev.target.cost_usd_per_hour, t_name)),
                         batches=(*st.batches, (a, b, ev)),
                         assignments=new_assign,
@@ -1112,6 +1122,7 @@ def optimize_workflow_plan(
     # by the GPU lock even when the Python branches run on separate threads.
     branch_times: dict[int, dict[tuple[tuple[int, int], ...], float]] = {}
     local_gpu_times: dict[int, float] = {}
+    first_gpu_ready: dict[int, float] = {}
     sequential_s = 0.0
     total_wall_s: float | None = None
     for batch in batches:
@@ -1126,10 +1137,12 @@ def optimize_workflow_plan(
         times[branch] = times.get(branch, 0.0) + batch.total_wall_s
         res = nodes[batch.node_indices[0]].resources
         if batch.kind == "local" and res is not None and res.gpu == "required":
-            local_gpu_times[wave] = local_gpu_times.get(wave, 0.0) + (batch.compute_s or 0.0)
+            compute = batch.compute_s or 0.0
+            local_gpu_times[wave] = local_gpu_times.get(wave, 0.0) + compute
+            first_gpu_ready[wave] = min(first_gpu_ready.get(wave, math.inf), times[branch] - compute)
     else:
         total_wall_s = sequential_s + sum(
-            max(max(times.values()), local_gpu_times.get(wave, 0.0))
+            max(max(times.values()), first_gpu_ready.get(wave, 0.0) + local_gpu_times.get(wave, 0.0))
             for wave, times in branch_times.items()
         )
         if not math.isfinite(total_wall_s):

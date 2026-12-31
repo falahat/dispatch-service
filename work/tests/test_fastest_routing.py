@@ -99,6 +99,30 @@ def test_parallel_gpu_queue_can_finish_before_a_slow_cloud_job() -> None:
     assert plan.total_wall_s == 11 and plan.total_cost_usd == 0
 
 
+def test_local_gpu_cannot_start_before_parallel_cpu_preparation() -> None:
+    nodes = []
+    for i in range(2):
+        branch = ((0, i),)
+        nodes.append(replace(
+            _node(2 * i, (100, 300, 300)), resources=Resources(gpu="none"), parallel_branch=branch,
+        ))
+        nodes.append(replace(_node(2 * i + 1, (10, 30, 15)), parallel_branch=branch))
+    assert _plan(*nodes, budget="0").total_wall_s == 120
+    split = _plan(*nodes)
+    assert split.total_wall_s == 115
+    assert sum(b.target_node == BW.name for b in split.batches) == 1
+
+
+def test_wave_launch_floor_is_released_before_the_next_stage() -> None:
+    nodes = [
+        replace(_node(i, (None, None, 10), min_mb=48000), parallel_branch=((0, i),))
+        for i in range(2)
+    ]
+    last = _node(2, (None, None, 10), min_mb=48000)
+    assert _plan(*nodes, last, budget="0.11").blocked_error is None
+    assert isinstance(_plan(*nodes, last, budget="0.10").blocked_error, BudgetExceededError)
+
+
 def test_parallel_wave_keeps_budget_for_blackwell_only_sibling() -> None:
     first = replace(_node(0, (None, 100, 70), min_mb=16000), parallel_branch=((0, 0),))
     last = replace(_node(1, (None, None, 60), min_mb=48000), parallel_branch=((0, 1),))

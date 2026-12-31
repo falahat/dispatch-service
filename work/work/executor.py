@@ -39,6 +39,7 @@ from .hashing import (
     stage_code_digest,
 )
 from .models import ModelLockEntry, hash_manifest_dir, resolve_model_ref
+from .overlay import committed_paths
 from .stage import (
     Stage,
     compute_handle_stats_map,
@@ -717,23 +718,29 @@ def select_target(
 def check_git_state(repo_root: Path) -> tuple[bool, str]:
     root = str(Path(repo_root))
     st = subprocess.run(
-        ["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True, check=False
+        ["git", "-C", root, "status", "--porcelain", "--untracked-files=all",
+         "--ignore-submodules=none"], capture_output=True, check=False,
     )
     if st.returncode != 0:
         return True, ""
     hd = subprocess.run(
         ["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
     )
-    return bool(st.stdout.strip()), (hd.stdout.strip().lower() if hd.returncode == 0 else "")
+    if hd.returncode != 0:
+        return True, ""
+    return bool(st.stdout), hd.stdout.strip().lower()
 
 
 def ensure_clean_or_warn(
     *, repo_root: Path, clean_required: bool, image_revision: str = "",
     interactive: bool = True, identity_hex: str = "local", stderr: TextIO | None = None,
+    lockfiles: Sequence[str] = (),
 ) -> tuple[bool, str]:
     is_dirty, head_sha = check_git_state(repo_root)
     norm_rev = validate_git_revision(image_revision)
     rev_mismatch = bool(norm_rev and not git_revision_matches(head_sha, norm_rev))
+    if rev_mismatch and not is_dirty:
+        rev_mismatch = committed_paths(repo_root, norm_rev, head_sha, lockfiles) is None
     if clean_required:
         if is_dirty:
             raise DirtyTreeError(
@@ -795,6 +802,7 @@ def validate_clean_env(
         repo_root=repo_root,
         clean_required=True,
         image_revision=rev,
+        lockfiles=env_spec.lockfiles,
         interactive=False,
         identity_hex=identity_hex,
         stderr=stderr,

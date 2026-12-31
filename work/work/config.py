@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .hashing import canonical_json, sha256_bytes
+from .io import check_manifest_relpath
 from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
@@ -147,6 +148,15 @@ class ClientConfig:
         return self.local_cas_dir / "ac.sqlite3"
 
 
+def env_lockfiles(paths: object) -> tuple[str, ...]:
+    if not isinstance(paths, list | tuple):
+        raise ValueError("Expected an array of project-relative lockfile paths")
+    for path in paths:
+        if Path(check_manifest_relpath(path)).as_posix() != path or ":" in path or path == ".":
+            raise ValueError(f"Expected a project-relative lockfile path: {path!r}")
+    return tuple(paths)
+
+
 @dataclass(frozen=True)
 class EnvSpec:
     name: str
@@ -157,6 +167,7 @@ class EnvSpec:
     egress: EgressPolicy = "none"
     python: str = "/opt/venv/bin/python"
     code_roots: tuple[str, ...] = ()
+    lockfiles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -373,6 +384,7 @@ def load_platform_config(path: Path) -> PlatformConfig:
             "allowed" if str(s.get("egress", "none")) == "allowed" else "none",
             str(s.get("python", "/opt/venv/bin/python")),
             tuple(str(r) for r in s.get("code_roots", [])),
+            env_lockfiles(s.get("lockfiles", ())),
         )
         for k, s in raw.get("envs", {}).items()
     }

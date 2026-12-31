@@ -1517,7 +1517,7 @@ def test_cli_reviewer_comprehension_helper_clean_and_workflow_body_resource_over
     rev1 = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
-    (repo / "revpkg" / "__init__.py").write_text("# v2\n", encoding="utf-8")
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", "c2"], check=True, capture_output=True
@@ -1838,7 +1838,7 @@ def test_cli_dynamic_workflow_validated_dataclass_indexing_meta_and_non_default_
     rev1 = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
-    (repo / "dynpkg" / "__init__.py").write_text("# v2\n", encoding="utf-8")
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", "c2"], check=True, capture_output=True

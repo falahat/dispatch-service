@@ -1000,9 +1000,9 @@ def test_review_issue1_git_revision_validation_fail_loud_missing_base_and_copy_n
             repo, cas_client=cas, code_roots=("crdemo",), base_revision=missing_oid
         )
 
-    # 3. Clean working tree with HEAD != image_revision emits dirty warning!
-    (repo / "crdemo" / "s1.py").write_text("# committed v2\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "crdemo/s1.py"], check=True)
+    # 3. A committed dependency change still emits the dirty warning.
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "uv.lock"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "v2"], check=True, capture_output=True)
     err_buf = io.StringIO()
     target = _make_target()
@@ -2756,6 +2756,7 @@ def test_round6_bug3_multi_env_local_clean_and_workflow_plan_clean(
         'vram_mb = 91136\nram_mb = 81920\ncost_usd_per_hour = "3.19"\nmax_timeout_s = 10800\n',
         encoding="utf-8",
     )
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", "v2"], check=True, capture_output=True
@@ -3261,6 +3262,7 @@ def test_auto_routing_cumulative_budget_cap_and_multi_env_clean_enforcement(
         "    return local_unlisted.run(raw)\n",
         encoding="utf-8",
     )
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", "multi env"], check=True, capture_output=True

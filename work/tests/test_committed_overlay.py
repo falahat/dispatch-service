@@ -4,13 +4,46 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
+import shutil
+import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from test_cloudrun_push import (
+    FsGcsTransport,
+    SimulatedCloudRunTransport,
+    _init_demo_repo,
+    _make_target,
+)
 
-from work import IntegrityError, RunSpec, execute_run_spec, stage_code_digest, wire
+from work import (
+    CloudRunPushExecutor,
+    DirtyTreeError,
+    EnvLock,
+    EnvLockEntry,
+    EnvSpec,
+    File,
+    GcsCasClient,
+    IntegrityError,
+    PlatformConfig,
+    RunSpec,
+    execute_run_spec,
+    pack_git_dirty_bundle,
+    stage_code_digest,
+    wire,
+)
+from work.executor import ensure_clean_or_warn
+
+
+def _commit(repo: Path) -> str:
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "update"], check=True)
+    return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
 
 def test_cannot_evict_running_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,3 +168,156 @@ def test_integrity_error_before_execution_or_ac(
         execute_run_spec(request, cas_dir=tmp_path / "cas", backing_dir=backing, app_src=app)
     assert not marker.exists()
     assert not (backing / "ac").exists()
+
+
+def test_clean_commit_nested_src_cache_and_data_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, app = tmp_path / "repo", tmp_path / "app"
+    _init_demo_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "crdemo").rename(repo / "src/crdemo")
+    pkg = repo / "src/crdemo"
+    (repo / "src/crdemo.py").write_text("raise AssertionError('package has priority')")
+    (pkg / "asset.js").write_bytes(b"old")
+    (pkg / "config.example.py").write_bytes(b"data only!")
+    optional = repo / "src/optional_demo"
+    optional.mkdir()
+    (optional / "__init__.py").write_text("raise AssertionError('unused package')")
+    (optional / "unused.py").write_text(
+        "import work\nraise AssertionError('unused module')\n"
+        "@work.stage\ndef unused(): pass\n"
+    )
+    (pkg / "lazy.py").write_text(
+        "import work\n@work.workflow\n"
+        "def load() -> str:\n"
+        "    if False: import optional_demo.unused\n"
+        "    from crdemo.asset import read\n"
+        "    return read.run()\n"
+        "@work.workflow\n"
+        "def partial(raw: work.File[None]) -> str:\n"
+        "    from crdemo.s1 import ingest\n"
+        "    return ingest.run(raw).path.name\n"
+    )
+    (pkg / "asset.py").write_text(
+        "from pathlib import Path\nfrom work import stage as task\n"
+        "@task(data_files=['src/crdemo/asset.js', 'src/crdemo/config.example.py'])\n"
+        "def read() -> str:\n"
+        "    return Path(__file__).with_suffix('.js').read_text()\n"
+    )
+    base = _commit(repo)
+    shutil.copytree(repo, app, ignore=shutil.ignore_patterns(".git"))
+    target, gcs = _make_target(), FsGcsTransport(tmp_path / "gcs")
+    env = EnvSpec("demo", "img", "cpu", code_roots=("src",))
+    platform = PlatformConfig("test", "demo", envs={"demo": env}, targets={target.name: target})
+    lock = EnvLock({"demo": EnvLockEntry("demo", "img", "key", "cpu", "deps", image_revision=base)})
+    jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "cas", app_src=app)
+    raw = tmp_path / "input"
+    raw.write_bytes(b"test")
+    mid = File.from_path(raw)
+    monkeypatch.syspath_prepend(str(repo / "src"))
+    ingest = importlib.import_module("crdemo.s1").ingest
+    asset = importlib.import_module("crdemo.asset").read
+    monkeypatch.syspath_prepend(str(app / "src"))
+    for name in ("crdemo.s1", "crdemo.asset", "crdemo"):
+        del sys.modules[name]
+    with GcsCasClient(target.bucket, target.cas_prefix, transport=gcs) as cas:
+        ex = CloudRunPushExecutor(
+            target, platform, env_lock=lock, repo_root=repo, cas_client=cas,
+            job_transport=jobs, budget_usd=Decimal("5"), poll_interval_s=0,
+        )
+        first = ex.execute_target("crdemo.s1:ingest", ingest, {"raw": mid})
+        old = ex.execute_target("crdemo.asset:read", asset, {})
+        assert not first.cached and old.result.stage_meta["result"]["__val__"] == "old"
+        source = pkg / "s2.py"
+        source.write_text(source.read_text().replace("T_CLEAN", "T_NEW"))
+        (repo / "src/crdemo/asset.js").write_bytes(b"new")
+        (repo / "src/crdemo/s3.py").unlink()
+        head = _commit(repo)
+        assert ex.execute_target("crdemo.s1:ingest", ingest, {"raw": mid}).cached
+        assert len(jobs.starts) == 2
+        monkeypatch.syspath_prepend(str(repo / "src"))
+        del sys.modules["crdemo"]
+        transform = importlib.import_module("crdemo.s2").transform
+        monkeypatch.syspath_prepend(str(app / "src"))
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(app), str(app / "src")]))
+        for name in ("crdemo.s2", "crdemo"):
+            del sys.modules[name]
+        baked = importlib.import_module("crdemo.s2")
+        assert baked.__file__ and Path(baked.__file__).is_relative_to(app)
+        result = ex.execute_target("crdemo.s2:transform", transform, {"mid": mid})
+        assert not result.cached
+        assert cas.get_bytes(result.result.outputs[0].ref.digest) == b"test:T_NEW:v1"
+        request = cas.read_json(cas.run_object(result.run_id, "request.json"))
+        assert request is not None and request["kind"] == "work_run_spec/v1"
+        spec = RunSpec.from_dict(request)
+        assert not spec.dirty and spec.git_sha == head
+        assert spec.dirty_deleted_paths == ("src/crdemo/s3.py",)
+        with pytest.raises(IntegrityError):
+            RunSpec.from_dict({**request, "expected_stage_code_digest": None})
+        with pytest.raises(IntegrityError):
+            RunSpec.from_dict({**request, "kind": "work_run_spec/v0"})
+        assert ex.execute_target("crdemo.s2:transform", transform, {"mid": mid}).cached
+        new = ex.execute_target("crdemo.asset:read", asset, {})
+        assert not new.cached and new.result.stage_meta["result"]["__val__"] == "new"
+        monkeypatch.syspath_prepend(str(repo / "src"))
+        lazy = importlib.import_module("crdemo.lazy")
+        ex.clean = True
+        other = tmp_path / "uncached"
+        other.write_bytes(b"other")
+        before = len(jobs.starts)
+        with pytest.raises(IntegrityError, match="partial workflow trace"):
+            ex.execute_target("crdemo.lazy:partial", lazy.partial, {"raw": File.from_path(other)})
+        assert len(jobs.starts) == before
+        workflow = ex.execute_target("crdemo.lazy:load", lazy.load, {})
+        assert workflow.result.stage_meta["result"]["__val__"] == "new"
+        ex.clean = False
+        assert len(gcs.list_objects(target.bucket, f"{target.cas_prefix}/ac/clean/")) == 4
+        (repo / "src/crdemo/asset.js").write_bytes(b"dirty")
+        # The pinned tar stays identical even after a worktree edit.
+        assert pack_git_dirty_bundle(
+            repo, cas_client=cas, base_revision=base, committed_head=head, code_roots=("src",),
+        ) == (spec.dirty_bundle_ref, spec.dirty_deleted_paths)
+        dirty = ex.execute_target("crdemo.asset:read", asset, {})
+        assert dirty.result.stage_meta["result"]["__val__"] == "dirty"
+        assert len(gcs.list_objects(target.bucket, f"{target.cas_prefix}/ac/dirty/")) == 1
+        ex.clean = True
+        with pytest.raises(DirtyTreeError):
+            ex.execute_target("crdemo.asset:read", asset, {})
+
+
+@pytest.mark.parametrize("path", [
+    "worker/env.lock", "worker/Containerfile.work", "pyproject.toml",
+    "deps/pins.txt", "platform.toml",
+])
+def test_lock_changes_are_dirty(tmp_path: Path, path: str) -> None:
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    (repo / "platform.toml").write_text('[envs.demo]\nlockfiles = ["deps/pins.txt"]\n')
+    base = _commit(repo)
+    (repo / path).parent.mkdir(exist_ok=True)
+    if path == "platform.toml":
+        (repo / path).write_text('[envs.demo]\nlockfiles = ["other.txt"]\n')
+    else:
+        (repo / path).write_text("changed")
+    _commit(repo)
+    assert ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=False)[0]
+    with pytest.raises(DirtyTreeError):
+        ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=True)
+
+
+@pytest.mark.parametrize("state", ["untracked", "staged", "non-ancestor"])
+def test_ineligible_git_state(tmp_path: Path, state: str) -> None:
+    repo = tmp_path / "repo"
+    base = _init_demo_repo(repo)
+    (repo / "crdemo/new.py").write_bytes(b"pass")
+    git = ["git", "-C", str(repo)]
+    if state == "staged":
+        subprocess.run([*git, "add", "-A"], check=True)
+    if state == "non-ancestor":
+        head = _commit(repo)
+        subprocess.run([*git, "switch", "--detach", base], check=True)
+        base = head
+    assert ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=False)[0]
+    with pytest.raises(DirtyTreeError):
+        ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=True)

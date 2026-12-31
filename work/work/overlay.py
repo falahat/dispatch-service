@@ -1,4 +1,4 @@
-"""Bounded git dirty-bundle packing and hardened isolated container overlay extraction."""
+"""Bounded Git overlays for working trees and immutable commits."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import os
 import re
 import subprocess
 import tarfile
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import validate_git_revision
+from .config import env_lockfiles, validate_git_revision
 from .gcs import GcsCasClient
 from .io import check_manifest_relpath, walk_regular_files
 from .store import _entry_target, _unlink_force, safe_link_or_copy, safe_rmtree
@@ -40,14 +41,20 @@ def resolve_git_toplevel(path: Path) -> Path:
     return resolved
 
 
+def _is_bytecode(path: str) -> bool:
+    return "__pycache__" in path.split("/") or path.endswith(".pyc")
+
+
 def _matches_code_roots(rel_posix: str, code_roots: Sequence[str]) -> bool:
+    if _is_bytecode(rel_posix):
+        return False
     if rel_posix in _ALWAYS_INCLUDE_ROOT_FILES:
         return True
     if not code_roots:
         return True
     return any(
         (norm := r.replace("\\", "/").strip("/"))
-        and (rel_posix == norm or rel_posix.startswith(f"{norm}/"))
+        and (norm == "." or rel_posix == norm or rel_posix.startswith(f"{norm}/"))
         for r in code_roots
     )
 
@@ -71,55 +78,21 @@ def _assert_no_symlink_inside(path: Path, root: Path) -> None:
         raise ValueError(f"Path escapes repo root {resolved_root}: {path}")
 
 
-def _git_diff_against_base(
-    repo_root: Path, base_revision: str, *, respect_gitignore: bool
-) -> tuple[list[str], list[str]]:
-    diff_p = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-status", "-z", base_revision, "--"],
-        capture_output=True, check=False,
+def _git(root: Path, *args: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(root), *args],
+        stderr=subprocess.PIPE,
     )
-    if diff_p.returncode != 0:
-        raise RuntimeError(
-            f"git diff against {base_revision!r} failed: "
-            f"{diff_p.stderr.decode('utf-8', errors='replace')}"
-        )
-    tokens = diff_p.stdout.decode("utf-8", errors="surrogateescape").split("\0")
-    modified, deleted, idx = set[str](), set[str](), 0
-    while idx < len(tokens):
-        status = tokens[idx]
-        idx += 1
-        if not status:
-            continue
-        code = status[0]
-        if code in ("R", "C"):
-            if idx + 1 >= len(tokens):
-                break
-            old_p, new_p = tokens[idx].replace("\\", "/"), tokens[idx + 1].replace("\\", "/")
-            idx += 2
-            if code == "R" and old_p:
-                deleted.add(old_p)
-            if new_p:
-                modified.add(new_p)
-        else:
-            if idx >= len(tokens):
-                break
-            p = tokens[idx].replace("\\", "/")
-            idx += 1
-            if p:
-                (deleted if code == "D" else modified).add(p)
 
-    u_cmd = ["git", "-C", str(repo_root), "ls-files", "--others", "--full-name", "-z"]
-    if respect_gitignore:
-        u_cmd.append("--exclude-standard")
-    u_p = subprocess.run(u_cmd, capture_output=True, check=False)
-    if u_p.returncode != 0:
-        raise RuntimeError(
-            f"git ls-files failed in {repo_root}: {u_p.stderr.decode('utf-8', errors='replace')}"
-        )
-    for raw_u in u_p.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
-        if raw_u:
-            modified.add(raw_u.replace("\\", "/"))
-    return sorted(modified), sorted(deleted - modified)
+
+def _git_diff(root: Path, revision: str) -> tuple[set[str], set[str]]:
+    # Renames are a deletion and an addition, even across code root boundaries.
+    raw = _git(root, "diff", "--name-status", "--no-renames", "-z", revision, "--")
+    fields = iter(raw.decode("utf-8").split("\0")[:-1])
+    modified, deleted = set[str](), set[str]()
+    for status, path in zip(fields, fields, strict=True):
+        (deleted if status == "D" else modified).add(check_manifest_relpath(path))
+    return modified, deleted
 
 
 def _git_dirty_paths(
@@ -138,7 +111,11 @@ def _git_dirty_paths(
                 f"Base image_revision {rev!r} not found in git history of {root}; "
                 "fetch the commit or update env.lock.json before running dirty push."
             )
-        return _git_diff_against_base(root, rev, respect_gitignore=respect_gitignore)
+        modified, deleted = _git_diff(root, rev)
+        flags = ["--exclude-standard"] if respect_gitignore else []
+        untracked = _git(root, "ls-files", "--others", "--full-name", "-z", *flags)
+        modified.update(untracked.decode("utf-8").split("\0")[:-1])
+        return sorted(modified), sorted(deleted - modified)
     cmd = ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
     if not respect_gitignore:
         cmd.append("--ignored=matching")
@@ -168,6 +145,51 @@ def _git_dirty_paths(
     return sorted(modified), sorted(deleted - modified)
 
 
+def _pinned_paths(root: Path, revision: str) -> dict[str, tuple[str, ...]]:
+    if not _git(root, "ls-tree", revision, "--", "platform.toml"):
+        return {}
+    raw = _git(root, "cat-file", "blob", f"{revision}:platform.toml")
+    envs = tomllib.loads(raw.decode()).get("envs", {})
+    return {
+        name: env_lockfiles(env["lockfiles"]) for name, env in envs.items() if "lockfiles" in env
+    }
+
+
+def committed_paths(
+    root: Path, base: str, head: str, lockfiles: Sequence[str] = (),
+) -> tuple[list[str], list[str]] | None:
+    """Return the exact commit delta, or None if ancestry or environment parity fails."""
+    if not validate_git_revision(base) or not validate_git_revision(head):
+        return None
+    try:
+        _git(root, "merge-base", "--is-ancestor", base, head)
+    except subprocess.CalledProcessError:
+        return None
+    modified, deleted = _git_diff(root, f"{base}..{head}")
+    protected = {"worker/Containerfile.work", "env.lock.json", *env_lockfiles(lockfiles)}
+    changed = modified | deleted
+    pins = _pinned_paths(root, head)
+    if "platform.toml" in changed and pins != _pinned_paths(root, base):
+        return None
+    for paths in pins.values():
+        protected.update(paths)
+    if any(
+        p in protected or p.endswith(".lock") or Path(p).name == "pyproject.toml"
+        for p in changed
+    ):
+        return None
+    return sorted(modified), sorted(deleted)
+
+
+def _blob(root: Path, head: str, path: str) -> tuple[str, int, int]:
+    entry = _git(root, "ls-tree", "-lz", head, "--", path)
+    meta, name = entry.removesuffix(b"\0").split(b"\t", 1)
+    mode, kind, oid, size = meta.split()
+    if name.decode() != path or mode not in (b"100644", b"100755") or kind != b"blob":
+        raise IntegrityError(f"Expected a regular Git blob for {path!r}")
+    return oid.decode("ascii"), int(size), int(mode, 8) & 0o777
+
+
 def pack_git_dirty_bundle(
     repo_root: Path,
     *,
@@ -176,13 +198,21 @@ def pack_git_dirty_bundle(
     respect_gitignore: bool = True,
     max_dirty_bundle_mb: int = 25,
     base_revision: str = "",
+    committed_head: str = "",
+    lockfiles: Sequence[str] = (),
 ) -> tuple[ArtifactRef | None, tuple[str, ...]]:
-    """Build deterministic bounded `.tar` of git-modified/untracked files under `code_roots`."""
+    """Pack a pinned commit delta, or the dirty worktree when no commit is supplied."""
     root = resolve_git_toplevel(repo_root)
-    raw_mod, raw_del = _git_dirty_paths(
-        root, respect_gitignore=respect_gitignore, base_revision=base_revision
-    )
-    files: list[tuple[str, Path]] = []
+    if committed_head:
+        delta = committed_paths(root, base_revision, committed_head, lockfiles)
+        if delta is None:
+            raise IntegrityError("Ineligible committed overlay")
+        raw_mod, raw_del = delta
+    else:
+        raw_mod, raw_del = _git_dirty_paths(
+            root, respect_gitignore=respect_gitignore, base_revision=base_revision
+        )
+    files: list[tuple[str, Path | str, int, int]] = []
     deleted = [
         check_manifest_relpath(rel)
         for rel in raw_del
@@ -192,6 +222,9 @@ def pack_git_dirty_bundle(
         if ".git" in rel.split("/") or not _matches_code_roots(rel, code_roots):
             continue
         checked = check_manifest_relpath(rel)
+        if committed_head:
+            files.append((checked, *_blob(root, committed_head, checked)))
+            continue
         target = _entry_target(root, checked)
         _assert_no_symlink_inside(target, root)
         if not target.exists():
@@ -202,25 +235,27 @@ def pack_git_dirty_bundle(
             continue
         if not target.is_file():
             raise ValueError(f"Non-regular file not allowed in dirty bundle: {target}")
-        files.append((checked, target))
+        files.append((checked, target, target.stat().st_size, 0o644))
 
     files.sort(key=lambda item: item[0])
-    total = sum(fp.stat().st_size for _, fp in files)
+    total = sum(size for _, _, size, _ in files)
     if total > max_dirty_bundle_mb * 1024 * 1024:
         raise BundleLimitError(
             f"Dirty code bundle is {total / (1024 * 1024):.2f} MiB, "
             f"exceeding max_dirty_bundle_mb={max_dirty_bundle_mb} MiB"
         )
-    if not files:
+    # Even an empty committed delta must reach a verifying worker (versioned RunSpec).
+    if not files and (deleted or not committed_head):
         return None, tuple(sorted(set(deleted)))
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
-        for rel, fp in files:
+        for rel, fp, size, mode in files:
             info = tarfile.TarInfo(name=rel)
-            info.size, info.mtime, info.uid, info.gid = fp.stat().st_size, 0, 0, 0
-            info.uname, info.gname, info.mode, info.type = "", "", 0o644, tarfile.REGTYPE
-            with fp.open("rb") as fh:
+            info.size, info.mode = size, mode
+            with fp.open("rb") if isinstance(fp, Path) else io.BytesIO(
+                _git(root, "cat-file", "blob", fp)
+            ) as fh:
                 tf.addfile(info, fileobj=fh)
     return cas_client.put_bytes(buf.getvalue(), media_type=_TAR_MT), tuple(sorted(set(deleted)))
 
@@ -257,7 +292,7 @@ def extract_dirty_overlay(
     dst_root.mkdir(parents=True, exist_ok=True)
 
     for rel, fp in walk_regular_files(src_root, prune_git=True):
-        if "__pycache__" not in rel.split("/"):
+        if not _is_bytecode(rel):
             safe_link_or_copy(fp, _entry_target(dst_root, rel))
 
     for rel in deleted_paths:
@@ -276,6 +311,8 @@ def extract_dirty_overlay(
             if not (member.isfile() or member.isdir()):
                 raise IntegrityError(f"Special file not allowed in dirty bundle: {member.name!r}")
             rel = _assert_safe_tar_relpath(member.name, is_dir=member.isdir())
+            if _is_bytecode(rel):
+                raise IntegrityError("Compiled Python caches cannot be overlaid")
             target = _entry_target(dst_root, rel)
             cur = target.parent
             while cur != dst_root and cur != cur.parent:
@@ -307,5 +344,5 @@ def extract_dirty_overlay(
                             f"Dirty bundle stream exceeded limit ({max_extract_bytes} bytes)"
                         )
                     out_fh.write(chunk)
-            os.chmod(target, 0o644)
+            os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
     return dst_root

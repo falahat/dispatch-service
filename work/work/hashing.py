@@ -239,6 +239,8 @@ def transitive_module_paths(
     dynamic_modules: Sequence[str] = (), include_ancestor_inits: bool = False,
     reject_symlinks: bool = False, module_paths: dict[str, Path] | None = None,
 ) -> list[Path]:
+    # A checkout can change the module set within a single directory timestamp tick.
+    PathFinder.invalidate_caches()
     raw_entry, roots = _resolve_roots(fn, project_roots)
     entries = {fn.__module__: raw_entry}
     for name in dynamic_modules:

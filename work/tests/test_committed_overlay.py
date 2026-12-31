@@ -377,7 +377,9 @@ def test_namespace_parent_is_hashed(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     entry = importlib.import_module("namespace_entry")
     del sys.modules["namespace_entry"]
     before, files = work.stage_code_digest(entry.run, project_roots=[tmp_path])
+    stamp = tmp_path.stat()
     (tmp_path / "optional_namespace").mkdir()
+    os.utime(tmp_path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     assert work.stage_code_digest(entry.run, project_roots=[tmp_path])[0] != before
     assert "pkg/__init__.py" in files
 

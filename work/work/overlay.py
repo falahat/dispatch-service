@@ -9,18 +9,20 @@ import subprocess
 import tarfile
 import tomllib
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from .config import env_lockfiles, validate_git_revision
 from .gcs import GcsCasClient
 from .io import check_manifest_relpath, walk_regular_files
 from .store import _entry_target, _unlink_force, safe_link_or_copy, safe_rmtree
-from .types import ArtifactRef, BundleLimitError, IntegrityError
+from .types import ArtifactRef, BundleLimitError, DirtyTreeError, IntegrityError
 
 _TAR_MT = "application/x-tar"
 _WIN_DRIVE_PREFIX_RE = re.compile(r"\A[A-Za-z]:")
 _DEFAULT_MAX_OVERLAY_BYTES = 256 * 1024 * 1024
 _ALWAYS_INCLUDE_ROOT_FILES: frozenset[str] = frozenset({"models.lock.json", "platform.toml"})
+_Delta = tuple[Sequence[str], Sequence[str]]
 
 
 def resolve_git_toplevel(path: Path) -> Path:
@@ -155,18 +157,13 @@ def _pinned_paths(root: Path, revision: str) -> dict[str, tuple[str, ...]]:
     }
 
 
-def committed_paths(
-    root: Path, base: str, head: str, lockfiles: Sequence[str] = (),
-) -> tuple[list[str], list[str]] | None:
-    """Return the exact commit delta, or None if ancestry or environment parity fails."""
-    if not validate_git_revision(base) or not validate_git_revision(head):
-        return None
+def _commit_delta(root: Path, base: str, head: str) -> _Delta | None:
     try:
         _git(root, "merge-base", "--is-ancestor", base, head)
-    except subprocess.CalledProcessError:
-        return None
+    except subprocess.CalledProcessError as exc:
+        raise DirtyTreeError("Cannot establish image ancestry") from exc
     modified, deleted = _git_diff(root, f"{base}..{head}")
-    protected = {"worker/Containerfile.work", "env.lock.json", *env_lockfiles(lockfiles)}
+    protected = {"worker/Containerfile.work", "env.lock.json"}
     changed = modified | deleted
     pins = _pinned_paths(root, head)
     if "platform.toml" in changed and pins != _pinned_paths(root, base):
@@ -178,7 +175,28 @@ def committed_paths(
         for p in changed
     ):
         return None
-    return sorted(modified), sorted(deleted)
+    return tuple(sorted(modified)), tuple(sorted(deleted))
+
+
+_cached_delta = lru_cache(_commit_delta)
+
+
+def committed_paths(
+    root: Path, base: str, head: str, lockfiles: Sequence[str] = (),
+) -> _Delta | None:
+    if not validate_git_revision(base) or not validate_git_revision(head):
+        return None
+    # Cache only full Git object IDs. Abbreviations can become ambiguous after a fetch.
+    full_ids = len(base) == len(head) and len(head) in (40, 64)
+    lookup = _cached_delta if full_ids else _commit_delta
+    try:
+        delta = lookup(root, base, head)
+    except DirtyTreeError:
+        return None
+    pins = set(env_lockfiles(lockfiles))
+    if delta and pins and any(pins.intersection(paths) for paths in delta):
+        return None
+    return delta
 
 
 def _blob(root: Path, head: str, path: str) -> tuple[str, int, int]:
@@ -213,11 +231,11 @@ def pack_git_dirty_bundle(
             root, respect_gitignore=respect_gitignore, base_revision=base_revision
         )
     files: list[tuple[str, Path | str, int, int]] = []
-    deleted = [
+    deleted = tuple(
         check_manifest_relpath(rel)
         for rel in raw_del
         if ".git" not in rel.split("/") and _matches_code_roots(rel, code_roots)
-    ]
+    )
     for rel in raw_mod:
         if ".git" in rel.split("/") or not _matches_code_roots(rel, code_roots):
             continue
@@ -237,7 +255,6 @@ def pack_git_dirty_bundle(
             raise ValueError(f"Non-regular file not allowed in dirty bundle: {target}")
         files.append((checked, target, target.stat().st_size, 0o644))
 
-    files.sort(key=lambda item: item[0])
     total = sum(size for _, _, size, _ in files)
     if total > max_dirty_bundle_mb * 1024 * 1024:
         raise BundleLimitError(
@@ -246,7 +263,7 @@ def pack_git_dirty_bundle(
         )
     # Even an empty committed delta must reach a verifying worker (versioned RunSpec).
     if not files and (deleted or not committed_head):
-        return None, tuple(sorted(set(deleted)))
+        return None, deleted
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
@@ -257,7 +274,7 @@ def pack_git_dirty_bundle(
                 _git(root, "cat-file", "blob", fp)
             ) as fh:
                 tf.addfile(info, fileobj=fh)
-    return cas_client.put_bytes(buf.getvalue(), media_type=_TAR_MT), tuple(sorted(set(deleted)))
+    return cas_client.put_bytes(buf.getvalue(), media_type=_TAR_MT), deleted
 
 
 def _assert_safe_tar_relpath(name: str, *, is_dir: bool) -> str:

@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
@@ -360,6 +360,14 @@ def sync_telemetry_from_target(cas_client: GcsCasClient, store: Store) -> int:
     return inserted
 
 
+def _committed_head(env: ResolvedEnv) -> str:
+    return "" if env.is_dirty or git_revision_matches(env.head_sha, env.image_rev) else env.head_sha
+
+
+def _stage_ref(stage: Stage[Any, Any]) -> str:
+    return f"{stage.fn.__module__}:{stage.fn.__qualname__}"
+
+
 class CloudRunPushExecutor(GcsTargetCacheClient):
     """Pure push-only Cloud Run Jobs executor (zero Bigboi, zero pull-runners)."""
 
@@ -619,6 +627,14 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         clone.clean = False
         return clone
 
+    def _stage_digests(self, stages: Iterable[Stage[Any, Any]]) -> dict[str, str]:
+        digests: dict[str, str] = {}
+        for stage in stages:
+            ref = _stage_ref(stage)
+            if ref not in digests:
+                digests[ref] = target_digest(stage, self.repo_root)
+        return digests
+
     def _prepare_target_validation(
         self,
         target_obj: Stage[Any, Any] | Workflow[Any, Any],
@@ -628,7 +644,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         cost_estimate_usd: Decimal | None,
         *,
         env_info: ResolvedEnv,
-    ) -> tuple[Resources | None, tuple[TargetSpec, ...], Decimal | None, Sequence[Stage[Any, Any]]]:
+    ) -> tuple[Resources | None, tuple[TargetSpec, ...], Decimal | None, Iterable[Stage[Any, Any]]]:
         """Validate target capabilities and compute cost estimate OUTSIDE `_budget_ledger._lock`."""
         if cost_estimate_usd is not None and (
             cost_estimate_usd.is_nan()
@@ -663,9 +679,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 f"Target {self.target.name!r} egress={self.target.egress!r} "
                 f"does not match env {env_spec.name!r} egress={env_spec.egress!r}"
             )
-        committed = not env_info.is_dirty and not git_revision_matches(
-            env_info.head_sha, env_info.image_rev
-        )
+        committed = _committed_head(env_info)
         if self.local_store is None and not committed:
             return None, (t_spec,), None, ()
         # Only committed overlays require a complete workflow trace before dispatch.
@@ -700,7 +714,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             )
             if committed and not planner.traced_complete:
                 raise IntegrityError("Cannot verify all stages in a partial workflow trace")
-            stages = [node.stage for node in planner.traced_nodes] if committed else []
+        stages = (n.stage for n in planner.traced_nodes) if committed else ()
         return None, (t_spec,), wf_est.cost_usd, stages
 
     def _check_budget_locked(
@@ -735,7 +749,8 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         resolved_env_spec: EnvSpec,
         target_ref: str,
         target_obj_or_op: Stage[Any, Any] | Workflow[Any, Any] | str,
-        stages: Sequence[Stage[Any, Any]],
+        stages: Iterable[Stage[Any, Any]],
+        probed_digest: str | None = None,
         build_payload: Callable[
             [], tuple[dict[str, Any], dict[str, Any], tuple[SubgraphStepSpec, ...]]
         ],
@@ -779,12 +794,10 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
 
             # The SDK's built-in smoke test never runs project code.
             application = target_ref != CLOUDRUN_SMOKE_TARGET_REF
-            committed_head = ""
+            committed_head = _committed_head(env_info)
             if not is_dirty and env_info.image_rev:
                 if check_git_state(self.repo_root) != (False, head_sha):
                     raise IntegrityError("Git state changed during clean submission")
-                if not git_revision_matches(head_sha, env_info.image_rev):
-                    committed_head = head_sha
             dirty_bundle_ref, dirty_deleted = (
                 pack_git_dirty_bundle(
                     self.repo_root,
@@ -801,16 +814,13 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             )
 
             expected = None
-            stage_digests: dict[str, str] = {}
             if application and (
                 isinstance(target_obj_or_op, Stage)
                 or (committed_head and isinstance(target_obj_or_op, Workflow))
             ):
-                expected = target_digest(target_obj_or_op, self.repo_root)
-            for stage in stages:
-                ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
-                if ref not in stage_digests:
-                    stage_digests[ref] = target_digest(stage, self.repo_root)
+                expected = probed_digest
+                if expected is None:
+                    expected = target_digest(target_obj_or_op, self.repo_root)
 
             run_id = uuid.uuid4().hex
             spec_relpath = f"runs/{run_id}/request.json"
@@ -835,7 +845,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 git_sha=head_sha,
                 steps=wire_steps,
                 expected_stage_code_digest=expected,
-                stage_digests=stage_digests,
+                stage_digests=self._stage_digests(stages),
             )
             self.cas_client.write_json(spec_obj, spec.to_dict())
 
@@ -1072,8 +1082,9 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         is_dirty = env_info.is_dirty
         head_sha = env_info.head_sha
 
+        probed_digest = None
         if isinstance(target_obj, Stage) and not skip_cache_check:
-            ak, _, _ = self.compute_stage_action_key(
+            ak, _, components = self.compute_stage_action_key(
                 target_obj, (), dict(call_kwargs),
                 env_compat=env_compat, is_dirty=is_dirty,
             )
@@ -1111,6 +1122,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 return CloudRunRunOutcome(
                     hit_run_id, self.target.name, "", True, 0, hit_res, 0.0, views
                 )
+            probed_digest = components["stage_code_digest"]
 
         # Estimate & validate target outside lock so dry-run trace / I/O never holds budget lock.
         ledger = self._budget_ledger
@@ -1141,6 +1153,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             target_ref=target_ref,
             target_obj_or_op=target_obj,
             stages=stages,
+            probed_digest=probed_digest,
             build_payload=_build_single_payload,
             eff_budget=eff_budget,
             task_timeout_s=task_timeout_s,
@@ -1209,7 +1222,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         ):
             wire_steps: list[SubgraphStepSpec] = []
             for idx, st_in in enumerate(steps):
-                st_ref = f"{st_in.stage.fn.__module__}:{st_in.stage.fn.__qualname__}"
+                st_ref = _stage_ref(st_in.stage)
                 st_inputs, st_params = encode_call_kwargs(
                     st_in.stage.fn,
                     st_in.bound_args,
@@ -1234,7 +1247,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             resolved_env_spec=resolved_env_spec,
             target_ref=SUBGRAPH_TARGET_REF,
             target_obj_or_op="+".join(s.stage.op for s in steps),
-            stages=[s.stage for s in steps],
+            stages=(s.stage for s in steps),
             build_payload=_build_subgraph_payload,
             eff_budget=eff_budget,
             task_timeout_s=task_timeout_s,
@@ -1246,8 +1259,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
 
     def run(self, stage: Stage[Any, R], args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
         bound = stage.bind_arguments(*args, **kwargs)
-        ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
-        outcome = self.execute_target(ref, stage, bound)
+        outcome = self.execute_target(_stage_ref(stage), stage, bound)
         return cast(
             R,
             reconstruct_stage_output(
@@ -1262,7 +1274,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
     ) -> CacheHit[R] | SubmittedJob[R]:
         bound = stage.bind_arguments(*args, **kwargs)
         outcome = self.execute_target(
-            f"{stage.fn.__module__}:{stage.fn.__qualname__}",
+            _stage_ref(stage),
             stage,
             bound,
             budget_usd=budget_usd,

@@ -9,33 +9,15 @@ import shutil
 import subprocess
 import sys
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-from test_cloudrun_push import (
-    FsGcsTransport,
-    SimulatedCloudRunTransport,
-    _init_demo_repo,
-    _make_target,
-)
+import test_cloudrun_push as demo
 
-from work import (
-    CloudRunPushExecutor,
-    DirtyTreeError,
-    EnvLock,
-    EnvLockEntry,
-    EnvSpec,
-    File,
-    GcsCasClient,
-    IntegrityError,
-    PlatformConfig,
-    RunSpec,
-    execute_run_spec,
-    pack_git_dirty_bundle,
-    stage_code_digest,
-    wire,
-)
+import work
+from work import File, IntegrityError, PlatformConfig, RunSpec, wire
 from work.executor import ensure_clean_or_warn
 
 
@@ -44,6 +26,15 @@ def _commit(repo: Path) -> str:
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "update"], check=True)
     return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+
+def _replay(tmp_path: Path, spec: RunSpec) -> work.RunResult:
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(spec.to_dict()))
+    return work.execute_run_spec(
+        request, app_src=tmp_path / "app",
+        cas_dir=tmp_path / "cas", backing_dir=tmp_path / "backing",
+    )
 
 
 def test_cannot_evict_running_sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -80,7 +71,7 @@ def test_child_inherits_nested_import_and_namespace_cleanup(
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.syspath_prepend(str(app))
     stage = importlib.import_module("nsdemo.step").run
-    digest, files = stage_code_digest(stage.fn, project_roots=[app])
+    digest, files = work.stage_code_digest(stage.fn, project_roots=[app])
     assert ("nsdemo/value.py" if duplicate else "src/nsdemo/value.py") in files
     del sys.modules["nsdemo.step"]
     monkeypatch.setitem(sys.modules, "nsdemo.step", None)
@@ -88,11 +79,7 @@ def test_child_inherits_nested_import_and_namespace_cleanup(
         "child", "nsdemo.step:run", {}, {}, False, dirty_deleted_paths=("old",),
         expected_stage_code_digest=digest,
     )
-    request = tmp_path / "request.json"
-    request.write_text(json.dumps(spec.to_dict()))
-    result = execute_run_spec(
-        request, cas_dir=tmp_path / "cas", backing_dir=tmp_path / "backing", app_src=app
-    )
+    result = _replay(tmp_path, spec)
     child_file = Path(result.stage_meta["result"]["__val__"])
     root = tmp_path / "src_child"
     assert child_file == (root if duplicate else root / "src") / "nsdemo/value.py"
@@ -135,7 +122,7 @@ def test_integrity_error_before_execution_or_ac(
     monkeypatch.syspath_prepend(str(app))
     monkeypatch.syspath_prepend(str(src))
     stage = importlib.import_module("guard").run
-    digest, files = stage_code_digest(stage.fn, project_roots=[app])
+    digest, files = work.stage_code_digest(stage.fn, project_roots=[app])
     assert "src/helper.py" in files and "helper.py" not in files
     bad = "sha256:" + "0" * 64
     if failure in ("base_src", "external"):
@@ -162,19 +149,14 @@ def test_integrity_error_before_execution_or_ac(
             ),
             stage_digests={"guard:run": digest, "guard:later": bad},
         )
-    request = tmp_path / "request.json"
-    request.write_text(json.dumps(spec.to_dict()))
     with pytest.raises(IntegrityError, match="digest mismatch|did not load"):
-        execute_run_spec(request, cas_dir=tmp_path / "cas", backing_dir=backing, app_src=app)
+        _replay(tmp_path, spec)
     assert not marker.exists()
     assert not (backing / "ac").exists()
 
 
-def test_clean_commit_nested_src_cache_and_data_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, app = tmp_path / "repo", tmp_path / "app"
-    _init_demo_repo(repo)
+def _bake_nested_app(repo: Path, app: Path) -> str:
+    demo._init_demo_repo(repo)
     (repo / "src").mkdir()
     (repo / "crdemo").rename(repo / "src/crdemo")
     pkg = repo / "src/crdemo"
@@ -207,11 +189,20 @@ def test_clean_commit_nested_src_cache_and_data_file(
     )
     base = _commit(repo)
     shutil.copytree(repo, app, ignore=shutil.ignore_patterns(".git"))
-    target, gcs = _make_target(), FsGcsTransport(tmp_path / "gcs")
-    env = EnvSpec("demo", "img", "cpu", code_roots=("src",))
+    return base
+
+
+def test_clean_commit_nested_src_cache_and_data_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, app = tmp_path / "repo", tmp_path / "app"
+    base = _bake_nested_app(repo, app)
+    pkg = repo / "src/crdemo"
+    target, gcs = demo._make_target(), demo.FsGcsTransport(tmp_path / "gcs")
+    env = work.EnvSpec("demo", "img", "cpu", code_roots=("src",))
     platform = PlatformConfig("test", "demo", envs={"demo": env}, targets={target.name: target})
-    lock = EnvLock({"demo": EnvLockEntry("demo", "img", "key", "cpu", "deps", image_revision=base)})
-    jobs = SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "cas", app_src=app)
+    entry = work.EnvLockEntry("demo", "img", "key", "cpu", "deps", image_revision=base)
+    jobs = demo.SimulatedCloudRunTransport(gcs, container_cas_dir=tmp_path / "cas", app_src=app)
     raw = tmp_path / "input"
     raw.write_bytes(b"test")
     mid = File.from_path(raw)
@@ -221,18 +212,18 @@ def test_clean_commit_nested_src_cache_and_data_file(
     monkeypatch.syspath_prepend(str(app / "src"))
     for name in ("crdemo.s1", "crdemo.asset", "crdemo"):
         del sys.modules[name]
-    with GcsCasClient(target.bucket, target.cas_prefix, transport=gcs) as cas:
-        ex = CloudRunPushExecutor(
-            target, platform, env_lock=lock, repo_root=repo, cas_client=cas,
-            job_transport=jobs, budget_usd=Decimal("5"), poll_interval_s=0,
+    with work.GcsCasClient(target.bucket, target.cas_prefix, transport=gcs) as cas:
+        ex = work.CloudRunPushExecutor(
+            target, platform, env_lock=work.EnvLock({"demo": entry}), repo_root=repo,
+            cas_client=cas, job_transport=jobs, budget_usd=Decimal("5"), poll_interval_s=0,
         )
         first = ex.execute_target("crdemo.s1:ingest", ingest, {"raw": mid})
         old = ex.execute_target("crdemo.asset:read", asset, {})
         assert not first.cached and old.result.stage_meta["result"]["__val__"] == "old"
         source = pkg / "s2.py"
         source.write_text(source.read_text().replace("T_CLEAN", "T_NEW"))
-        (repo / "src/crdemo/asset.js").write_bytes(b"new")
-        (repo / "src/crdemo/s3.py").unlink()
+        (pkg / "asset.js").write_bytes(b"new")
+        (pkg / "s3.py").unlink()
         head = _commit(repo)
         assert ex.execute_target("crdemo.s1:ingest", ingest, {"raw": mid}).cached
         assert len(jobs.starts) == 2
@@ -253,10 +244,9 @@ def test_clean_commit_nested_src_cache_and_data_file(
         spec = RunSpec.from_dict(request)
         assert not spec.dirty and spec.git_sha == head
         assert spec.dirty_deleted_paths == ("src/crdemo/s3.py",)
-        with pytest.raises(IntegrityError):
-            RunSpec.from_dict({**request, "expected_stage_code_digest": None})
-        with pytest.raises(IntegrityError):
-            RunSpec.from_dict({**request, "kind": "work_run_spec/v0"})
+        for invalid in ({"expected_stage_code_digest": None}, {"kind": "work_run_spec/v0"}):
+            with pytest.raises(IntegrityError):
+                RunSpec.from_dict({**request, **invalid})
         assert ex.execute_target("crdemo.s2:transform", transform, {"mid": mid}).cached
         new = ex.execute_target("crdemo.asset:read", asset, {})
         assert not new.cached and new.result.stage_meta["result"]["__val__"] == "new"
@@ -273,26 +263,26 @@ def test_clean_commit_nested_src_cache_and_data_file(
         assert workflow.result.stage_meta["result"]["__val__"] == "new"
         ex.clean = False
         assert len(gcs.list_objects(target.bucket, f"{target.cas_prefix}/ac/clean/")) == 4
-        (repo / "src/crdemo/asset.js").write_bytes(b"dirty")
+        (pkg / "asset.js").write_bytes(b"dirty")
         # The pinned tar stays identical even after a worktree edit.
-        assert pack_git_dirty_bundle(
+        assert work.pack_git_dirty_bundle(
             repo, cas_client=cas, base_revision=base, committed_head=head, code_roots=("src",),
         ) == (spec.dirty_bundle_ref, spec.dirty_deleted_paths)
         dirty = ex.execute_target("crdemo.asset:read", asset, {})
         assert dirty.result.stage_meta["result"]["__val__"] == "dirty"
         assert len(gcs.list_objects(target.bucket, f"{target.cas_prefix}/ac/dirty/")) == 1
         ex.clean = True
-        with pytest.raises(DirtyTreeError):
+        with pytest.raises(work.DirtyTreeError):
             ex.execute_target("crdemo.asset:read", asset, {})
 
 
 @pytest.mark.parametrize("path", [
     "worker/env.lock", "worker/Containerfile.work", "pyproject.toml",
-    "deps/pins.txt", "platform.toml",
+    "deps/pins.txt", "platform.toml", "custom.txt",
 ])
 def test_lock_changes_are_dirty(tmp_path: Path, path: str) -> None:
     repo = tmp_path / "repo"
-    _init_demo_repo(repo)
+    demo._init_demo_repo(repo)
     (repo / "platform.toml").write_text('[envs.demo]\nlockfiles = ["deps/pins.txt"]\n')
     base = _commit(repo)
     (repo / path).parent.mkdir(exist_ok=True)
@@ -301,15 +291,18 @@ def test_lock_changes_are_dirty(tmp_path: Path, path: str) -> None:
     else:
         (repo / path).write_text("changed")
     _commit(repo)
-    assert ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=False)[0]
-    with pytest.raises(DirtyTreeError):
+    pins: tuple[str, ...] = ()
+    if path == "custom.txt":
+        # The same Git delta can be clean for one environment and pinned by another.
         ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=True)
+        pins = (path,)
+    _assert_ineligible(repo, base, pins)
 
 
 @pytest.mark.parametrize("state", ["untracked", "staged", "non-ancestor"])
 def test_ineligible_git_state(tmp_path: Path, state: str) -> None:
     repo = tmp_path / "repo"
-    base = _init_demo_repo(repo)
+    base = demo._init_demo_repo(repo)
     (repo / "crdemo/new.py").write_bytes(b"pass")
     git = ["git", "-C", str(repo)]
     if state == "staged":
@@ -318,6 +311,11 @@ def test_ineligible_git_state(tmp_path: Path, state: str) -> None:
         head = _commit(repo)
         subprocess.run([*git, "switch", "--detach", base], check=True)
         base = head
-    assert ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=False)[0]
-    with pytest.raises(DirtyTreeError):
-        ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=True)
+    _assert_ineligible(repo, base)
+
+
+def _assert_ineligible(repo: Path, base: str, pins: tuple[str, ...] = ()) -> None:
+    check = partial(ensure_clean_or_warn, repo_root=repo, image_revision=base, lockfiles=pins)
+    assert check(clean_required=False)[0]
+    with pytest.raises(work.DirtyTreeError):
+        check(clean_required=True)

@@ -926,10 +926,10 @@ def test_container_infra_smoke_checks_pass_and_fail_loud(
     )
     orig_open = os.open
 
-    def _broken_o_excl(path: Any, flags: int, mode: int = 0o777) -> int:
+    def _broken_o_excl(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
         if "write_once_probe.bin" in str(path) and (flags & os.O_EXCL) and Path(path).exists():
             return orig_open(path, os.O_RDONLY)
-        return orig_open(path, flags, mode)
+        return orig_open(path, flags, mode, **kwargs)
 
     monkeypatch.setattr(os, "open", _broken_o_excl)
     with pytest.raises(RuntimeError, match="kernel/FUSE O_EXCL guard failed"):

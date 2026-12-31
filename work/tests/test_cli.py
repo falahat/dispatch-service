@@ -780,6 +780,15 @@ def test_cli_env_lock_preserves_image_ref_and_hashes_pip_lockfiles(tmp_path: Pat
     assert e1.image_ref == f"us-east4-docker.pkg.dev/demo/work/pose@{d1}"
     assert e1.uv_lock_slice_hash == h_ab
 
+    custom = tmp_path / "pins.txt"
+    custom.write_text("numpy==2.1.0")
+    args = ["env", "lock", "pose", "--digest", d1, "--platform", str(plat),
+            "--lock", str(tmp_path / "custom.json"), "--lockfile", str(custom)]
+    rc, _, err = _run_cli(args)
+    assert rc != 0 and "lockfiles" in err
+    plat.write_text(plat.read_text() + 'lockfiles = ["pins.txt"]\n')
+    assert _run_cli(args)[0] == 0
+
     # Re-locking with ONLY --digest MUST preserve image_ref prefix AND uv_lock_slice_hash!
     rc, _, err = _run_cli(
         [

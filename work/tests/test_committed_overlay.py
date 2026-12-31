@@ -284,6 +284,34 @@ def test_deleted_package_is_not_a_namespace(tmp_path: Path) -> None:
     assert not (out / "plugins").exists()
 
 
+@pytest.mark.parametrize("changed", ["config/custom.toml", "config/lock.json", "platform.toml"])
+def test_custom_config_change_is_dirty(tmp_path: Path, changed: str) -> None:
+    repo = tmp_path / "repo"
+    demo._init_demo_repo(repo)
+    (repo / "config").mkdir()
+    platform, lock = repo / "config/custom.toml", repo / "config/lock.json"
+    if changed == "platform.toml":
+        platform = repo / changed
+        (repo / ".gitignore").write_text("platform.toml\n")
+    platform.write_text("[envs.demo]\n")
+    base = _commit(repo)
+    if changed.endswith(".toml"):
+        platform.write_text('[envs.demo]\nbase_abi = "new"')
+        selected = work.EnvLock({"demo": work.EnvLockEntry("demo", "img", "key", "cpu", "deps",
+                                                          image_revision=base)})
+    else:
+        work.write_env_lock(lock, "demo", image_revision=base, image_digest="sha256:" + "1" * 64,
+                            base_abi="cpu", uv_lock_slice_hash="deps")
+        selected = work.load_env_lock(lock)
+    (repo / "crdemo/new.py").touch()
+    _commit(repo)
+    config = work.load_platform_config(platform)
+    if changed == "platform.toml":
+        platform.unlink()
+    with pytest.raises(work.DirtyTreeError):
+        work.validate_clean_env(config, "demo", repo_root=repo, env_lock=selected)
+
+
 def test_namespace_parent_is_hashed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "pkg/plugins").mkdir(parents=True)
     (tmp_path / "pkg/__init__.py").write_text("VALUE = 1")
@@ -319,6 +347,34 @@ def test_import_binding_changes_digest(tmp_path: Path, monkeypatch: pytest.Monke
     assert before != after
 
 
+def test_image_repin_preserves_dependencies(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    demo._init_demo_repo(repo)
+    pin = partial(work.write_env_lock, repo / "env.lock.json", "demo",
+                  base_abi="cpu", uv_lock_slice_hash="deps")
+    pin(image_digest="sha256:" + "1" * 64)
+    base = _commit(repo)
+    pin(image_digest="sha256:" + "2" * 64, image_revision=base)
+    _commit(repo)
+    ensure_clean_or_warn(repo_root=repo, image_revision=base, clean_required=True)
+    _assert_ineligible(repo, base, ("env.lock.json",))
+    pin(image_digest="sha256:" + "2" * 64, image_revision=base, cache_epoch=2)
+    _commit(repo)
+    _assert_ineligible(repo, base)
+
+
+@pytest.mark.parametrize("setting", ['base_abi = "new"', 'uv_lock_group = "new"', "cache_epoch = 2"])
+def test_environment_change_is_dirty(tmp_path: Path, setting: str) -> None:
+    repo = tmp_path / "repo"
+    demo._init_demo_repo(repo)
+    platform = repo / "platform.toml"
+    platform.write_text("[envs.demo]\n")
+    base = _commit(repo)
+    platform.write_text(f"[envs.demo]\n{setting}\n")
+    _commit(repo)
+    _assert_ineligible(repo, base)
+
+
 @pytest.mark.parametrize("path", [
     "worker/env.lock", "worker/Containerfile.work", "pyproject.toml",
     "deps/pins.txt", "platform.toml", "custom.txt",
@@ -342,12 +398,16 @@ def test_lock_changes_are_dirty(tmp_path: Path, path: str) -> None:
     _assert_ineligible(repo, base, pins)
 
 
-@pytest.mark.parametrize("state", ["untracked", "staged", "non-ancestor"])
+@pytest.mark.parametrize("state", ["untracked", "staged", "non-ancestor", "assume-unchanged"])
 def test_ineligible_git_state(tmp_path: Path, state: str) -> None:
     repo = tmp_path / "repo"
     base = demo._init_demo_repo(repo)
     (repo / "crdemo/new.py").write_bytes(b"pass")
     git = ["git", "-C", str(repo)]
+    if state == "assume-unchanged":
+        _commit(repo)
+        subprocess.run([*git, "update-index", "--assume-unchanged", "crdemo/new.py"], check=True)
+        (repo / "crdemo/new.py").write_text("changed = True")
     if state == "staged":
         subprocess.run([*git, "add", "-A"], check=True)
     if state == "non-ancestor":

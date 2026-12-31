@@ -1493,6 +1493,10 @@ def _cmd_env_lock(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> 
     spec = load_platform_config(Path(args.platform)).env_for(args.env_name)
     lock_path = Path(args.lock)
     existing = load_env_lock(lock_path).get(spec.name)
+    for path in args.lockfile or ([args.uv_lock] if args.uv_lock else []):
+        rel = Path(path).resolve().relative_to(_resolve_cli_repo_root(args)).as_posix()
+        if not rel.endswith(".lock") and rel not in spec.lockfiles:
+            raise ValueError(f"Declare {rel!r} in [envs.{spec.name}].lockfiles before locking")
     if args.lockfile:
         uv_hash = hash_lockfiles([Path(p) for p in args.lockfile], spec.uv_lock_group)
     elif args.uv_lock:

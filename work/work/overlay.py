@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import subprocess
@@ -11,6 +12,7 @@ import tomllib
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from .config import env_lockfiles, validate_git_revision
 from .gcs import GcsCasClient
@@ -147,14 +149,22 @@ def _git_dirty_paths(
     return sorted(modified), sorted(deleted - modified)
 
 
-def _pinned_paths(root: Path, revision: str) -> dict[str, tuple[str, ...]]:
+def _committed_envs(root: Path, revision: str) -> dict[str, dict[str, Any]]:
     if not _git(root, "ls-tree", revision, "--", "platform.toml"):
         return {}
     raw = _git(root, "cat-file", "blob", f"{revision}:platform.toml")
-    envs = tomllib.loads(raw.decode()).get("envs", {})
-    return {
-        name: env_lockfiles(env["lockfiles"]) for name, env in envs.items() if "lockfiles" in env
-    }
+    return dict(tomllib.loads(raw.decode()).get("envs", {}))
+
+
+def _lock_inputs(root: Path, revision: str) -> dict[str, Any]:
+    # Publishing an image changes its own pin after the source commit is baked.
+    # Keep every dependency and compatibility field in the comparison.
+    raw = _git(root, "cat-file", "blob", f"{revision}:env.lock.json")
+    lock: dict[str, Any] = json.loads(raw)
+    for env in lock["envs"].values():
+        for key in ("image_revision", "image_digest", "image_ref", "updated_ts"):
+            env.pop(key, None)
+    return lock
 
 
 def _commit_delta(root: Path, base: str, head: str) -> _Delta | None:
@@ -163,13 +173,19 @@ def _commit_delta(root: Path, base: str, head: str) -> _Delta | None:
     except subprocess.CalledProcessError as exc:
         raise DirtyTreeError("Cannot establish image ancestry") from exc
     modified, deleted = _git_diff(root, f"{base}..{head}")
-    protected = {"worker/Containerfile.work", "env.lock.json"}
+    protected = {"worker/Containerfile.work"}
     changed = modified | deleted
-    pins = _pinned_paths(root, head)
-    if "platform.toml" in changed and pins != _pinned_paths(root, base):
+    envs = _committed_envs(root, head)
+    if "platform.toml" in changed and envs != _committed_envs(root, base):
         return None
-    for paths in pins.values():
-        protected.update(paths)
+    if "env.lock.json" in changed:
+        try:
+            if _lock_inputs(root, base) != _lock_inputs(root, head):
+                return None
+        except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+    for env in envs.values():
+        protected.update(env_lockfiles(env.get("lockfiles", ())))
     if any(
         p in protected or p.endswith(".lock") or Path(p).name == "pyproject.toml"
         for p in changed
@@ -181,9 +197,26 @@ def _commit_delta(root: Path, base: str, head: str) -> _Delta | None:
 _cached_delta = lru_cache(_commit_delta)
 
 
+@lru_cache
+def _tree(root: Path, head: str) -> dict[str, bytes]:
+    entries = _git(root, "ls-tree", "-rlz", head).split(b"\0")[:-1]
+    return {name.decode(): meta for meta, name in (e.split(b"\t", 1) for e in entries)}
+
+
+def committed_files(root: Path, head: str) -> dict[str, bytes]:
+    if len(head) not in (40, 64):
+        head = _git(root, "rev-parse", "--verify", f"{head}^{{commit}}").decode().strip()
+    return _tree(root, head)
+
+
 def committed_paths(
     root: Path, base: str, head: str, lockfiles: Sequence[str] = (),
+    config_sources: Sequence[Path] = (),
 ) -> _Delta | None:
+    # An external config can be used at the exact image revision, but Git
+    # cannot prove it stayed unchanged across a committed overlay.
+    if any(not path.is_relative_to(root) for path in config_sources):
+        return None
     if not validate_git_revision(base) or not validate_git_revision(head):
         return None
     # Cache only full Git object IDs. Abbreviations can become ambiguous after a fetch.
@@ -193,17 +226,20 @@ def committed_paths(
         delta = lookup(root, base, head)
     except DirtyTreeError:
         return None
-    pins = set(env_lockfiles(lockfiles))
-    if delta and pins and any(pins.intersection(paths) for paths in delta):
+    if delta is None:
         return None
-    return delta
+    sources = {path.relative_to(root).as_posix() for path in config_sources}
+    pins = set(env_lockfiles(lockfiles))
+    if not (sources | pins).issubset(committed_files(root, head)):
+        return None
+    # Standard configs are checked by content. Explicit pins always protect the whole file.
+    pins.update(sources - {"platform.toml", "env.lock.json"})
+    return None if any(pins.intersection(paths) for paths in delta) else delta
 
 
 def _blob(root: Path, head: str, path: str) -> tuple[str, int, int]:
-    entry = _git(root, "ls-tree", "-lz", head, "--", path)
-    meta, name = entry.removesuffix(b"\0").split(b"\t", 1)
-    mode, kind, oid, size = meta.split()
-    if name.decode() != path or mode not in (b"100644", b"100755") or kind != b"blob":
+    mode, kind, oid, size = committed_files(root, head)[path].split()
+    if mode not in (b"100644", b"100755") or kind != b"blob":
         raise IntegrityError(f"Expected a regular Git blob for {path!r}")
     return oid.decode("ascii"), int(size), int(mode, 8) & 0o777
 
@@ -217,12 +253,12 @@ def pack_git_dirty_bundle(
     max_dirty_bundle_mb: int = 25,
     base_revision: str = "",
     committed_head: str = "",
-    lockfiles: Sequence[str] = (),
+    lockfiles: Sequence[str] = (), config_sources: Sequence[Path] = (),
 ) -> tuple[ArtifactRef | None, tuple[str, ...]]:
     """Pack a pinned commit delta, or the dirty worktree when no commit is supplied."""
     root = resolve_git_toplevel(repo_root)
     if committed_head:
-        delta = committed_paths(root, base_revision, committed_head, lockfiles)
+        delta = committed_paths(root, base_revision, committed_head, lockfiles, config_sources)
         if delta is None:
             raise IntegrityError("Ineligible committed overlay")
         raw_mod, raw_del = delta
@@ -253,7 +289,8 @@ def pack_git_dirty_bundle(
             continue
         if not target.is_file():
             raise ValueError(f"Non-regular file not allowed in dirty bundle: {target}")
-        files.append((checked, target, target.stat().st_size, 0o644))
+        stat = target.stat()
+        files.append((checked, target, stat.st_size, 0o755 if stat.st_mode & 0o111 else 0o644))
 
     total = sum(size for _, _, size, _ in files)
     if total > max_dirty_bundle_mb * 1024 * 1024:

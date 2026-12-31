@@ -728,19 +728,27 @@ def check_git_state(repo_root: Path) -> tuple[bool, str]:
     )
     if hd.returncode != 0:
         return True, ""
-    return bool(st.stdout), hd.stdout.strip().lower()
+    head = hd.stdout.strip().lower()
+    if st.stdout:
+        return True, head
+    # Git status can hide edits for assume-unchanged and skip-worktree entries.
+    index = subprocess.run(["git", "-C", root, "ls-files", "-vz"], capture_output=True)
+    hidden = any(not entry.startswith(b"H ") for entry in index.stdout.split(b"\0") if entry)
+    return index.returncode != 0 or hidden, head
 
 
 def ensure_clean_or_warn(
     *, repo_root: Path, clean_required: bool, image_revision: str = "",
     interactive: bool = True, identity_hex: str = "local", stderr: TextIO | None = None,
-    lockfiles: Sequence[str] = (),
+    lockfiles: Sequence[str] = (), config_sources: Sequence[Path] = (),
 ) -> tuple[bool, str]:
     is_dirty, head_sha = check_git_state(repo_root)
     norm_rev = validate_git_revision(image_revision)
     rev_mismatch = bool(norm_rev and not git_revision_matches(head_sha, norm_rev))
     if rev_mismatch and not is_dirty:
-        rev_mismatch = committed_paths(repo_root, norm_rev, head_sha, lockfiles) is None
+        rev_mismatch = committed_paths(
+            repo_root.resolve(), norm_rev, head_sha, lockfiles, config_sources
+        ) is None
     if clean_required:
         if is_dirty:
             raise DirtyTreeError(
@@ -802,7 +810,7 @@ def validate_clean_env(
         repo_root=repo_root,
         clean_required=True,
         image_revision=rev,
-        lockfiles=env_spec.lockfiles,
+        lockfiles=env_spec.lockfiles, config_sources=platform.config_sources(env_lock),
         interactive=False,
         identity_hex=identity_hex,
         stderr=stderr,

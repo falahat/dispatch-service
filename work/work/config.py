@@ -294,6 +294,10 @@ class PlatformConfig:
     jit_cache_prefix: str = "jit-cache"
     targets: dict[str, CloudRunTargetSpec] = field(default_factory=dict)
     default_policy: RoutingPolicy = "cheapest"
+    source_path: Path | None = field(default=None, repr=False, compare=False)
+
+    def config_sources(self, lock: EnvLock | None) -> tuple[Path, ...]:
+        return tuple(p for p in (self.source_path, lock.source_path if lock else None) if p)
 
     def __post_init__(self) -> None:
         if self.default_policy not in ("cheapest", "fastest"):
@@ -349,6 +353,7 @@ class EnvLockEntry:
 @dataclass(frozen=True)
 class EnvLock:
     envs: dict[str, EnvLockEntry] = field(default_factory=dict)
+    source_path: Path | None = field(default=None, repr=False, compare=False)
 
     def get(self, env_name: str) -> EnvLockEntry | None:
         return self.envs.get(env_name)
@@ -495,7 +500,7 @@ def load_platform_config(path: Path) -> PlatformConfig:
         dirty,
         str(raw.get("cache", {}).get("jit_cache_prefix", "jit-cache")),
         targets,
-        default_policy=default_policy,
+        default_policy=default_policy, source_path=path.resolve(),
     )
 
 
@@ -558,7 +563,8 @@ def load_env_lock(path: Path) -> EnvLock:
             str(k): EnvLockEntry.from_dict(str(k), v)
             for k, v in envs_raw.items()
             if isinstance(v, dict) and "image_digest" in v
-        }
+        },
+        source_path=lock_path.resolve(),
     )
 
 
@@ -599,4 +605,4 @@ def write_env_lock(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    return EnvLock(updated)
+    return EnvLock(updated, dest.resolve())

@@ -438,13 +438,13 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
     def resolve_env_and_dirty(self, env_name: str | None) -> ResolvedEnv:
         resolved = super().resolve_env_and_dirty(env_name)
         env = self.platform.env_for(env_name)
-        if (
-            resolved.image_rev and not self.clean and not resolved.is_dirty
-            and (self._explicit_dirty is False or env.lockfiles)
-        ):
+        if not resolved.image_rev or self.clean or resolved.is_dirty:
+            return resolved
+        sources = self.platform.config_sources(self.env_lock)
+        if self._explicit_dirty is False or (_committed_head(resolved) and (env.lockfiles or sources)):
             dirty, head = ensure_clean_or_warn(
                 repo_root=self.repo_root, clean_required=False, image_revision=resolved.image_rev,
-                lockfiles=env.lockfiles, interactive=self.interactive,
+                lockfiles=env.lockfiles, config_sources=sources, interactive=self.interactive,
                 identity_hex=self.identity_hex, stderr=self.stderr,
             )
             return resolved._replace(is_dirty=dirty, head_sha=head)

@@ -1497,8 +1497,6 @@ def _cmd_env_lock(args: argparse.Namespace, stdout: TextIO, _stderr: TextIO) -> 
         uv_hash = hash_lockfiles([Path(p) for p in args.lockfile], spec.uv_lock_group)
     elif args.uv_lock:
         uv_hash = hash_uv_lock_slice(Path(args.uv_lock), spec.uv_lock_group)
-    elif spec.lockfiles or Path(args.platform).with_name("uv.lock").is_file():
-        uv_hash = spec.dependency_hash(Path(args.platform).resolve().parent)
     elif existing is not None and existing.uv_lock_slice_hash:
         uv_hash = existing.uv_lock_slice_hash
     else:

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .hashing import canonical_json, sha256_bytes
-from .io import check_manifest_relpath
 from .types import EgressPolicy, validate_digest
 
 TargetTier = Literal["cloud", "lan", "local"]
@@ -158,22 +157,6 @@ class EnvSpec:
     egress: EgressPolicy = "none"
     python: str = "/opt/venv/bin/python"
     code_roots: tuple[str, ...] = ()
-    lockfiles: tuple[str, ...] = ()
-
-    def dependency_hash(self, repo_root: Path) -> str:
-        """Recompute the lock hash using the same recipe at bake and submission."""
-        paths: list[Path] = []
-        for name in self.lockfiles or ("uv.lock",):
-            path = repo_root / check_manifest_relpath(name)
-            if (
-                ":" in name or path.resolve() != repo_root.resolve() / name
-                or (path.exists() and not path.is_file())
-            ):
-                raise ValueError(f"Expected a repository-relative regular lockfile: {name!r}")
-            paths.append(path)
-        if self.lockfiles:
-            return hash_lockfiles(paths, self.uv_lock_group)
-        return hash_uv_lock_slice(paths[0], self.uv_lock_group)
 
 
 @dataclass(frozen=True)
@@ -390,7 +373,6 @@ def load_platform_config(path: Path) -> PlatformConfig:
             "allowed" if str(s.get("egress", "none")) == "allowed" else "none",
             str(s.get("python", "/opt/venv/bin/python")),
             tuple(str(r) for r in s.get("code_roots", [])),
-            tuple(str(r) for r in s.get("lockfiles", [])),
         )
         for k, s in raw.get("envs", {}).items()
     }

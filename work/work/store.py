@@ -242,7 +242,6 @@ def _hydrate_chunks_to_temp(
     read_chunk: Callable[[int, int, bool], bytes],
     chunk_pool: ThreadPoolExecutor | None = None,
     cancel_event: threading.Event | None = None,
-    abort_event: threading.Event | None = None,
     mem_sem: threading.BoundedSemaphore | None = None,
     ready_budget: _ReadyMemBudget | None = None,
 ) -> str:
@@ -436,8 +435,6 @@ def _hydrate_chunks_to_temp(
                         h.update(reread)
                         del reread
             except BaseException:
-                if abort_event is not None:
-                    abort_event.set()  # Stop in-flight reads before joining the workers.
                 with cond:
                     aborted = True
                     to_cancel = list(pending.values())

@@ -248,13 +248,6 @@ def ensure_scratch_dirs(env: Mapping[str, str] | None = None) -> tuple[Path, ...
             p.mkdir(parents=True, exist_ok=True)
             seen.add(p)
             created.append(p)
-        if var == "WARP_CACHE_PATH" and (seed := eff_env.get("WORK_WARP_CACHE_SEED", "").strip()):
-            # Trusted, image-owned artifacts only. Never replace a warm cache, or
-            # source executable kernels from a run request or shared object store.
-            if not any(p.iterdir()):
-                if p.resolve().is_relative_to(Path(seed).resolve()):
-                    raise ValueError("WARP_CACHE_PATH must be outside WORK_WARP_CACHE_SEED")
-                shutil.copytree(seed, p, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.cu"))
     return tuple(created)
 
 
@@ -619,7 +612,6 @@ def build_cloudrun_job_spec(
     max_local_cas_gb = max(1, (target.scratch_gb * 3) // 4)
     env_vars: dict[str, str] = {
         "MODELS_ROOT": DEFAULT_CONTAINER_MODELS_ROOT,
-        "WORK_WEIGHTS_PREFIX": target.weights_prefix,
         "WORK_ROOT": "/scratch/work",
         "CAS_CACHE_DIR": DEFAULT_CONTAINER_CAS_DIR,
         "WORK_MAX_LOCAL_CAS_GB": str(max_local_cas_gb),

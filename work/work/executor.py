@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -25,8 +25,6 @@ from typing import Any, Generic, Literal, TextIO, TypeVar, cast
 from .config import (
     CloudRunTargetSpec,
     EnvLock,
-    EnvLockEntry,
-    EnvSpec,
     PlatformConfig,
     RoutingPolicy,
     git_revision_matches,
@@ -41,7 +39,6 @@ from .hashing import (
     stage_code_digest,
 )
 from .models import ModelLockEntry, hash_manifest_dir, resolve_model_ref
-from .overlay import resolve_git_toplevel, unverified_index_path, validate_committed_overlay
 from .stage import (
     Stage,
     compute_handle_stats_map,
@@ -333,8 +330,6 @@ class TargetSpec:
     transfer_cost_usd: Decimal | None = _ZERO
     predicted_peak_vram_mb: int | None = None
     predicted_peak_rss_mb: int | None = None
-    container_overhead_s: float = 0.0
-    max_timeout_s: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.node, str) or not self.node.strip():
@@ -345,17 +340,6 @@ class TargetSpec:
             raise ValueError(f"Invalid TargetSpec.tier: {self.tier!r}")
         if not isinstance(self.idle, bool):
             raise ValueError(f"TargetSpec.idle must be bool, got {type(self.idle).__name__}")
-        if (
-            isinstance(self.container_overhead_s, bool)
-            or not isinstance(self.container_overhead_s, int | float)
-            or not math.isfinite(self.container_overhead_s)
-            or self.container_overhead_s < 0
-        ):
-            raise ValueError("container_overhead_s must be finite and nonnegative")
-        if self.max_timeout_s is not None and (
-            not isinstance(self.max_timeout_s, int) or self.max_timeout_s < 60
-        ):
-            raise ValueError("max_timeout_s must be >= 60")
         for fname, ival in (("vram_mb", self.vram_mb), ("ram_mb", self.ram_mb)):
             if isinstance(ival, bool) or not isinstance(ival, int) or ival < 0:
                 raise ValueError(f"TargetSpec.{fname} must be a non-negative int, got {ival!r}")
@@ -410,15 +394,10 @@ class TargetSpec:
             )
 
     def total_wall_s(self) -> float | None:
-        """Return predicted compute + container overhead + WAN seconds, or `None`."""
+        """Return predicted total wall seconds (`estimated_wall_s + transfer_wall_s`), or `None`."""
         if self.estimated_wall_s is None or self.transfer_wall_s is None:
             return None
-        return self.estimated_wall_s + self.container_overhead_s + self.transfer_wall_s
-
-    def known_compute_usd(self) -> Decimal:
-        """Known billable time, including container costs even when compute is cold."""
-        seconds = (self.estimated_wall_s or 0.0) + self.container_overhead_s
-        return self.cost_usd_per_hour * Decimal(str(seconds)) / Decimal(3600)
+        return float(self.estimated_wall_s) + float(self.transfer_wall_s)
 
     def exact_total_cost_usd(self) -> Decimal | None:
         """Return unrounded predicted USD cost (compute + transfer), or `None` if UNKNOWN."""
@@ -428,7 +407,8 @@ class TargetSpec:
             return self.transfer_cost_usd
         if self.estimated_wall_s is None:
             return None
-        return self.known_compute_usd() + self.transfer_cost_usd
+        compute = self.cost_usd_per_hour * Decimal(str(self.estimated_wall_s)) / Decimal(3600)
+        return compute + self.transfer_cost_usd
 
     def estimated_cost_usd(self) -> Decimal | None:
         """Return empirical predicted USD cost, `$0.00` for free targets, or `None` (UNKNOWN)."""
@@ -451,7 +431,6 @@ class TargetSpec:
             estimated_wall_s=None,
             bucket=spec.bucket,
             cas_prefix=spec.cas_prefix,
-            max_timeout_s=spec.max_timeout_s,
         )
 
 
@@ -604,15 +583,13 @@ def select_target(
                 continue
             if t.cost_usd_per_hour > _ZERO:
                 compute_budget = budget_usd - xfer_q
-                # Match the whole-second timeout before choosing the lane.
-                seconds = (t.estimated_wall_s or 0.0) + t.container_overhead_s
-                if (
-                    (t.max_timeout_s is not None and seconds > t.max_timeout_s)
-                    or Decimal(math.ceil(seconds)) * t.cost_usd_per_hour
-                    > compute_budget * Decimal(3600)
-                ):
-                    est_blocked = True
-                    continue
+                if t.estimated_wall_s is not None:
+                    compute_est = quantize_usd(
+                        t.cost_usd_per_hour * Decimal(str(t.estimated_wall_s)) / Decimal(3600)
+                    )
+                    if compute_est > compute_budget:
+                        est_blocked = True
+                        continue
                 min_60s_ok = (
                     compute_budget > _ZERO
                     and compute_budget * Decimal(3600) >= Decimal(60) * t.cost_usd_per_hour
@@ -653,10 +630,6 @@ def select_target(
 
     rank, pref = {"local": 0, "lan": 1, "cloud": 2}, list(prefer_nodes)
     if policy == "fastest":
-        # Stage timings exclude time waiting for the local GPU lock. Prefer an available
-        # GPU, but never bypass the memory checks or spend money outside the budget.
-        if resources.gpu == "required":
-            qualified = [t for t in qualified if t.idle] or qualified
         all_predicted = all(t.total_wall_s() is not None for t in qualified)
 
         def _fastest_key(t: TargetSpec) -> tuple[Any, ...]:
@@ -742,60 +715,50 @@ def select_target(
 
 
 def check_git_state(repo_root: Path) -> tuple[bool, str]:
-    """Read HEAD and status together. Hidden index edits are never trusted."""
-    git = ["git", "--no-replace-objects", "-C", str(repo_root)]
-    try:
-        records = subprocess.run(
-            [*git, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
-             "--untracked-files=all",
-             "--ignore-submodules=none", "-z"],
-            capture_output=True, check=True, encoding="utf-8", errors="surrogateescape",
-        ).stdout.split("\0")
-        prefix = "# branch.oid "
-        oid = next((r.removeprefix(prefix) for r in records if r.startswith(prefix)), "")
-        if len(oid) not in (40, 64):
-            return True, ""
-        dirty = any(r and not r.startswith("# ") for r in records)
-        if not dirty:
-            dirty = unverified_index_path(repo_root) is not None
-        return dirty, validate_git_revision(oid)
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    root = str(Path(repo_root))
+    st = subprocess.run(
+        ["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True, check=False
+    )
+    if st.returncode != 0:
         return True, ""
+    hd = subprocess.run(
+        ["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+    )
+    return bool(st.stdout.strip()), (hd.stdout.strip().lower() if hd.returncode == 0 else "")
 
 
 def ensure_clean_or_warn(
     *, repo_root: Path, clean_required: bool, image_revision: str = "",
     interactive: bool = True, identity_hex: str = "local", stderr: TextIO | None = None,
-    env_spec: EnvSpec | None = None, lock_entry: EnvLockEntry | None = None,
 ) -> tuple[bool, str]:
     is_dirty, head_sha = check_git_state(repo_root)
     norm_rev = validate_git_revision(image_revision)
-    if is_dirty:
-        reason = "Dirty git tree detected (uncommitted changes or unverifiable checkout)"
-    elif git_revision_matches(head_sha, norm_rev):
-        return False, head_sha
-    else:
-        try:
-            if env_spec is None or lock_entry is None or lock_entry.image_revision != norm_rev:
-                raise ValueError("missing matching environment lock")
-            validate_committed_overlay(repo_root, head_sha, env_spec, lock_entry)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
-            reason = (
-                f"Git HEAD {head_sha[:12]} differs from image revision {norm_rev[:12]} "
-                f"and its overlay is ineligible ({exc})"
-            )
-        else:
-            return False, head_sha
+    rev_mismatch = bool(norm_rev and not git_revision_matches(head_sha, norm_rev))
     if clean_required:
-        raise DirtyTreeError(f"Clean run refused (--clean): {reason}.")
-    if interactive:
+        if is_dirty:
+            raise DirtyTreeError(
+                "Clean run refused (--clean): git working tree has uncommitted changes."
+            )
+        if rev_mismatch:
+            raise DirtyTreeError(
+                f"Clean run refused (--clean): HEAD {head_sha!r} != "
+                f"image revision {norm_rev!r}."
+            )
+        return False, head_sha
+    effective_dirty = is_dirty or rev_mismatch
+    if effective_dirty and interactive:
         out = stderr or sys.stderr
+        reason = (
+            "Dirty git tree detected"
+            if is_dirty
+            else f"Git HEAD {head_sha[:12]} differs from image revision {norm_rev[:12]}"
+        )
         out.write(
             f"{_YELLOW}WARNING: {reason} — routing Action Cache to "
             f"/ac/dirty/{identity_hex}/ (pass --clean in CI/release to fail closed).{_RESET}\n"
         )
         out.flush()
-    return True, head_sha
+    return effective_dirty, head_sha
 
 
 def validate_clean_env(
@@ -810,8 +773,8 @@ def validate_clean_env(
 ) -> str:
     """Enforce `--clean` git tree + `env.lock.json` parity for `env_name`; returns `head_sha`."""
     env_spec = platform.env_for(env_name)
-    entry = env_lock.get(env_spec.name) if env_lock is not None else None
     if require_locked_revision:
+        entry = env_lock.get(env_spec.name) if env_lock is not None else None
         rev = entry.image_revision if entry is not None else ""
         if not rev:
             raise DirtyTreeError(
@@ -819,6 +782,7 @@ def validate_clean_env(
                 "non-empty image_revision in env.lock.json."
             )
     elif env_lock is not None:
+        entry = env_lock.get(env_spec.name)
         if entry is None:
             raise DirtyTreeError(
                 f"Clean run refused (--clean): env {env_spec.name!r} not found in env.lock.json "
@@ -831,8 +795,6 @@ def validate_clean_env(
         repo_root=repo_root,
         clean_required=True,
         image_revision=rev,
-        env_spec=env_spec,
-        lock_entry=entry,
         interactive=False,
         identity_hex=identity_hex,
         stderr=stderr,
@@ -990,17 +952,13 @@ class _BaseExecutor(Generic[_S]):
 
 
 @contextmanager
-def _acquire_local_gpu_lock(lock_path: Path, *, blocking: bool = True) -> Iterator[None]:
+def _acquire_local_gpu_lock(lock_path: Path) -> Iterator[None]:
     """Thread-safe and OS-kernel-backed cross-process exclusive lock for local GPU execution."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     resolved = lock_path.resolve()
     with _GPU_THREAD_LOCKS_GUARD:
         thread_lock = _GPU_THREAD_LOCKS.setdefault(resolved, threading.Lock())
-    with ExitStack() as stack:
-        if not thread_lock.acquire(blocking=blocking):
-            raise BlockingIOError("Local GPU is busy")
-        stack.callback(thread_lock.release)
-        fh = stack.enter_context(open(lock_path, "a+b"))
+    with thread_lock, open(lock_path, "a+b") as fh:
         if sys.platform == "win32":
             import msvcrt
 
@@ -1026,12 +984,8 @@ def _acquire_local_gpu_lock(lock_path: Path, *, blocking: bool = True) -> Iterat
             k32.UnlockFileEx.restype = ctypes.c_int
             handle = msvcrt.get_osfhandle(fh.fileno())
             ov = _Overlapped()
-            flags = 0x00000002 | (0 if blocking else 0x00000001)  # EXCLUSIVE | FAIL_IMMEDIATELY
-            if not k32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(ov)):
-                err = ctypes.get_last_error()
-                if not blocking and err == 33:  # ERROR_LOCK_VIOLATION
-                    raise BlockingIOError("Local GPU is busy")
-                raise ctypes.WinError(err)
+            if not k32.LockFileEx(handle, 0x00000002, 0, 1, 0, ctypes.byref(ov)):
+                raise ctypes.WinError(ctypes.get_last_error())
             try:
                 yield
             finally:
@@ -1039,26 +993,11 @@ def _acquire_local_gpu_lock(lock_path: Path, *, blocking: bool = True) -> Iterat
         else:
             import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
                 yield
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-def probe_gpu_availability(
-    candidates: tuple[TargetSpec, ...], lock_path: Path,
-) -> tuple[TargetSpec, ...]:
-    """Take a nonblocking snapshot of work's GPU lease, leaving cache eligibility intact."""
-    if not lock_path.exists():
-        return candidates
-    try:
-        with _acquire_local_gpu_lock(lock_path, blocking=False):
-            return candidates
-    except BlockingIOError:
-        return tuple(
-            dataclasses.replace(c, idle=False) if c.tier == "local" else c for c in candidates
-        )
 
 
 def _collect_unmaterialized_refs(val: Any) -> list[ArtifactRef]:
@@ -1128,11 +1067,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.platform = platform
         self.env_lock = env_lock
         self.repo_root = Path(repo_root) if repo_root is not None else None
-        if self.repo_root is not None and not (self.repo_root / ".git").exists():
-            self.repo_root = resolve_git_toplevel(self.repo_root)
         self.pinned_env = pinned_env
         self.pinned_default_env = pinned_default_env
-        self._explicit_dirty = dirty
         self.dirty = False if clean else (True if dirty is None else dirty)
         self.explain_miss = explain_miss
         self.pdb_on_error, self.pdb_enter = pdb_on_error, pdb_enter
@@ -1230,28 +1166,10 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
     ) -> _PreparedCall:
         self._validate_pinned_env(stage)
         head_sha = self._validate_stage_clean(stage)
-        spec = self.platform.env_for(stage.env) if self.platform is not None else None
-        lock = self.env_lock.get(spec.name) if spec and self.env_lock is not None else None
-        # Local Python is distinct from a baked image unless the caller explicitly
-        # supplied its compatibility key. Invalidate both namespaces on lock changes.
-        env_compat = self.env_compat_key
-        if env_compat == "local" and lock is not None:
-            env_compat = f"local:{lock.env_compat_key}"
-        is_dirty = self.dirty
-        if (
-            not self.clean and self._explicit_dirty is not True and self.repo_root is not None
-            and (self.repo_root / ".git").exists()
-        ):
-            if (lock and lock.image_revision) or self._explicit_dirty is False:
-                is_dirty, head_sha = ensure_clean_or_warn(
-                    repo_root=self.repo_root, clean_required=False, interactive=False,
-                    env_spec=spec, lock_entry=lock,
-                    image_revision=lock.image_revision if lock else "",
-                )
         with self._state_lock:
             self.prepared_stage_count += 1
         return self._build_prep(
-            stage, args, kwargs, env_compat_key=env_compat, is_dirty=is_dirty,
+            stage, args, kwargs, env_compat_key=self.env_compat_key, is_dirty=self.dirty,
             head_sha=head_sha, project_roots=self.project_roots, models_root=self.models_root,
             digest_only=digest_only,
         )
@@ -1311,7 +1229,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         return all(self.store.has_blob(str(item["address"])) for item in items)
 
     def _check_hit(self, prep: _PreparedCall, *, touch: bool = True) -> ActionRecord | None:
-        rec = self.store.ac_get(prep.action_key, dirty=prep.is_dirty, touch=touch)
+        rec = self.store.ac_get(prep.action_key, dirty=self.dirty, touch=touch)
         if rec is None:
             return None
         if not all(self._has_output_entry(e) for e in rec.outputs.values()):
@@ -1351,7 +1269,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                         cost_usd=0.0,
                         peak_rss_mb=None,
                         peak_vram_mb=None,
-                        dirty=prep.is_dirty,
+                        dirty=self.dirty,
                         git_sha=eff_git_sha,
                         semantic_params=prep.semantic_params,
                         input_meta=in_meta,
@@ -1361,8 +1279,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                     )
                 )
                 return val_hit, prov_hit
-            if self.store.ac_get(prep.action_key, dirty=prep.is_dirty, touch=False) is not None:
-                self.store.ac_invalidate(prep.action_key, dirty=prep.is_dirty)
+            if self.store.ac_get(prep.action_key, dirty=self.dirty, touch=False) is not None:
+                self.store.ac_invalidate(prep.action_key, dirty=self.dirty)
         if self.explain_miss and (hist := self.store.ac_get_history(stage.op, limit=1)):
             if diffs := explain_key_diff(hist[0][1], prep.components):
                 self.stderr.write(f"[miss {stage.op}] " + "; ".join(diffs) + "\n")
@@ -1456,7 +1374,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                             cost_usd=err_cost,
                             peak_rss_mb=peak_rss_mb,
                             peak_vram_mb=peak_vram_mb,
-                            dirty=prep.is_dirty,
+                            dirty=self.dirty,
                             git_sha=eff_git_sha,
                             semantic_params=prep.semantic_params,
                             input_meta=in_meta,
@@ -1493,8 +1411,8 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
             out_stats = compute_output_stats(val, reader=self.store)
             cost_usd = float(compute_cost_usd(self.cost_usd_per_hour, wall_s))
             prov = Provenance(
-                prep.action_key, stage.op, prep.env_compat_key, prep.code_digest,
-                dirty=prep.is_dirty, runner_node=self.runner_node,
+                prep.action_key, stage.op, self.env_compat_key, prep.code_digest,
+                dirty=self.dirty, runner_node=self.runner_node,
                 gpu_model=gpu_model, driver_version=driver_ver,
                 wall_s=wall_s, git_sha=eff_git_sha,
                 peak_rss_mb=peak_rss_mb, peak_vram_mb=peak_vram_mb,
@@ -1519,7 +1437,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
                     cost_usd=cost_usd,
                     peak_rss_mb=peak_rss_mb,
                     peak_vram_mb=peak_vram_mb,
-                    dirty=prep.is_dirty,
+                    dirty=self.dirty,
                     git_sha=eff_git_sha,
                     semantic_params=prep.semantic_params,
                     input_meta=in_meta,

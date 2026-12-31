@@ -1193,12 +1193,9 @@ def test_cli_workflow_auto_per_stage_routing_plan_run_pinned_and_local_modes(
         assert "clihet__stages__s_b" in out and "BLOCKED" in out
         assert "clihet__stages__s_c" in out and "BLOCKED" in out
 
-        #    - cold plan uses an empty history, isolated from this host's measured boot times.
+        #    - succeeds at --budget 2.00 and shows exact local -> L4 -> Blackwell -> local routing!
         rc, out, err = _run_cli(
-            [
-                "plan", "clihet.stages:run_all", "--platform", str(plat), "--budget", "2.00",
-                "--cas-dir", str(tmp_path / "cas_plan"),
-            ]
+            ["plan", "clihet.stages:run_all", "--platform", str(plat), "--budget", "2.00"]
         )
         assert rc == 0, err
         assert "auto per-stage routing" in out

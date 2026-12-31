@@ -1204,12 +1204,11 @@ def _extract_gcs_json_refs(
     if rel_name.endswith("/request.json") and include_inputs:
         _extract_wire_handles(parsed.get("inputs"), digests, manifests)
         _extract_wire_handles(parsed.get("steps"), digests, manifests)
-        for field in ("dirty_bundle_ref", "committed_bundle_ref"):
-            if isinstance(bundle := parsed.get(field), Mapping):
-                if isinstance(dg := bundle.get("digest"), str):
-                    digests.add(dg)
-                    if bundle.get("kind") == "manifest":
-                        manifests.add(dg)
+        if isinstance(bundle := parsed.get("dirty_bundle_ref"), Mapping):
+            if isinstance(dg := bundle.get("digest"), str):
+                digests.add(dg)
+                if bundle.get("kind") == "manifest":
+                    manifests.add(dg)
         return digests, manifests, True
 
     return digests, manifests, True

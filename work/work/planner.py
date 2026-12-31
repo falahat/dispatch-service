@@ -34,9 +34,7 @@ from .cost import (
     DEFAULT_LINK_PROFILES,
     InputTransferSource,
     LinkProfile,
-    estimate_container_overhead,
     estimate_transfer_cost,
-    resolve_container_io_profile,
 )
 from .executor import (
     LocalInProcExecutor,
@@ -45,7 +43,6 @@ from .executor import (
     check_git_state,
     describe_memory_disqualifications,
     ensure_clean_or_warn,
-    probe_gpu_availability,
     probe_local_gpu_info,
     quantize_usd,
     select_target,
@@ -439,14 +436,6 @@ def resolve_handle_transfer_bytes(
     return None
 
 
-def sum_predicted_output_bytes(pred_stats: Mapping[str, Mapping[str, int]]) -> int | None:
-    totals = [
-        int(st["total_bytes"]) for st in pred_stats.values()
-        if isinstance(st, Mapping) and "total_bytes" in st
-    ]
-    return sum(totals) if totals else None
-
-
 def annotate_candidates_with_input_transfers(
     candidates: Sequence[TargetSpec],
     bound: Mapping[str, Any],
@@ -458,10 +447,8 @@ def annotate_candidates_with_input_transfers(
         Mapping[int, tuple[File[Any] | Dir[Any], CloudRunTargetSpec]] | None
     ) = None,
     link_profiles: Mapping[str, LinkProfile] = DEFAULT_LINK_PROFILES,
-    platform: PlatformConfig | None = None,
-    output_bytes: int = 0,
 ) -> tuple[TargetSpec, ...]:
-    """Estimate WAN transfer and optionally one container's local GCS I/O and boot."""
+    """Attach per-candidate `(transfer_wall_s, transfer_cost_usd)` from concrete/symbolic inputs."""
     seen_digests: set[str] = set()
     seen_ids: set[int] = set()
     located_handles: list[tuple[int | None, bool, CloudRunTargetSpec | None]] = []
@@ -495,9 +482,8 @@ def annotate_candidates_with_input_transfers(
             or (isinstance(h, _SymbolicFile | _SymbolicDir) and cloud_spec is None)
         )
         located_handles.append((size_bytes, present_local, cloud_spec))
-    if not located_handles and platform is None:
+    if not located_handles:
         return tuple(candidates)
-    entering_bytes = sum(size or 0 for size, _, _ in located_handles)
     out: list[TargetSpec] = []
     for cand in candidates:
         sources: list[InputTransferSource] = []
@@ -545,23 +531,9 @@ def annotate_candidates_with_input_transfers(
                 dst_cas_prefix=cand.cas_prefix,
                 link_profiles=link_profiles,
             )
-        overhead_s = cand.container_overhead_s
-        if platform is not None and cand.tier == "cloud":
-            spec = platform.target_for(cand.node)
-            profile = resolve_container_io_profile(
-                local_store, runner_node=spec.name,
-                configured_bandwidth_mb_s=spec.gcs_bandwidth_mb_s,
-                configured_cold_start_s=spec.cold_start_s,
-            )
-            overhead_s = estimate_container_overhead(
-                hydrate_bytes=entering_bytes, stage_compute_s=[0.0],
-                stage_output_bytes=[output_bytes], cost_usd_per_hour=spec.cost_usd_per_hour,
-                profile=profile,
-            ).total_overhead_s
-        out.append(dataclasses.replace(
-            cand, transfer_wall_s=xfer_s, transfer_cost_usd=xfer_usd,
-            container_overhead_s=overhead_s,
-        ))
+        out.append(
+            dataclasses.replace(cand, transfer_wall_s=xfer_s, transfer_cost_usd=xfer_usd)
+        )
     return tuple(out)
 
 
@@ -991,12 +963,7 @@ class GcsTargetCacheClient:
                 stderr=self.stderr,
             )
             is_dirty = False
-        elif self._explicit_dirty is True or (
-            self._explicit_dirty is False and not image_rev
-            and not (self.repo_root / ".git").exists()
-        ):
-            # A pre-baked source directory without Git metadata can be supplied
-            # explicitly by a local worker. Never override an actual Git checkout.
+        elif self._explicit_dirty is not None:
             _, head_sha = check_git_state(self.repo_root)
             is_dirty = self._explicit_dirty
         else:
@@ -1004,8 +971,6 @@ class GcsTargetCacheClient:
                 repo_root=self.repo_root,
                 clean_required=False,
                 image_revision=image_rev,
-                env_spec=env_spec,
-                lock_entry=lock,
                 interactive=self.interactive,
                 identity_hex=self.identity_hex,
                 stderr=self.stderr,
@@ -1637,11 +1602,12 @@ class DryRunPlanExecutor:
                 TargetSpec.from_cloudrun_target(platform.target_for(exec_target)),
             )
             self._strict_hw = True
+        local_dirty = False if clean else (True if dirty is None else dirty)
         self.local_executor = LocalInProcExecutor(
             local_store,
             models_lock=self.models_lock,
             models_root=self.models_root,
-            dirty=dirty,
+            dirty=local_dirty,
             clean=clean,
             platform=platform,
             env_lock=env_lock,
@@ -1802,6 +1768,19 @@ class DryRunPlanExecutor:
             _visit(v)
         return tuple(ext_map.values()), tuple(dep_map.values())
 
+    @staticmethod
+    def _sum_predicted_output_bytes(
+        pred_stats: Mapping[str, Mapping[str, int]]
+    ) -> int | None:
+        if not pred_stats:
+            return None
+        totals = [
+            int(st["total_bytes"])
+            for st in pred_stats.values()
+            if isinstance(st, Mapping) and "total_bytes" in st
+        ]
+        return sum(totals) if totals else None
+
     def _get_cloudrun_executor(self, cr_target: CloudRunTargetSpec) -> CloudCacheClient:
         if (existing := self._cloudrun_executors.get(cr_target.name)) is not None:
             return existing
@@ -1935,19 +1914,14 @@ class DryRunPlanExecutor:
         ):
             nonlocal cached_base_est
             if cached_base_est is None:
-                candidates = self.candidates
-                if self.policy == "fastest" and res is not None and res.gpu == "required":
-                    candidates = probe_gpu_availability(
-                        candidates, self.local_executor.gpu_lock_path
-                    )
                 if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
-                    cached_base_est = (candidates, {})
+                    cached_base_est = (self.candidates, {})
                 else:
                     params, in_meta, in_stats = _get_feats()
                     cached_base_est = estimate_stage_candidates(
                         self.local_store,
                         stage,
-                        candidates,
+                        self.candidates,
                         semantic_params=params,
                         input_meta=in_meta,
                         input_stats=in_stats,
@@ -1957,43 +1931,49 @@ class DryRunPlanExecutor:
         def _predict_candidates() -> tuple[tuple[TargetSpec, ...], dict[str, StagePrediction]]:
             nonlocal cached_est
             if cached_est is None:
-                base, preds = _predict_base_candidates()
-                # Keep DAG candidates compute-only. The optimizer prices one container
-                # per batch and accounts for I/O overlap across stages.
-                auto = self.exec_target == "auto"
-                out_bytes = 0
-                if auto and preds:
-                    _, output_stats = _output_prediction()
-                    out_bytes = sum_predicted_output_bytes(output_stats) or 0
                 xfer_cands = annotate_candidates_with_input_transfers(
-                    base,
+                    self.candidates,
                     bound,
                     local_store=self.local_store,
                     blob_reader=self._blob_reader,
                     ref_target_specs=self._ref_target_specs,
                     symbolic_locations=self._symbolic_locations,
-                    platform=self.platform if auto else None,
-                    output_bytes=out_bytes,
                 )
-                cached_est = (xfer_cands, preds)
+                if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
+                    cached_est = (xfer_cands, {})
+                else:
+                    params, in_meta, in_stats = _get_feats()
+                    cached_est = estimate_stage_candidates(
+                        self.local_store,
+                        stage,
+                        xfer_cands,
+                        semantic_params=params,
+                        input_meta=in_meta,
+                        input_stats=in_stats,
+                    )
             return cached_est
 
-        output_pred: tuple[dict[str, Any], dict[str, dict[str, int]]] | None = None
-
-        def _output_prediction() -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
-            nonlocal output_pred
-            if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
-                return {}, {}
-            if output_pred is None:
-                params, in_meta, in_stats = _get_feats()
-                output_pred = predict_stage_outputs(
-                    self.local_store, op=stage.op, semantic_params=params,
-                    input_meta=in_meta, input_stats=in_stats,
-                )
-            return output_pred
-
         def _predict_outputs() -> tuple[dict[str, Any], dict[str, dict[str, int]], R]:
-            p_meta, p_stats = _output_prediction()
+            if has_unpred_sym or not stage_has_min_history(self.local_store, stage.op):
+                return (
+                    {},
+                    {},
+                    cast(
+                        R,
+                        unmaterialized_output(
+                            stage.return_type,
+                            allow_predicted_scalars=self.allow_predicted_scalars,
+                        ),
+                    ),
+                )
+            params, in_meta, in_stats = _get_feats()
+            p_meta, p_stats = predict_stage_outputs(
+                self.local_store,
+                op=stage.op,
+                semantic_params=params,
+                input_meta=in_meta,
+                input_stats=in_stats,
+            )
             sym = cast(
                 R,
                 unmaterialized_output(
@@ -2039,7 +2019,7 @@ class DryRunPlanExecutor:
                     candidates=base_cands,
                     predictions=base_preds,
                     predicted_output_bytes=(
-                        sum_predicted_output_bytes(pred_stats) if pred_stats else None
+                        self._sum_predicted_output_bytes(pred_stats) if pred_stats else None
                     ),
                     external_inputs=ext_inputs,
                     internal_deps=internal_deps,

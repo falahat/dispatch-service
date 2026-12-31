@@ -9,7 +9,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any, Literal, Self, TextIO, TypeVar, cast
 
@@ -18,13 +18,12 @@ from .config import CloudRunTargetSpec, EnvLock, PlatformConfig, RoutingPolicy
 from .executor import (
     LocalInProcExecutor,
     TargetSpec,
-    probe_gpu_availability,
     probe_local_gpu_info,
     quantize_usd,
     select_target,
 )
 from .gcs import GcsCasClient, validate_identity
-from .graph_plan import PlannedExecutionBatch, optimize_workflow_plan, parallel_batch_caps
+from .graph_plan import PlannedExecutionBatch, optimize_workflow_plan
 from .hashing import explain_key_diff
 from .models import ModelLockEntry
 from .overlay import resolve_git_toplevel
@@ -48,10 +47,8 @@ from .planner import (
     qualified_cloud_targets,
     record_stage_cache_hit,
     stage_has_min_history,
-    sum_predicted_output_bytes,
     target_has_remote_transfer,
 )
-from .predictor import predict_stage_outputs
 from .stage import Stage, Workflow, reconstruct_stage_output, run_parallel
 from .store import LocalStore
 from .types import (
@@ -143,11 +140,12 @@ class AutoRoutingExecutor:
         self.explain_miss = explain_miss
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         self.stderr = stderr or sys.stderr
+        local_dirty = False if clean else (dirty if dirty is not None else True)
         self.local_executor = LocalInProcExecutor(
             local_store,
             models_lock=self.models_lock,
             models_root=self.models_root,
-            dirty=dirty,
+            dirty=local_dirty,
             clean=clean,
             platform=platform,
             env_lock=env_lock,
@@ -321,38 +319,31 @@ class AutoRoutingExecutor:
         )
 
     def _estimate_candidates_for_bound(
-        self, stage: Stage[Any, Any], bound: Mapping[str, Any], *, gpu: bool = False
+        self, stage: Stage[Any, Any], bound: Mapping[str, Any]
     ) -> tuple[TargetSpec, ...]:
         reader = self._blob_reader()
         with self._state_lock:
             ref_specs = dict(self._ref_target_specs)
-        candidates = self.candidates
-        if gpu and self.policy == "fastest":
-            candidates = probe_gpu_availability(candidates, self.local_executor.gpu_lock_path)
-        out_bytes = 0
-        if stage_has_min_history(self.local_store, stage.op):
-            params, in_meta, in_stats = extract_stage_features_stateless(
-                stage, bound, reader=reader
-            )
-            candidates, preds = estimate_stage_candidates(
-                self.local_store, stage, candidates,
-                semantic_params=params, input_meta=in_meta, input_stats=in_stats,
-            )
-            if preds:
-                _, stats = predict_stage_outputs(
-                    self.local_store, op=stage.op, semantic_params=params,
-                    input_meta=in_meta, input_stats=in_stats,
-                )
-                out_bytes = sum_predicted_output_bytes(stats) or 0
-        return annotate_candidates_with_input_transfers(
-            candidates,
+        xfer_cands = annotate_candidates_with_input_transfers(
+            self.candidates,
             bound,
             local_store=self.local_store,
             blob_reader=reader,
             ref_target_specs=ref_specs,
-            platform=self.platform,
-            output_bytes=out_bytes,
         )
+        if not stage_has_min_history(self.local_store, stage.op):
+            return xfer_cands
+        params, in_meta, in_stats = extract_stage_features_stateless(
+            stage, bound, reader=reader
+        )
+        return estimate_stage_candidates(
+            self.local_store,
+            stage,
+            xfer_cands,
+            semantic_params=params,
+            input_meta=in_meta,
+            input_stats=in_stats,
+        )[0]
 
     def _emit_miss_diff(self, op: str, comps: dict[str, Any]) -> None:
         if self.explain_miss and (hist := self.local_store.ac_get_history(op, limit=1)):
@@ -368,7 +359,7 @@ class AutoRoutingExecutor:
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        est_cands = self._estimate_candidates_for_bound(stage, bound, gpu=res.gpu == "required")
+        est_cands = self._estimate_candidates_for_bound(stage, bound)
         hw_chosen = select_target(res, est_cands, budget_usd=None, policy=self.policy)
         local_cand = next((c for c in est_cands if c.tier == "local"), None)
         local_ok = local_cand is not None and is_target_hw_qualified(res, local_cand, est_cands)
@@ -470,7 +461,7 @@ class AutoRoutingExecutor:
         bound = stage.bind_arguments(*args, **kwargs)
         env_spec = self.platform.env_for(stage.env)
         res = dataclasses.replace(stage.resolve_resources(bound), egress=env_spec.egress)
-        est_cands = self._estimate_candidates_for_bound(stage, bound, gpu=res.gpu == "required")
+        est_cands = self._estimate_candidates_for_bound(stage, bound)
         hw_chosen = select_target(res, est_cands, budget_usd=None, policy=self.policy)
         local_cand = next((c for c in est_cands if c.tier == "local"), None)
         local_ok = local_cand is not None and is_target_hw_qualified(res, local_cand, est_cands)
@@ -499,7 +490,7 @@ class AutoRoutingExecutor:
                         hit_rec,
                         val,
                         runner_node=local_cand.node,
-                        is_dirty=prep.is_dirty,
+                        is_dirty=self.local_executor.dirty,
                         head_sha=self.local_executor._resolve_git_sha(prep),
                         gpu_model=gpu_model,
                         cpu_count=os.cpu_count() or 0,
@@ -619,7 +610,15 @@ class AutoRoutingExecutor:
                 "within remaining budget"
             )
         xfer_charge = quantize_usd(chosen.transfer_cost_usd)
-        pred_compute_est = quantize_usd(chosen.known_compute_usd())
+        pred_compute_est: Decimal | None = (
+            quantize_usd(
+                chosen.cost_usd_per_hour
+                * Decimal(str(chosen.estimated_wall_s))
+                / Decimal(3600)
+            )
+            if chosen.estimated_wall_s is not None
+            else None
+        )
         est_total = chosen.estimated_cost_usd()
         xfer_reserved, compute_budget = self._budget_ledger.reserve_cloud_transfer(
             cap_usd=budget_usd,
@@ -809,7 +808,7 @@ class AutoRoutingExecutor:
                 rec,
                 val,
                 runner_node=t_node,
-                is_dirty=rec.provenance.dirty,
+                is_dirty=self.local_executor.dirty,
                 head_sha=rec.provenance.git_sha,
                 gpu_model=gpu_model,
                 cpu_count=os.cpu_count() or 0,
@@ -949,7 +948,15 @@ class AutoRoutingExecutor:
                     "within remaining budget"
                 )
             xfer_charge = quantize_usd(chosen.transfer_cost_usd)
-            pred_compute_est = quantize_usd(chosen.known_compute_usd())
+            pred_compute_est: Decimal | None = (
+                quantize_usd(
+                    chosen.cost_usd_per_hour
+                    * Decimal(str(chosen.estimated_wall_s))
+                    / Decimal(3600)
+                )
+                if chosen.estimated_wall_s is not None
+                else None
+            )
             xfer_reserved, compute_budget = self._budget_ledger.reserve_cloud_transfer(
                 cap_usd=eff_cap_single,
                 xfer_charge=xfer_charge,
@@ -1089,14 +1096,11 @@ class AutoRoutingExecutor:
             if pred_batch_compute is not None
             else None
         )
-        # The available budget and WAN bytes can change after planning. Recheck
-        # known billable seconds even if one cold stage kept the total unknown.
-        min_compute = batch.minimum_budget_usd - quantize_usd(batch.wan_transfer_usd or _ZERO)
         xfer_reserved, compute_budget = self._budget_ledger.reserve_cloud_transfer(
             cap_usd=wave_budget_cap,
             xfer_charge=wan_charge,
             est_total=est_batch_total,
-            pred_compute_est=max(min_compute, pred_batch_compute or _ZERO),
+            pred_compute_est=pred_batch_compute,
             cost_estimate_usd=None,
             validate_timeout=lambda cb: compute_task_timeout_s(cr_spec, cb),
         )
@@ -1203,7 +1207,7 @@ class AutoRoutingExecutor:
         symbolic_origins: Mapping[int, tuple[Any, StepOutputOrigin]],
         executed_by_node: dict[int, Any],
         completed_by_key: dict[TraceCallKey, tuple[Any, Provenance]],
-        batch_caps: Mapping[int, Decimal],
+        wave_budget_cap: Decimal | None = None,
     ) -> None:
         for wb in branch_batches:
             self._execute_planned_batch(
@@ -1212,7 +1216,7 @@ class AutoRoutingExecutor:
                 symbolic_origins=symbolic_origins,
                 executed_by_node=executed_by_node,
                 completed_by_key=completed_by_key,
-                wave_budget_cap=batch_caps.get(wb.node_indices[0]),
+                wave_budget_cap=wave_budget_cap,
             )
 
     def run_workflow(
@@ -1331,14 +1335,48 @@ class AutoRoutingExecutor:
                         assert wb.parallel_branch is not None
                         by_branch.setdefault(wb.parallel_branch, []).append(wb)
                     branch_seqs = list(by_branch.values())
-                    batch_caps = parallel_batch_caps(
-                        (
-                            (wb.node_indices[0], wb.kind == "cloud_batch", wb.minimum_budget_usd)
-                            for wb in wave_batches
-                        ),
-                        self.remaining_budget_usd,
-                    )
                     if len(branch_seqs) > 1:
+                        cloud_branch_idxs = [
+                            i
+                            for i, seq in enumerate(branch_seqs)
+                            if any(b.kind == "cloud_batch" for b in seq)
+                        ]
+                        branch_caps: dict[int, Decimal | None] = {
+                            i: None for i in range(len(branch_seqs))
+                        }
+                        if len(cloud_branch_idxs) > 1:
+                            rem_wave = self.remaining_budget_usd
+                            known_costs: list[Decimal] = []
+                            all_known = True
+                            for i in cloud_branch_idxs:
+                                seq_cloud = [b for b in branch_seqs[i] if b.kind == "cloud_batch"]
+                                if all(b.total_cost_usd is not None for b in seq_cloud):
+                                    known_costs.append(
+                                        sum(
+                                            (
+                                                b.total_cost_usd
+                                                for b in seq_cloud
+                                                if b.total_cost_usd is not None
+                                            ),
+                                            _ZERO,
+                                        )
+                                    )
+                                else:
+                                    all_known = False
+                                    break
+                            n_cb = Decimal(len(cloud_branch_idxs))
+                            if all_known and sum(known_costs, _ZERO) <= rem_wave:
+                                surplus = (rem_wave - sum(known_costs, _ZERO)) / n_cb
+                                for i, kc in zip(cloud_branch_idxs, known_costs, strict=True):
+                                    branch_caps[i] = (kc + surplus).quantize(
+                                        Decimal("0.01"), rounding=ROUND_DOWN
+                                    )
+                            else:
+                                slice_usd = (rem_wave / n_cb).quantize(
+                                    Decimal("0.01"), rounding=ROUND_DOWN
+                                )
+                                for i in cloud_branch_idxs:
+                                    branch_caps[i] = slice_usd
                         run_parallel(
                             *(
                                 functools.partial(
@@ -1348,9 +1386,9 @@ class AutoRoutingExecutor:
                                     symbolic_origins=tracer.symbolic_origins,
                                     executed_by_node=executed_by_node,
                                     completed_by_key=completed_by_key,
-                                    batch_caps=batch_caps,
+                                    wave_budget_cap=branch_caps[i],
                                 )
-                                for seq in branch_seqs
+                                for i, seq in enumerate(branch_seqs)
                             )
                         )
                     else:
@@ -1360,7 +1398,6 @@ class AutoRoutingExecutor:
                             symbolic_origins=tracer.symbolic_origins,
                             executed_by_node=executed_by_node,
                             completed_by_key=completed_by_key,
-                            batch_caps=batch_caps,
                         )
                     b_idx = nxt
                     continue

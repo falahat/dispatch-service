@@ -308,14 +308,10 @@ def extract_dirty_overlay(
     safe_rmtree(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
 
+    deleted = {_assert_safe_tar_relpath(rel, is_dir=False) for rel in deleted_paths}
     for rel, fp in walk_regular_files(src_root, prune_git=True):
-        if not _is_bytecode(rel):
+        if rel not in deleted and not _is_bytecode(rel):
             safe_link_or_copy(fp, _entry_target(dst_root, rel))
-
-    for rel in deleted_paths:
-        target = _entry_target(dst_root, _assert_safe_tar_relpath(rel, is_dir=False))
-        if target.is_file() or target.is_symlink():
-            _unlink_force(target)
 
     if bundle_bytes is None:
         return dst_root

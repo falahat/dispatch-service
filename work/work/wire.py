@@ -1849,6 +1849,11 @@ def target_digest(
             # Check lazy imports too, without executing their module bodies.
             module = sys.modules.get(name)
             spec = module_spec(name)
+            if path.is_dir():
+                locations = spec.submodule_search_locations if spec and not spec.origin else None
+                if not locations or Path(next(iter(locations))).resolve() != path:
+                    raise IntegrityError(f"Stage namespace {name!r} did not load from {path}")
+                continue
             if (
                 not spec or not spec.origin or Path(spec.origin).resolve() != path
                 or (module and (not module.__file__ or Path(module.__file__).resolve() != path))

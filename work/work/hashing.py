@@ -180,6 +180,11 @@ def _walk_imports(
             spec = module_spec(name, roots)
             if spec and spec.origin and spec.origin.endswith(".py"):
                 queue.append((name, Path(spec.origin)))
+            elif spec and spec.origin is None and spec.submodule_search_locations:
+                # The existence of a namespace affects imports even without an initializer.
+                visited[name] = Path(next(iter(spec.submodule_search_locations))).resolve()
+                if include_ancestor_inits and "." in name:
+                    _enqueue(name.rpartition(".")[0])
 
     while queue:
         name, cur = queue.pop()
@@ -244,7 +249,7 @@ def transitive_module_paths(
     )
     if module_paths is not None:
         module_paths.update(modules)
-    return sorted(set(modules.values()), key=lambda p: p.as_posix())
+    return sorted({p for p in modules.values() if not p.is_dir()}, key=lambda p: p.as_posix())
 
 
 def collect_stage_files(
@@ -293,15 +298,25 @@ def stage_code_digest(
     dynamic_modules: Sequence[str] = (), project_roots: Sequence[Path] = (),
     module_paths: dict[str, Path] | None = None,
 ) -> tuple[str, dict[str, str]]:
+    modules = module_paths if module_paths is not None else {}
     py_paths, data_paths, roots = collect_stage_files(
         fn, data_files=data_files, dynamic_modules=dynamic_modules, project_roots=project_roots,
-        module_paths=module_paths,
+        module_paths=modules,
     )
     hashes = {_rel_label(p, roots): hash_python_file(p) for p in py_paths}
     for dp in data_paths:
         hashes.setdefault(_rel_label(dp, roots), sha256_file(dp))
     ordered = dict(sorted(hashes.items()))
-    return sha256_bytes(canonical_json(ordered).encode("utf-8")), ordered
+    # Preserve ordinary cache keys. A noncanonical import can bind the same set of
+    # files differently when two import roots trade places.
+    bindings = {}
+    for name, path in modules.items():
+        label = _rel_label(path, roots)
+        stem = name.replace(".", "/")
+        if label not in (stem + ".py", stem + "/__init__.py"):
+            bindings[name] = label
+    payload = canonical_json([ordered, bindings] if bindings else ordered)
+    return sha256_bytes(payload.encode("utf-8")), ordered
 
 
 def compute_action_key(

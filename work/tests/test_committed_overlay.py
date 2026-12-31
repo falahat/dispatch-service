@@ -276,6 +276,49 @@ def test_clean_commit_nested_src_cache_and_data_file(
             ex.execute_target("crdemo.asset:read", asset, {})
 
 
+def test_deleted_package_is_not_a_namespace(tmp_path: Path) -> None:
+    pkg = tmp_path / "app/plugins"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").touch()
+    out = work.extract_dirty_overlay(pkg.parent, tmp_path / "out", deleted_paths=["plugins/__init__.py"])
+    assert not (out / "plugins").exists()
+
+
+def test_namespace_parent_is_hashed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "pkg/plugins").mkdir(parents=True)
+    (tmp_path / "pkg/__init__.py").write_text("VALUE = 1")
+    (tmp_path / "namespace_entry.py").write_text(
+        "def run():\n    import pkg.plugins, optional_namespace\n    return pkg.VALUE"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entry = importlib.import_module("namespace_entry")
+    del sys.modules["namespace_entry"]
+    before, files = work.stage_code_digest(entry.run, project_roots=[tmp_path])
+    (tmp_path / "optional_namespace").mkdir()
+    assert work.stage_code_digest(entry.run, project_roots=[tmp_path])[0] != before
+    assert "pkg/__init__.py" in files
+
+
+def test_import_binding_changes_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("left", "right"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "helper.py").write_text(f"VALUE = {name!r}")
+        monkeypatch.syspath_prepend(str(folder))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / "entry.py").write_text(
+        "def run():\n    import left.helper, right.helper, helper\n    return helper.VALUE"
+    )
+    entry = importlib.import_module("entry")
+    del sys.modules["entry"]
+    digest = partial(work.stage_code_digest, entry.run, project_roots=[tmp_path])
+    before, files = digest()
+    monkeypatch.syspath_prepend(str(tmp_path / "left"))
+    after, same_files = digest()
+    assert files == same_files
+    assert before != after
+
+
 @pytest.mark.parametrize("path", [
     "worker/env.lock", "worker/Containerfile.work", "pyproject.toml",
     "deps/pins.txt", "platform.toml", "custom.txt",

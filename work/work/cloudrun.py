@@ -165,13 +165,14 @@ class GcloudRunJobTransport:
 
     def poll_execution(self, target: CloudRunTargetSpec, execution_name: str) -> ExecutionStatus:
         validate_run_id(execution_name)
-        proc = subprocess.run(
-            [
-                *self._cmd_base(), "run", "jobs", "executions", "describe", execution_name,
-                "--project", target.project, "--region", target.region, "--format=json",
-            ],
-            capture_output=True, text=True, check=False,
-        )
+        cmd = [
+            *self._cmd_base(), "run", "jobs", "executions", "describe", execution_name,
+            "--project", target.project, "--region", target.region, "--format=json",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        # Snap can time out before gcloud starts. Retry only this read-only status query.
+        if proc.returncode == 46 and "timeout waiting for snap system profiles" in proc.stderr:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"gcloud run jobs executions describe failed ({proc.returncode}): "

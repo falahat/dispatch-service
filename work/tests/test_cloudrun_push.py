@@ -899,6 +899,39 @@ def test_win_to_wsl_path_and_gcloud_cli_transports(
     assert calls[-1][:5] == ["gcloud", "run", "jobs", "executions", "cancel"]
 
 
+def test_gcloud_retries_snap_timeout_once_only_for_describe() -> None:
+    from unittest.mock import patch
+
+    transport = GcloudRunJobTransport(gcloud_prefix=("gcloud",))
+    target = _make_target()
+    timeout = subprocess.CompletedProcess(
+        [], 46, "", "timeout waiting for snap system profiles to get updated",
+    )
+    done = subprocess.CompletedProcess(
+        [], 0, '{"status":{"completionTime":"now","succeededCount":1}}', "",
+    )
+    with patch.object(subprocess, "run", side_effect=[timeout, done]) as run:
+        assert transport.poll_execution(target, "job-123").state == "succeeded"
+        first, retry = run.call_args_list
+        assert first == retry
+        assert first.args[0][1:6] == ["run", "jobs", "executions", "describe", "job-123"]
+
+    with patch.object(subprocess, "run", return_value=timeout) as run:
+        with pytest.raises(RuntimeError, match="timeout waiting for snap"):
+            transport.poll_execution(target, "job-123")
+        assert run.call_count == 2
+        run.reset_mock()
+        with pytest.raises(RuntimeError, match="execute failed"):
+            transport.start_execution(target, env_vars={}, task_timeout_s=60)
+        run.assert_called_once()
+
+    denied = subprocess.CompletedProcess([], 46, "", "Permission denied")
+    with patch.object(subprocess, "run", return_value=denied) as run:
+        with pytest.raises(RuntimeError, match="Permission denied"):
+            transport.poll_execution(target, "job-123")
+        run.assert_called_once()
+
+
 def test_exec_spec_flushes_upstream_stage_cache_on_downstream_failure(tmp_path: Path) -> None:
     repo = tmp_path / "fail_repo"
     _init_demo_repo(repo)

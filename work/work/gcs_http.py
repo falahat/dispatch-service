@@ -898,6 +898,7 @@ class GcsDirectBlobBackend:
             api_base_url, timeout_s=timeout_s, idle_ttl_s=idle_ttl_s, clock=clock
         )
         self._dl_pool_lock = threading.Lock()
+        self._downloaded_object_bytes = 0
         self._dl_pool_holder: list[ThreadPoolExecutor | None] = [None]
         self._dl_pool_state = _DownloadPoolState(
             cond=threading.Condition(self._dl_pool_lock),
@@ -1246,6 +1247,12 @@ class GcsDirectBlobBackend:
             raise CasMissError(digest)
         return res
 
+    @property
+    def downloaded_object_bytes(self) -> int:
+        """Bytes published by successful download_object calls, excluding CAS and mount copies."""
+        with self._dl_pool_lock:
+            return self._downloaded_object_bytes
+
     def download_object(
         self,
         object_path: str,
@@ -1303,7 +1310,10 @@ class GcsDirectBlobBackend:
                 )
 
         with self._borrow_active_op():
-            return _stage_atomic(dst, size, headroom_bytes, cancel_event, expected_sha256, write)
+            result = _stage_atomic(dst, size, headroom_bytes, cancel_event, expected_sha256, write)
+            with self._dl_pool_lock:
+                self._downloaded_object_bytes += size
+            return result
 
     def hydrate_blob_to_temp(
         self,

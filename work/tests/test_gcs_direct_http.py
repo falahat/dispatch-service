@@ -708,6 +708,7 @@ def test_stage_weight_parallel_ranges_generation_and_atomic_publish(
     ) == dst
     assert dst.read_bytes() == data
     assert srv.range_generations == ["17"] * 3
+    assert backend.downloaded_object_bytes == len(data)
     assert not list(tmp_path.glob("*.part"))
 
 
@@ -727,6 +728,7 @@ def test_stage_weight_integrity_errors_never_fall_back_or_clobber(
                 src, dst, backend=backend, object_path="weight", expected_sha256=sha256_bytes(data)
             )
         assert dst.read_bytes() == b"previous"
+        assert backend.downloaded_object_bytes == 0
         assert not list(tmp_path.glob("*.part"))
 
     srv.truncate_range_once = 1
@@ -755,6 +757,7 @@ def test_stage_weight_fuse_fallback_and_headroom(
     with pytest.warns(RuntimeWarning, match="Staging from mount"):
         assert stage_weight(src, dst, backend=backend, object_path="missing") == dst
     assert dst.read_bytes() == b"fuse"
+    assert backend.downloaded_object_bytes == 0
     with pytest.raises(IntegrityError, match="SHA-256"):
         stage_weight(src, dst, expected_sha256=sha256_bytes(b"bad"))
     assert dst.read_bytes() == b"fuse"
@@ -799,6 +802,7 @@ def test_weight_cancellation_is_per_download_and_workers_join_before_cleanup(
             bad.result(timeout=10)
         assert joined.is_set() and not caller.is_set()
         assert good.result(timeout=10).read_bytes() == data
+    assert backend.downloaded_object_bytes == len(data)
     assert not list(tmp_path.glob("*.part")) and not (tmp_path / "bad").exists()
     caller.set()
     with pytest.raises(CancelledError):

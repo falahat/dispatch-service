@@ -1452,13 +1452,14 @@ def test_exec_spec_lru_eviction_zero_fuse_access_and_cli_env_wiring(
         fuse_blob_root = (backing_dir / "blobs").resolve()
         fuse_touches: list[Path] = []
 
+        # Path.resolve calls the patched Path.stat on Python 3.12.
         def _forbid_fuse_stat(self: Path, *a: Any, **kw: Any) -> os.stat_result:
-            if self.resolve(strict=False).is_relative_to(fuse_blob_root):
+            if Path(os.path.realpath(self)).is_relative_to(fuse_blob_root):
                 fuse_touches.append(self)
             return orig_stat(self, *a, **kw)
 
         def _forbid_fuse_is_file(self: Path) -> bool:
-            if self.resolve(strict=False).is_relative_to(fuse_blob_root):
+            if Path(os.path.realpath(self)).is_relative_to(fuse_blob_root):
                 fuse_touches.append(self)
             return orig_is_file(self)
 

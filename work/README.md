@@ -3,7 +3,7 @@
 ## Clean source overlays
 
 Build the image from a trusted clean commit, bake its full Git ID into
-`WORK_IMAGE_REVISION`, and ship the same SDK and `platform.toml` on both sides.
+`WORK_IMAGE_REVISION`, and ship the same SDK, `platform.toml` and dependency lockfiles on both sides.
 Pin the image digest and revision together with `work env lock`. For pip-based
 environments declare `lockfiles = ["worker/base.lock", "worker/app.lock"]`
 under the environment in `platform.toml`. Otherwise the SDK uses the uv lock
@@ -15,6 +15,10 @@ cache epoch. The pin itself may change after the bake. The SDK packages Git blob
 in a deterministic tar, records deletions, and verifies the bundle digest and
 baked revision on replay. Older workers reject these versioned requests.
 Uncommitted or ineligible changes cannot publish clean entries.
+
+Clean overlays require repository-root imports. A nested source path such as
+`<repo>/src` on the import path could select stale image code or leave absolute
+imports out of the AST closure. Rebuild those images at the requested revision.
 
 Only trusted submitters should have write access to requests and cache objects.
 Python overlays execute code. Declare dynamic imports and data files on stages

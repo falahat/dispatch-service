@@ -120,6 +120,18 @@ def test_commit_reuses_clean_ac_and_uncommitted_edits_are_isolated(tmp_path: Pat
         assert cloud.resolve_env_and_dirty(None).is_dirty
 
 
+def test_nested_import_path_cannot_publish_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    platform, entry = _bake(repo)
+    (repo / "pkg/new.py").write_bytes(b"value = 2\n")
+    _commit(repo)
+    monkeypatch.syspath_prepend(str(repo / "pkg"))
+    with pytest.raises(DirtyTreeError, match="Nested import path"):
+        validate_clean_env(platform, None, env_lock=EnvLock({"e": entry}), repo_root=repo)
+
+
 def test_lock_parity_and_ancestry_are_mandatory(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     platform, entry = _bake(repo, pip=True)

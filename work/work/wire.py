@@ -30,14 +30,19 @@ from typing import (
     get_origin,
 )
 
-from .config import git_revision_matches, load_platform_config, validate_git_revision
+from .config import (
+    compute_env_compat_key,
+    git_revision_matches,
+    load_platform_config,
+    validate_git_revision,
+)
 from .executor import LocalInProcExecutor
 from .gcs import GcsCasClient, validate_identity, validate_run_id
 from .gcs_http import backing_gcs_from_env
 from .hashing import canonicalize_param
 from .io import check_manifest_relpath
 from .models import load_models_lock
-from .overlay import extract_dirty_overlay, validate_committed_path
+from .overlay import extract_dirty_overlay, validate_committed_path, validate_overlay_imports
 from .stage import (
     Stage,
     Workflow,
@@ -1887,11 +1892,21 @@ def execute_run_spec(
                 if spec.overlay_base_revision:
                     try:
                         platform = load_platform_config(base_src / "platform.toml")
-                        code_roots = platform.env_for(spec.env_name or None).code_roots
+                        env = platform.env_for(spec.env_name or None)
+                        code_roots = env.code_roots
+                        baked_key = compute_env_compat_key(
+                            env.base_abi, env.dependency_hash(base_src), env.cache_epoch
+                        )
                     except (OSError, KeyError, ValueError, TypeError) as exc:
                         raise IntegrityError(
                             "Committed overlay requires its environment in baked platform.toml"
                         ) from exc
+                    if not env.base_abi or baked_key != spec.env_compat_key:
+                        raise IntegrityError("Committed overlay environment differs from baked lock")
+                    try:
+                        validate_overlay_imports(base_src, code_roots)
+                    except ValueError as exc:
+                        raise IntegrityError(str(exc)) from exc
                 b_bytes = store.get_bytes(bundle.digest) if bundle is not None else None
                 if bundle is not None and b_bytes is not None and len(b_bytes) != bundle.size_bytes:
                     raise IntegrityError("Overlay bundle size mismatch")

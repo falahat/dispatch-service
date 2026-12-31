@@ -4843,11 +4843,21 @@ def test_committed_overlay_push_replay_clean_hits_and_gc(
                 reject(replay, "WORK_IMAGE_REVISION")
             monkeypatch.setenv("WORK_IMAGE_REVISION", base)
             reject(replace(replay, env_name="missing"), "baked platform")
+            reject(replace(replay, env_compat_key="sha256:" + "0" * 64), "baked lock")
+            (baked / "uv.lock").write_text('[[package]]\nname="changed"\nversion="1"\n')
+            reject(replay, "baked lock")
+            (baked / "uv.lock").unlink()
+            with monkeypatch.context() as env:
+                env.syspath_prepend(str(baked / "crdemo"))
+                reject(replay, "Nested import path")
+            with monkeypatch.context() as env:
+                env.setenv("PYTHONPATH", str(baked / "crdemo"))
+                reject(replay, "Nested import path")
             reject(
                 replace(replay, committed_bundle_ref=None, committed_deleted_paths=("other.py",)),
                 "code roots",
             )
-            baked_platform.write_text('[envs.pose]\ncode_roots=["elsewhere"]\n')
+            baked_platform.write_text('[envs.pose]\nbase_abi="cu130"\ncode_roots=["elsewhere"]\n')
             reject(replay, "code roots")
             baked_platform.unlink()
             reject(replay, "baked platform")

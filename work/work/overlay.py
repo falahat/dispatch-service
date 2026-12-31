@@ -7,6 +7,7 @@ import io
 import os
 import re
 import subprocess
+import sys
 import tarfile
 from collections.abc import Sequence
 from functools import lru_cache
@@ -273,6 +274,18 @@ def _tree_delta(
     return files, tuple(sorted(deleted)), changed_pin
 
 
+def validate_overlay_imports(root: Path, code_roots: Sequence[str]) -> None:
+    """Clean replay and AST hashing both resolve imports from the repository root."""
+    root = root.resolve()
+    sources = [root / name for name in code_roots] or [root]
+    for entry in (*sys.path, *os.environ.get("PYTHONPATH", "").split(os.pathsep)):
+        path = Path(entry or ".").resolve()
+        if path != root and path.is_relative_to(root) and any(
+            path.is_relative_to(src) or src.is_relative_to(path) for src in sources
+        ):
+            raise ValueError(f"Nested import path unsupported for clean overlays: {path}")
+
+
 def validate_committed_overlay(
     root: Path, head_sha: str, spec: EnvSpec, lock: EnvLockEntry,
 ) -> None:
@@ -289,6 +302,7 @@ def validate_committed_overlay(
         spec.base_abi, dep_hash, spec.cache_epoch
     ):
         raise ValueError("cache_epoch or env_compat_key mismatch")
+    validate_overlay_imports(root, spec.code_roots)
     files, _, changed_pin = _committed_delta(root, lock.image_revision, head_sha, spec.code_roots)
     if changed_pin and load_env_lock(root / "env.lock.json").get(spec.name) != lock:
         raise ValueError("Changed env.lock.json does not match the selected image pin")

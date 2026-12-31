@@ -33,7 +33,7 @@ from typing import (
 from .executor import LocalInProcExecutor
 from .gcs import GcsCasClient, validate_identity, validate_run_id
 from .gcs_http import backing_gcs_from_env
-from .hashing import canonicalize_param, module_spec, stage_code_digest
+from .hashing import canonicalize_param, module_spec, refresh_import_caches, stage_code_digest
 from .io import check_manifest_relpath
 from .models import load_models_lock
 from .overlay import extract_dirty_overlay
@@ -1954,7 +1954,7 @@ def execute_run_spec(
                 roots = [p for p in sys.path if Path(p).is_relative_to(eff_src)]
                 child_paths = [*roots, *_overlay_paths(pp, base_src, eff_src)]
                 os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(child_paths))
-                importlib.invalidate_caches()
+                refresh_import_caches()
             else:
                 if str(eff_src) not in sys.path:
                     sys.path.insert(0, str(eff_src))

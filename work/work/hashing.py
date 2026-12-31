@@ -5,12 +5,14 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
+import importlib
 import inspect
 import json
 import math
 import re
 import site
 import sys
+import threading
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
@@ -148,6 +150,15 @@ def _check_no_symlink(path: Path, roots: Sequence[Path] = ()) -> None:
         cur = cur.parent
 
 
+_import_cache_lock = threading.RLock()
+
+
+def refresh_import_caches() -> None:
+    # PathFinder removes negative entries from a shared dictionary during invalidation.
+    with _import_cache_lock:
+        importlib.invalidate_caches()
+
+
 def module_spec(name: str, roots: Sequence[Path] | None = None) -> ModuleSpec | None:
     """Follow Python package precedence without importing lazy parent packages."""
     search = [str(r) for r in roots] if roots is not None else sys.path
@@ -240,7 +251,7 @@ def transitive_module_paths(
     reject_symlinks: bool = False, module_paths: dict[str, Path] | None = None,
 ) -> list[Path]:
     # A checkout can change the module set within a single directory timestamp tick.
-    PathFinder.invalidate_caches()
+    refresh_import_caches()
     raw_entry, roots = _resolve_roots(fn, project_roots)
     entries = {fn.__module__: raw_entry}
     for name in dynamic_modules:

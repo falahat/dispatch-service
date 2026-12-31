@@ -773,14 +773,18 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             self.cas_client.write_json(spec_obj, spec.to_dict())
 
             container_spec = f"{self.target.gcs_cas_mount.rstrip('/')}/{spec_relpath}"
+            env_vars = {
+                "WORK_RUN_SPEC": container_spec,
+                "WORK_BACKING_GCS_BUCKET": self.target.bucket,
+                "WORK_BACKING_GCS_PREFIX": self.target.cas_prefix,
+            }
+            if self.target.egress == "none":
+                # ONNX Runtime waits at exit for its telemetry connections to time out.
+                env_vars["ORT_DISABLE_TELEMETRY"] = "1"
             t0 = time.monotonic()
             exec_name = self.job_transport.start_execution(
                 self.target,
-                env_vars={
-                    "WORK_RUN_SPEC": container_spec,
-                    "WORK_BACKING_GCS_BUCKET": self.target.bucket,
-                    "WORK_BACKING_GCS_PREFIX": self.target.cas_prefix,
-                },
+                env_vars=env_vars,
                 task_timeout_s=task_timeout_s,
             )
             started = True

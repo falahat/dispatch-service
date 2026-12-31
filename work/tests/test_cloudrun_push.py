@@ -83,7 +83,7 @@ from work.planner import (
     unmaterialized_output as _unmaterialized_output,
 )
 from work.store import _unlink_force, normalize_ref_uri
-from work.types import _GPU_SPEC_RE, validate_digest, validate_filename
+from work.types import _GPU_SPEC_RE, EgressPolicy, validate_digest, validate_filename
 from work.wire import (
     _cls_ref,
     _values_equal_strict,
@@ -598,8 +598,9 @@ def test_dirty_overlay_extraction_security_and_isolation(tmp_path: Path) -> None
             validate_target_ref(bad_ref)
 
 
+@pytest.mark.parametrize("egress", ["none", "allowed"])
 def test_end_to_end_push_workflow_dirty_exec_spec_minimal_download_and_cache_hit(
-    tmp_path: Path,
+    tmp_path: Path, egress: EgressPolicy,
 ) -> None:
     # Separate repo (client laptop) and app_src (baked container image at clean base_rev).
     client_repo = tmp_path / "laptop_repo"
@@ -621,14 +622,14 @@ def test_end_to_end_push_workflow_dirty_exec_spec_minimal_download_and_cache_hit
 
     gcs = FsGcsTransport(tmp_path / "gcs_root")
     cas = GcsCasClient("demo-bucket", "staging/cas", transport=gcs)
-    target = _make_target("cloudrun-blackwell", cost="3.19", max_timeout_s=10800)
+    target = replace(_make_target(), egress=egress)
     sim_jobs = SimulatedCloudRunTransport(
         gcs, container_cas_dir=tmp_path / "scratch_cas", app_src=container_app_src
     )
     platform = PlatformConfig(
         project_name="demo",
         default_env="pose",
-        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",))},
+        envs={"pose": EnvSpec("pose", "img", "cu130", code_roots=("crdemo",), egress=egress)},
         targets={"cloudrun-blackwell": target},
     )
     env_lock = EnvLock(
@@ -698,6 +699,10 @@ def test_end_to_end_push_workflow_dirty_exec_spec_minimal_download_and_cache_hit
         )
         assert sim_jobs.starts[0]["env_vars"]["WORK_BACKING_GCS_BUCKET"] == target.bucket
         assert sim_jobs.starts[0]["env_vars"]["WORK_BACKING_GCS_PREFIX"] == target.cas_prefix
+        if egress == "none":
+            assert sim_jobs.starts[0]["env_vars"]["ORT_DISABLE_TELEMETRY"] == "1"
+        else:
+            assert "ORT_DISABLE_TELEMETRY" not in sim_jobs.starts[0]["env_vars"]
 
         # Deliverable reflects DIRTY transform code, while container app_src remains CLEAN!
         assert len(outcome.pulled_views) == 1

@@ -33,7 +33,7 @@ from typing import (
 from .executor import LocalInProcExecutor
 from .gcs import GcsCasClient, validate_identity, validate_run_id
 from .gcs_http import backing_gcs_from_env
-from .hashing import canonicalize_param
+from .hashing import canonicalize_param, module_spec, stage_code_digest
 from .io import check_manifest_relpath
 from .models import load_models_lock
 from .overlay import extract_dirty_overlay
@@ -69,6 +69,7 @@ from .types import (
     ModelRef,
     StageRunRecord,
     format_bytes,
+    validate_digest,
     validate_filename,
 )
 
@@ -1318,6 +1319,8 @@ class RunSpec:
     cost_usd_per_hour: str = "0.00"
     git_sha: str = ""
     steps: tuple[SubgraphStepSpec, ...] = ()
+    expected_stage_code_digest: str | None = None
+    stage_digests: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
@@ -1334,8 +1337,22 @@ class RunSpec:
         if not self.result_relpath:
             object.__setattr__(self, "result_relpath", f"runs/{self.run_id}/result.json")
         check_manifest_relpath(self.result_relpath)
-        if not self.dirty and (self.dirty_bundle_ref is not None or self.dirty_deleted_paths):
-            raise ValueError("Clean RunSpec cannot carry dirty_bundle_ref or dirty_deleted_paths")
+        try:
+            if self.expected_stage_code_digest is not None:
+                validate_digest(self.expected_stage_code_digest)
+            for ref, digest in self.stage_digests.items():
+                validate_target_ref(ref)
+                validate_digest(digest)
+        except ValueError as exc:
+            raise IntegrityError("Invalid expected stage code digest or reference") from exc
+        if self.steps and self.stage_digests:
+            if set(self.stage_digests) != {step.target_ref for step in self.steps}:
+                raise IntegrityError("Incomplete subgraph stage digests")
+        elif self.stage_digests and self.expected_stage_code_digest is None:
+            raise IntegrityError("Missing workflow code digest")
+        if self.committed_overlay:
+            if not (self.stage_digests if self.steps else self.expected_stage_code_digest):
+                raise ValueError("Clean RunSpec overlay requires expected stage code digests")
         if self.steps:
             seen_ids: set[str] = set()
             for idx, step in enumerate(self.steps):
@@ -1344,6 +1361,10 @@ class RunSpec:
                 seen_ids.add(step.step_id)
                 _validate_step_refs_in_node(step.inputs, step_index=idx)
                 _validate_step_refs_in_node(step.params, step_index=idx)
+
+    @property
+    def committed_overlay(self) -> bool:
+        return not self.dirty and bool(self.dirty_bundle_ref or self.dirty_deleted_paths)
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -1366,6 +1387,13 @@ class RunSpec:
             "cost_usd_per_hour": self.cost_usd_per_hour,
             "git_sha": self.git_sha,
         }
+        if self.expected_stage_code_digest is not None:
+            d["expected_stage_code_digest"] = self.expected_stage_code_digest
+        if self.stage_digests:
+            d["stage_digests"] = self.stage_digests
+        if self.committed_overlay:
+            # Workers that do not verify clean overlays must reject this request.
+            d["kind"] = "work_run_spec/v1"
         if self.steps:
             d["steps"] = [s.to_dict() for s in self.steps]
         return d
@@ -1374,7 +1402,7 @@ class RunSpec:
     def from_dict(cls, data: Mapping[str, Any]) -> RunSpec:
         if not isinstance(data, Mapping):
             raise IntegrityError(f"RunSpec must be a mapping, got {type(data).__name__}")
-        if data.get("kind") != "work_run_spec/v0":
+        if data.get("kind") not in ("work_run_spec/v0", "work_run_spec/v1"):
             raise IntegrityError(f"Unsupported RunSpec kind: {data.get('kind')!r}")
         inputs_raw = data.get("inputs", {})
         params_raw = data.get("params", {})
@@ -1412,6 +1440,15 @@ class RunSpec:
                 f"RunSpec.steps must be a sequence, got {type(steps_raw).__name__}"
             )
         steps = tuple(SubgraphStepSpec.from_dict(item) for item in steps_raw)
+        expected = data.get("expected_stage_code_digest")
+        digests = data.get("stage_digests", {})
+        if not isinstance(digests, Mapping):
+            raise IntegrityError("RunSpec.stage_digests must be a mapping")
+        committed = not dirty_raw and (b_raw is not None or bool(deleted_paths))
+        if committed != (data["kind"] == "work_run_spec/v1"):
+            raise IntegrityError("RunSpec version does not match overlay")
+        if committed and not (digests if steps else expected):
+            raise IntegrityError("Clean overlay missing expected stage code digests")
         run_id_raw, target_ref_raw = data.get("run_id"), data.get("target_ref")
         if not isinstance(run_id_raw, str) or not isinstance(target_ref_raw, str):
             raise IntegrityError("RunSpec.run_id and target_ref must be str")
@@ -1454,6 +1491,8 @@ class RunSpec:
             cost_usd_per_hour=rate_raw,
             git_sha=sha_raw,
             steps=steps,
+            expected_stage_code_digest=expected,
+            stage_digests=dict(digests),
         )
 
 
@@ -1755,26 +1794,82 @@ def _load_target_from_ref(target_ref: str) -> Stage[Any, Any] | Workflow[Any, An
     return obj
 
 
-def _evict_modules_under(root: Path, root_pkg: str = "") -> None:
-    resolved = root.resolve()
-    for name, mod in list(sys.modules.items()):
-        if name == "work" or name.startswith("work."):
+def _overlay_paths(entries: Sequence[str], base: Path, overlay: Path) -> list[str]:
+    """Give mirrored import roots priority, preserving their order before changing cwd."""
+    mirrored, external = [], []
+    for entry in entries:
+        path = Path(entry).resolve()
+        if path.is_relative_to(base):
+            mirrored.append(str(overlay / path.relative_to(base)))
+        else:
+            external.append(str(path))
+    return list(dict.fromkeys([str(overlay), *mirrored, *external]))
+
+
+def _evict_modules_under(root: Path, packages: Sequence[str] = ()) -> None:
+    # Inspect namespace paths before removing any of their parent packages.
+    evict: list[str] = []
+    for name in list(sys.modules):
+        package = name.partition(".")[0]
+        if package in packages and package != __package__:
+            evict.append(name)
             continue
-        if root_pkg and (name == root_pkg or name.startswith(f"{root_pkg}.")):
-            del sys.modules[name]
+        if (mod := sys.modules.get(name)) is None:
             continue
-        mod_file = getattr(mod, "__file__", None)
-        if isinstance(mod_file, str):
-            if Path(mod_file).resolve().is_relative_to(resolved):
-                del sys.modules[name]
-            continue
-        # Also evict PEP 420 namespace packages (`__file__ is None`) rooted under `root`.
-        mod_path = getattr(mod, "__path__", None)
-        if mod_path is not None:
-            for entry in list(mod_path):
-                if isinstance(entry, str) and Path(entry).resolve().is_relative_to(resolved):
-                    del sys.modules[name]
-                    break
+        source = vars(mod).get("__file__")
+        paths = vars(mod).get("__path__") or ()
+        if (
+            (isinstance(source, str) and Path(source).resolve().is_relative_to(root))
+            or any(isinstance(p, str) and Path(p).resolve().is_relative_to(root) for p in paths)
+        ):
+            evict.append(name)
+    if __name__ in evict:
+        raise IntegrityError("The running worker SDK must be installed outside the app overlay")
+    for name in evict:
+        del sys.modules[name]
+
+
+def target_digest(
+    target: Stage[Any, Any] | Workflow[Any, Any], root: Path, *, verify: bool = False,
+) -> str:
+    """Fingerprint project code and optionally verify the worker's import origins."""
+    modules: dict[str, Path] = {}
+    digest, files = stage_code_digest(
+        target.fn, project_roots=[root],
+        module_paths=modules if verify else None,
+        data_files=target.data_files if isinstance(target, Stage) else (),
+        dynamic_modules=target.dynamic_modules if isinstance(target, Stage) else (),
+    )
+    if verify:
+        entry = target.fn.__module__
+        outside = any(Path(p).is_absolute() for p in files)
+        if entry not in modules or entry not in sys.modules or outside:
+            raise IntegrityError("Stage source or data outside effective source tree")
+        for name, path in modules.items():
+            # Check lazy imports too, without executing their module bodies.
+            module = sys.modules.get(name)
+            spec = module_spec(name)
+            if (
+                not spec or not spec.origin or Path(spec.origin).resolve() != path
+                or (module and (not module.__file__ or Path(module.__file__).resolve() != path))
+            ):
+                raise IntegrityError(f"Stage module {name!r} did not load from {path}")
+    return digest
+
+
+def _verified_target(
+    ref: str, root: Path, expected: str | None,
+) -> Stage[Any, Any] | Workflow[Any, Any]:
+    if expected is None:
+        return _load_target_from_ref(ref)
+    try:
+        target = _load_target_from_ref(ref)
+        actual = target_digest(target, root, verify=True)
+    except (ImportError, AttributeError, TypeError, OSError, SyntaxError, ValueError) as exc:
+        raise IntegrityError(f"Cannot verify stage code for {ref}") from exc
+    if actual != expected:
+        raise IntegrityError(f"Stage code digest mismatch for {ref}")
+    return target
 
 
 def execute_run_spec(
@@ -1844,24 +1939,17 @@ def execute_run_spec(
                 )
                 overlay_dir = eff_src
                 overlay_created = eff_src if scratch_src is None else None
-                sys.path[:] = [
-                    str(eff_src),
-                    *[p for p in old_sys_path if Path(p or ".").resolve() != base_src],
-                ]
-                root_pkgs: set[str] = set()
-                if spec.steps:
-                    for st_spec in spec.steps:
-                        root_pkgs.add(validate_target_ref(st_spec.target_ref)[0].split(".", 1)[0])
-                else:
-                    root_pkgs.add(validate_target_ref(spec.target_ref)[0].split(".", 1)[0])
-                for r_pkg in sorted(root_pkgs):
-                    _evict_modules_under(base_src, r_pkg)
-                pp_parts = [
-                    p
-                    for p in (old_pythonpath.split(os.pathsep) if old_pythonpath else [])
-                    if p and Path(p).resolve() != base_src
-                ]
-                os.environ["PYTHONPATH"] = os.pathsep.join([str(eff_src), *pp_parts])
+                refs = [step.target_ref for step in spec.steps] or [spec.target_ref]
+                packages = [validate_target_ref(ref)[0].partition(".")[0] for ref in refs]
+                _evict_modules_under(base_src, packages)
+                sys.path[:] = _overlay_paths(sys.path, base_src, eff_src)
+                pythonpath = os.environ.get("PYTHONPATH")
+                pp = pythonpath.split(os.pathsep) if pythonpath else []
+                # Startup hooks may have added nested roots only to the parent interpreter.
+                roots = [p for p in sys.path if Path(p).is_relative_to(eff_src)]
+                child_paths = [*roots, *_overlay_paths(pp, base_src, eff_src)]
+                os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(child_paths))
+                importlib.invalidate_caches()
             else:
                 if str(eff_src) not in sys.path:
                     sys.path.insert(0, str(eff_src))
@@ -1881,9 +1969,16 @@ def execute_run_spec(
                 models_lock = load_models_lock(default_ml) if default_ml.is_file() else {}
 
             if spec.steps:
+                # A rejected later step must not let earlier steps publish AC records.
+                targets: list[Stage[Any, Any]] = []
                 step_ext_refs: list[tuple[ArtifactRef, ...]] = []
                 step_dep_indices: list[frozenset[int]] = []
                 for st_spec in spec.steps:
+                    ref = st_spec.target_ref
+                    obj = _verified_target(ref, eff_src, spec.stage_digests.get(ref))
+                    if not isinstance(obj, Stage):
+                        raise IntegrityError(f"Subgraph step {ref!r} must resolve to a @stage")
+                    targets.append(obj)
                     raw_refs: list[ArtifactRef] = []
                     _collect_wire_handle_refs(st_spec.inputs, raw_refs)
                     _collect_wire_handle_refs(st_spec.params, raw_refs)
@@ -1920,6 +2015,7 @@ def execute_run_spec(
                     release_backed_inputs=True,
                     on_hydrate_start=prefetcher.on_hydrate_start,
                     on_hydrate_end=prefetcher.on_hydrate_end,
+                    expected_stage_digests=spec.stage_digests or None,
                     stderr=eff_stderr_pf,
                 )
 
@@ -1934,12 +2030,7 @@ def execute_run_spec(
                 try:
                     with use_executor(ex):
                         for idx, st_spec in enumerate(spec.steps):
-                            st_obj = _load_target_from_ref(st_spec.target_ref)
-                            if not isinstance(st_obj, Stage):
-                                raise TypeError(
-                                    f"Subgraph step {st_spec.step_id!r} ({st_spec.target_ref!r}) "
-                                    "must resolve to a @stage"
-                                )
+                            st_obj = targets[idx]
                             # Touch farthest-future steps first, nearer-future next, and current
                             # step LAST so LRU priority strictly prefers nearer consumers.
                             live_future_refs: list[ArtifactRef] = []
@@ -1999,7 +2090,8 @@ def execute_run_spec(
                             step_out_refs.append(out_refs)
                             st_outputs, st_meta = serialize_stage_output(val, store)
                             st_prov = (
-                                ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+                                ex.last_provenance.to_dict()
+                                if ex.last_provenance is not None else {}
                             )
                             if st_spec.return_output:
                                 step_results.append(
@@ -2047,7 +2139,20 @@ def execute_run_spec(
                 prov_dict = ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
                 final_step_results = tuple(step_results)
             else:
-                target_obj = _load_target_from_ref(spec.target_ref)
+                target_obj = _verified_target(
+                    spec.target_ref, eff_src, spec.expected_stage_code_digest
+                )
+                expected_stages = None
+                if spec.expected_stage_code_digest is not None:
+                    if isinstance(target_obj, Workflow):
+                        expected_stages = spec.stage_digests
+                        for ref, digest in expected_stages.items():
+                            if not isinstance(_verified_target(ref, eff_src, digest), Stage):
+                                raise IntegrityError(f"Expected a workflow stage at {ref!r}")
+                    else:
+                        fn = target_obj.fn
+                        ref = f"{fn.__module__}:{fn.__qualname__}"
+                        expected_stages = {ref: spec.expected_stage_code_digest}
                 hints = _safe_hints(target_obj.fn)
                 call_kwargs: dict[str, Any] = {
                     k: decode_spec_value(n, hints.get(k, Any)) for k, n in spec.inputs.items()
@@ -2069,6 +2174,7 @@ def execute_run_spec(
                     git_sha=spec.git_sha or None,
                     cost_usd_per_hour=Decimal(spec.cost_usd_per_hour),
                     release_backed_inputs=isinstance(target_obj, Stage),
+                    expected_stage_digests=expected_stages,
                     stderr=stderr or sys.stderr,
                 )
                 with use_executor(ex):
@@ -2161,16 +2267,15 @@ def execute_run_spec(
                 pass
             raise
         finally:
-            sys.path[:] = old_sys_path
-            if old_pythonpath is None:
-                os.environ.pop("PYTHONPATH", None)
-            else:
-                os.environ["PYTHONPATH"] = old_pythonpath
             try:
+                if overlay_dir is not None:
+                    _evict_modules_under(overlay_dir)
+            finally:
+                sys.path[:] = old_sys_path
+                if old_pythonpath is None:
+                    os.environ.pop("PYTHONPATH", None)
+                else:
+                    os.environ["PYTHONPATH"] = old_pythonpath
                 os.chdir(old_cwd)
-            except OSError:
-                pass
-            if overlay_dir is not None:
-                _evict_modules_under(overlay_dir)
-            if overlay_created is not None:
-                safe_rmtree(overlay_created)
+                if overlay_created is not None:
+                    safe_rmtree(overlay_created)

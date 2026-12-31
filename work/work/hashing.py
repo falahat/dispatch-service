@@ -5,16 +5,17 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
-import importlib.util
 import inspect
 import json
 import math
 import re
+import site
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from enum import Enum
+from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
 from typing import Any
 
@@ -113,15 +114,26 @@ def _resolve_roots(
         if not isinstance(mod_file := getattr(mod, "__file__", None), str):
             raise FileNotFoundError(f"Cannot locate source file for callable {fn!r}")
         raw_entry = Path(mod_file)
-    if project_roots:
-        return raw_entry, [Path(r).resolve() for r in project_roots]
     resolved, mod_name = raw_entry.resolve(), getattr(fn, "__module__", "")
     parts = [p for p in mod_name.split(".") if p] if mod_name and mod_name != "__main__" else []
     up = len(parts) if resolved.name == "__init__.py" else max(0, len(parts) - 1)
     root = resolved.parent
     for _ in range(up):
         root = root.parent
-    return raw_entry, [root.resolve()]
+    declared = [Path(r).resolve() for r in project_roots]
+    # A project-relative label can contain an extra import prefix (e.g. src/).
+    # Resolve absolute imports there too, without changing the labels used by the AC.
+    if not declared:
+        return raw_entry, [root]
+    roots: list[Path] = []
+    installed = set(site.getsitepackages())
+    for entry in (*sys.path, str(root), *map(str, declared)):
+        if entry in installed:
+            continue
+        candidate = Path(entry).resolve()
+        if candidate not in roots and any(candidate.is_relative_to(r) for r in declared):
+            roots.append(candidate)
+    return raw_entry, roots
 
 
 def _check_no_symlink(path: Path, roots: Sequence[Path] = ()) -> None:
@@ -136,60 +148,52 @@ def _check_no_symlink(path: Path, roots: Sequence[Path] = ()) -> None:
         cur = cur.parent
 
 
-def _resolve_module(
-    mod_name: str, roots: Sequence[Path], *, reject_symlinks: bool = False
-) -> tuple[Path, bool] | None:
-    if not (parts := [p for p in mod_name.split(".") if p]):
-        return None
-    for root in roots:
-        for cand, is_pkg in (
-            (root.joinpath(*parts).with_suffix(".py"), False),
-            (root.joinpath(*parts) / "__init__.py", True),
-        ):
-            if cand.is_symlink() or cand.is_file():
-                if reject_symlinks:
-                    _check_no_symlink(cand, roots)
-                return cand.resolve(), is_pkg
-    return None
-
-
-def _module_name_for_path(path: Path, roots: Sequence[Path]) -> tuple[str, bool] | None:
-    resolved = path.resolve()
-    for root in roots:
-        try:
-            parts = list(resolved.relative_to(root).parts)
-        except ValueError:
-            continue
-        if parts and parts[-1] == "__init__.py":
-            return ".".join(parts[:-1]), True
-        if parts and parts[-1].endswith(".py"):
-            return ".".join([*parts[:-1], parts[-1][:-3]]), False
-    return None
+def module_spec(name: str, roots: Sequence[Path] | None = None) -> ModuleSpec | None:
+    """Follow Python package precedence without importing lazy parent packages."""
+    search = [str(r) for r in roots] if roots is not None else sys.path
+    parts = name.split(".")
+    for i, part in enumerate(parts, 1):
+        prefix = ".".join(parts[:i])
+        if roots is None and prefix in sys.modules:
+            module = sys.modules[prefix]
+            spec = module.__spec__ if module is not None else None
+        else:
+            spec = PathFinder.find_spec(part, search)
+        if spec is None or i == len(parts):
+            return spec
+        if spec.submodule_search_locations is None:
+            return None
+        search = list(spec.submodule_search_locations)
+    raise ValueError(f"Invalid module name: {name!r}")
 
 
 def _walk_imports(
-    entry_files: Sequence[Path], roots: Sequence[Path], *, reject_symlinks: bool = False
-) -> list[Path]:
-    visited, queue = set[Path](), list[Path]()
-    for p in entry_files:
-        if reject_symlinks:
-            _check_no_symlink(p, roots)
-        queue.append(p.resolve())
+    entries: Mapping[str, Path], roots: Sequence[Path], *, reject_symlinks: bool,
+    include_ancestor_inits: bool,
+) -> dict[str, Path]:
+    # Keep the name used by the import. The same file can lie under several sys.path roots.
+    visited: dict[str, Path] = {}
+    queue = list(entries.items())
 
     def _enqueue(name: str) -> None:
-        if (found := _resolve_module(name, roots, reject_symlinks=reject_symlinks)) is not None:
-            if found[0] not in visited:
-                queue.append(found[0])
+        if name not in visited:
+            spec = module_spec(name, roots)
+            if spec and spec.origin and spec.origin.endswith(".py"):
+                queue.append((name, Path(spec.origin)))
 
     while queue:
-        if (cur := queue.pop()) in visited or not cur.is_file():
+        name, cur = queue.pop()
+        if name in visited:
             continue
-        visited.add(cur)
-        mod_info = _module_name_for_path(cur, roots)
-        pkg = (
-            (mod_info[0].split(".") if mod_info[1] else mod_info[0].split(".")[:-1])
-            if mod_info else []
-        )
+        if reject_symlinks:
+            _check_no_symlink(cur, roots)
+        visited[name] = cur.resolve()
+        pkg = name.split(".")
+        if cur.name != "__init__.py":
+            pkg.pop()
+        if include_ancestor_inits:
+            for i in range(1, len(pkg) + 1):
+                _enqueue(".".join(pkg[:i]))
         for node in ast.walk(ast.parse(cur.read_text(encoding="utf-8"), filename=str(cur))):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -213,13 +217,11 @@ def _walk_imports(
                         )
                     else:
                         _enqueue(f"{base}.{alias.name}")
-    return sorted(visited, key=lambda p: p.as_posix())
+    return visited
 
 
 def _resolve_dynamic(mod_name: str, roots: Sequence[Path], *, reject_symlinks: bool) -> Path:
-    if found := _resolve_module(mod_name, roots, reject_symlinks=reject_symlinks):
-        return found[0]
-    spec = importlib.util.find_spec(mod_name)
+    spec = module_spec(mod_name, roots) or module_spec(mod_name)
     if spec is not None and spec.origin and spec.origin != "built-in":
         if reject_symlinks:
             _check_no_symlink(Path(spec.origin), roots)
@@ -230,45 +232,31 @@ def _resolve_dynamic(mod_name: str, roots: Sequence[Path], *, reject_symlinks: b
 def transitive_module_paths(
     fn: Callable[..., Any], project_roots: Sequence[Path] = (), *,
     dynamic_modules: Sequence[str] = (), include_ancestor_inits: bool = False,
-    reject_symlinks: bool = False,
+    reject_symlinks: bool = False, module_paths: dict[str, Path] | None = None,
 ) -> list[Path]:
     raw_entry, roots = _resolve_roots(fn, project_roots)
-    if reject_symlinks:
-        _check_no_symlink(raw_entry, roots)
-    entries = [raw_entry] + [
-        _resolve_dynamic(m, roots, reject_symlinks=reject_symlinks) for m in dynamic_modules
-    ]
-    paths = _walk_imports(entries, roots, reject_symlinks=reject_symlinks)
-    if include_ancestor_inits:
-        inits: set[Path] = set()
-        for p in paths:
-            for root in roots:
-                try:
-                    rel = p.resolve().relative_to(root)
-                except ValueError:
-                    continue
-                cur = root
-                for part in rel.parts[:-1]:
-                    cur = cur / part
-                    init_p = cur / "__init__.py"
-                    if init_p.is_symlink() or init_p.is_file():
-                        if reject_symlinks:
-                            _check_no_symlink(init_p, roots)
-                        inits.add(init_p.resolve())
-        if inits:
-            paths = _walk_imports([*paths, *sorted(inits)], roots, reject_symlinks=reject_symlinks)
-    return paths
+    entries = {fn.__module__: raw_entry}
+    for name in dynamic_modules:
+        entries[name] = _resolve_dynamic(name, roots, reject_symlinks=reject_symlinks)
+    modules = _walk_imports(
+        entries, roots, reject_symlinks=reject_symlinks,
+        include_ancestor_inits=include_ancestor_inits,
+    )
+    if module_paths is not None:
+        module_paths.update(modules)
+    return sorted(set(modules.values()), key=lambda p: p.as_posix())
 
 
 def collect_stage_files(
     fn: Callable[..., Any], *, data_files: Sequence[str | Path] = (),
     dynamic_modules: Sequence[str] = (), project_roots: Sequence[Path] = (),
+    module_paths: dict[str, Path] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path]]:
     """Single source of truth for stage code & data files (hashing AND dirty bundling)."""
-    _, roots = _resolve_roots(fn, project_roots)
+    roots = [Path(r).resolve() for r in project_roots] or _resolve_roots(fn, ())[1]
     py_paths = transitive_module_paths(
         fn, roots, dynamic_modules=dynamic_modules,
-        include_ancestor_inits=True, reject_symlinks=True,
+        include_ancestor_inits=True, reject_symlinks=True, module_paths=module_paths,
     )
     data_out: set[Path] = set()
     for item in data_files:
@@ -303,9 +291,11 @@ def _rel_label(path: Path, roots: Sequence[Path]) -> str:
 def stage_code_digest(
     fn: Callable[..., Any], *, data_files: Sequence[str | Path] = (),
     dynamic_modules: Sequence[str] = (), project_roots: Sequence[Path] = (),
+    module_paths: dict[str, Path] | None = None,
 ) -> tuple[str, dict[str, str]]:
     py_paths, data_paths, roots = collect_stage_files(
-        fn, data_files=data_files, dynamic_modules=dynamic_modules, project_roots=project_roots
+        fn, data_files=data_files, dynamic_modules=dynamic_modules, project_roots=project_roots,
+        module_paths=module_paths,
     )
     hashes = {_rel_label(p, roots): hash_python_file(p) for p in py_paths}
     for dp in data_paths:

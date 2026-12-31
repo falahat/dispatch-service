@@ -1051,6 +1051,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         release_backed_inputs: bool = False,
         on_hydrate_start: Callable[[AbstractSet[str]], None] | None = None,
         on_hydrate_end: Callable[[bool], None] | None = None,
+        expected_stage_digests: Mapping[str, str] | None = None,
         stderr: TextIO | None = None,
     ) -> None:
         if clean and dirty is True:
@@ -1080,6 +1081,7 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         self.release_backed_inputs = release_backed_inputs
         self._on_hydrate_start = on_hydrate_start
         self._on_hydrate_end = on_hydrate_end
+        self._expected_stage_digests = expected_stage_digests
         self._keep_backed_refs: tuple[ArtifactRef, ...] = ()
         self.gpu_lock_path: Path = (
             Path(gpu_lock_path)
@@ -1168,11 +1170,16 @@ class LocalInProcExecutor(_BaseExecutor[LocalStore]):
         head_sha = self._validate_stage_clean(stage)
         with self._state_lock:
             self.prepared_stage_count += 1
-        return self._build_prep(
+        prep = self._build_prep(
             stage, args, kwargs, env_compat_key=self.env_compat_key, is_dirty=self.dirty,
             head_sha=head_sha, project_roots=self.project_roots, models_root=self.models_root,
             digest_only=digest_only,
         )
+        if self._expected_stage_digests is not None:
+            ref = f"{stage.fn.__module__}:{stage.fn.__qualname__}"
+            if self._expected_stage_digests.get(ref) != prep.code_digest:
+                raise IntegrityError(f"Unexpected stage or code digest mismatch for {ref}")
+        return prep
 
     def set_keep_backed_refs(self, refs: Iterable[ArtifactRef]) -> None:
         """Protect typed `refs` (and local manifest children) from post-stage backed release."""

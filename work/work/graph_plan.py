@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from typing import Any, Literal
 
 from .config import CloudRunTargetSpec, PlatformConfig, RoutingPolicy
@@ -25,7 +25,6 @@ from .executor import TargetSpec, quantize_usd, select_target
 from .planner import (
     PlannedStageEntry,
     TracedStageCall,
-    compute_max_cost_usd,
     compute_task_timeout_s,
     is_target_hw_qualified,
 )
@@ -35,6 +34,7 @@ __all__ = [
     "OptimizedWorkflowPlan",
     "PlannedExecutionBatch",
     "optimize_workflow_plan",
+    "parallel_batch_caps",
 ]
 
 _ZERO = Decimal("0.00")
@@ -66,6 +66,7 @@ class PlannedExecutionBatch:
     coalesced_saved_s: float = 0.0
     coalesced_saved_usd: Decimal = _ZERO
     parallel_branch: tuple[tuple[int, int], ...] | None = None
+    minimum_budget_usd: Decimal = _ZERO
 
 
 @dataclass(frozen=True)
@@ -91,21 +92,35 @@ class _BatchEval:
     overhead: ContainerOverheadEstimate
     total_wall_s: float | None
     total_cost_usd: Decimal | None
-    all_compute_known: bool
+    known_compute_s: float
+    known_compute_usd: Decimal
+    minimum_budget_usd: Decimal
+    planned_charge_usd: Decimal
     n_containers: int
+
+
+@dataclass(frozen=True)
+class _WaveProgress:
+    """Branches overlap, but all local GPU stages share one execution slot."""
+
+    branch_s: float = 0.0
+    local_gpu_s: float = 0.0
+    branch_uses_gpu: bool = False
+    local_gpu_branches: int = 0
 
 
 @dataclass(frozen=True)
 class _DpState:
     wall_s: float
     cost_usd: Decimal
-    overhead_s: float
-    overhead_usd: Decimal
     n_containers: int
-    unknown_cost_nodes: int
+    busy_gpu_stages: int
+    cold_rank: int
+    required_usd: Decimal
     tie_key: tuple[Any, ...]
     batches: tuple[tuple[int, int, _BatchEval], ...]
     assignments: Mapping[int, CloudRunTargetSpec | None]
+    wave: _WaveProgress = _WaveProgress()
 
 
 def _bucket_sig(
@@ -128,12 +143,14 @@ def _node_cand_for_target(node: TracedStageCall, target_node: str) -> TargetSpec
     return None
 
 
-def _all_qualified_have_wall(node: TracedStageCall) -> bool:
+def _all_qualified_have_wall(node: TracedStageCall, policy: RoutingPolicy) -> bool:
     if node.resources is None:
         return False
     qual = [
         c for c in node.candidates if is_target_hw_qualified(node.resources, c, node.candidates)
     ]
+    if policy == "fastest" and node.resources.gpu == "required":
+        qual = [c for c in qual if c.idle] or qual
     return bool(qual) and all(c.estimated_wall_s is not None for c in qual)
 
 
@@ -141,15 +158,16 @@ def _compute_entering_inputs(
     nodes: Sequence[TracedStageCall],
     batch_indices: Sequence[int],
     assignments: Mapping[int, CloudRunTargetSpec | None],
-) -> tuple[list[tuple[int | None, bool, CloudRunTargetSpec | None]], int]:
-    """Return `(entering_inputs, known_entering_bytes)` deduplicated across `batch_indices`."""
+) -> tuple[list[tuple[int | None, bool, CloudRunTargetSpec | None]], list[int]]:
+    """Deduplicate entering inputs and charge their bytes at the first consuming stage."""
     batch_set = set(batch_indices)
     seen_ext: set[str] = set()
     seen_dep: set[tuple[int, tuple[str | int, ...]]] = set()
     entering: list[tuple[int | None, bool, CloudRunTargetSpec | None]] = []
-    known_bytes = 0
+    known_bytes: list[int] = []
 
     for idx in batch_indices:
+        known_bytes.append(0)
         node = nodes[idx]
         for ext in node.external_inputs:
             if ext.key in seen_ext:
@@ -159,7 +177,7 @@ def _compute_entering_inputs(
                 continue
             entering.append((ext.size_bytes, ext.present_local, ext.cloud_spec))
             if ext.size_bytes is not None:
-                known_bytes += ext.size_bytes
+                known_bytes[-1] += ext.size_bytes
         for dep in node.internal_deps:
             if dep.producer_index in batch_set:
                 continue
@@ -172,7 +190,7 @@ def _compute_entering_inputs(
             src_cr = assignments.get(dep.producer_index)
             entering.append((dep.size_bytes, src_cr is None, src_cr))
             if dep.size_bytes is not None:
-                known_bytes += dep.size_bytes
+                known_bytes[-1] += dep.size_bytes
     return entering, known_bytes
 
 
@@ -287,22 +305,17 @@ def _evaluate_batch(
         stage_walls.append(cand_k.estimated_wall_s)
         stage_out_bytes.append(max(0, n.predicted_output_bytes or 0))
 
-    entering, entering_known_bytes = _compute_entering_inputs(nodes, batch_indices, assignments)
+    entering, entering_by_stage = _compute_entering_inputs(nodes, batch_indices, assignments)
+    entering_known_bytes = sum(entering_by_stage)
     wan_s, wan_usd = _wan_transfer_for_target(entering, first_cand, link_profiles=link_profiles)
 
     all_compute_known = all(w is not None for w in stage_walls)
-    compute_s: float | None = (
-        sum(float(w) for w in stage_walls if w is not None) if all_compute_known else None
-    )
-    compute_usd: Decimal | None
-    if not is_cloud or first_cand.cost_usd_per_hour <= _ZERO:
-        compute_usd = _ZERO
-    elif compute_s is not None:
-        compute_usd = (
-            first_cand.cost_usd_per_hour * Decimal(str(compute_s)) / Decimal(3600)
-        )
-    else:
-        compute_usd = None
+    known_s = sum(float(w) for w in stage_walls if w is not None)
+    compute_s = known_s if all_compute_known else None
+    rate = first_cand.cost_usd_per_hour if is_cloud else _ZERO
+    known_usd = rate * Decimal(str(known_s)) / Decimal(3600)
+    compute_usd = known_usd if all_compute_known or rate == _ZERO else None
+    minimum_budget = quantize_usd(wan_usd or _ZERO)
 
     if is_cloud and cr_target is not None:
         cas_cap_bytes = max(1, (cr_target.scratch_gb * 3) // 4) * _GIB_BYTES
@@ -310,19 +323,26 @@ def _evaluate_batch(
             nodes, batch_indices, cas_cap_bytes=cas_cap_bytes
         )
         profile = io_profiles[cr_target.name]
+        working_set = entering_known_bytes + sum(stage_out_bytes[:-1])
         overhead = estimate_container_overhead(
             hydrate_bytes=entering_known_bytes + lru_extra,
+            stage_hydrate_bytes=entering_by_stage if working_set <= cas_cap_bytes else None,
             stage_compute_s=[float(w) if w is not None else 0.0 for w in stage_walls],
             stage_output_bytes=stage_out_bytes,
             cost_usd_per_hour=cr_target.cost_usd_per_hour,
             profile=profile,
         )
-        if (
-            len(batch_indices) > 1
-            and compute_s is not None
-            and (compute_s + overhead.total_overhead_s) > float(cr_target.max_timeout_s)
-        ):
+        timeout_needed = max(60, math.ceil(known_s + overhead.total_overhead_s))
+        if timeout_needed > cr_target.max_timeout_s:
             return None
+        # Use full seconds, even if a cold sibling prevents a point estimate.
+        minimum_budget += max(
+            (rate * timeout_needed / Decimal(3600)).quantize(
+                Decimal("0.000001"), rounding=ROUND_CEILING
+            ),
+            quantize_usd(known_usd + overhead.overhead_usd),
+            first_node.cost_estimate_usd or _ZERO,
+        )
     else:
         overhead = _ZERO_OVERHEAD
 
@@ -336,6 +356,18 @@ def _evaluate_batch(
         if (wan_usd is not None and compute_usd is not None)
         else None
     )
+    if total_cost_usd is not None:
+        # Single-stage admission checks the rounded total as well as each part.
+        minimum_budget = max(minimum_budget, quantize_usd(total_cost_usd))
+    # Concurrent launches must reserve independent timeout budgets. Serial jobs
+    # settle before the next launch, so the 60s timeout floor isn't a charge.
+    # The ledger settles transfer and compute separately to cents. Keep at least
+    # that amount available, including when rounding up would strand the next job.
+    known_compute = known_usd + overhead.overhead_usd
+    planned_charge = quantize_usd(wan_usd or _ZERO) + max(
+        known_compute, quantize_usd(known_compute),
+        (first_node.cost_estimate_usd or _ZERO) if is_cloud else _ZERO,
+    )
     return _BatchEval(
         target=first_cand,
         cr_target=cr_target,
@@ -346,59 +378,76 @@ def _evaluate_batch(
         overhead=overhead,
         total_wall_s=total_wall_s,
         total_cost_usd=total_cost_usd,
-        all_compute_known=all_compute_known,
+        known_compute_s=known_s,
+        known_compute_usd=known_usd,
+        minimum_budget_usd=minimum_budget,
+        planned_charge_usd=minimum_budget if first_node.parallel_branch else planned_charge,
         n_containers=1 if is_cloud else 0,
     )
 
 
-def _cold_preferred_target(
+def _cold_target_ranks(
     node: TracedStageCall,
     nodes: Sequence[TracedStageCall],
     assignments: Mapping[int, CloudRunTargetSpec | None],
     *,
     policy: RoutingPolicy,
     remaining_budget: Decimal,
+    platform: PlatformConfig,
+    io_profiles: Mapping[str, ContainerIoProfile],
     link_profiles: Mapping[str, LinkProfile],
-) -> TargetSpec | None:
-    """Resolve cold-stage target via existing `select_target` rules (zero fake durations)."""
+) -> dict[str, int]:
+    """Rank cold alternatives without inventing durations or eliminating cheaper plans."""
     if node.resources is None:
-        return None
-    entering, _ = _compute_entering_inputs(nodes, [node.index], assignments)
+        return {}
     annotated: list[TargetSpec] = []
     for c in node.candidates:
-        ws, wu = _wan_transfer_for_target(entering, c, link_profiles=link_profiles)
-        annotated.append(dataclasses.replace(c, transfer_wall_s=ws, transfer_cost_usd=wu))
+        single = _evaluate_batch(
+            nodes, [node.index], c.node, platform=platform, assignments=assignments,
+            io_profiles=io_profiles, link_profiles=link_profiles,
+        )
+        if single is None or not _batch_fits_budget(
+            single, nodes, [node.index], remaining_budget=remaining_budget
+        ):
+            continue
+        annotated.append(dataclasses.replace(
+            c, transfer_wall_s=single.wan_s, transfer_cost_usd=single.wan_usd,
+            container_overhead_s=single.overhead.total_overhead_s,
+        ))
+    # If all cold targets were excluded, optimize the measured alternatives
+    # using batch timings, including overlap, just like any other warm stage.
+    if all(c.total_wall_s() is not None for c in annotated):
+        return {}
     allow_unk = (
         node.has_unpredicted_symbolic
         and remaining_budget > _ZERO
         and not node.has_concrete_unknown_xfer
     )
-    try:
-        return select_target(
-            node.resources,
-            annotated,
-            budget_usd=remaining_budget,
-            policy=policy,
-            allow_unknown_transfer=allow_unk,
-        )
-    except (BudgetExceededError, NoQualifiedTargetError):
-        return None
+    ranks: dict[str, int] = {}
+    while annotated:
+        try:
+            chosen = select_target(
+                node.resources, annotated, budget_usd=remaining_budget, policy=policy,
+                allow_unknown_transfer=allow_unk,
+            )
+        except (BudgetExceededError, NoQualifiedTargetError):
+            break
+        ranks[chosen.node] = len(ranks)
+        annotated.remove(chosen)
+    return ranks
 
 
 def _state_rank_key(st: _DpState, *, policy: RoutingPolicy) -> tuple[Any, ...]:
+    # Match telemetry precision. Repeating hourly rates / 3600 must not outrank
+    # fewer container launches due solely to Decimal summation order.
+    wall_s = round(st.wall_s, 6)
+    cost = quantize_usd(st.cost_usd, Decimal("0.000001"))
     if policy == "fastest":
-        return (
-            round(st.wall_s + st.overhead_s, 6),
-            st.cost_usd + st.overhead_usd,
-            st.n_containers,
-            st.tie_key,
-        )
-    return (
-        st.cost_usd + st.overhead_usd,
-        round(st.wall_s + st.overhead_s, 6),
-        st.n_containers,
-        st.tie_key,
-    )
+        # A measured sibling queue is finite. Avoid lock contention only as a
+        # tie-breaker after comparing the completion time of the entire wave.
+        queued = max(0, st.wave.local_gpu_branches - 1)
+        return st.busy_gpu_stages, st.cold_rank, wall_s, queued, cost, st.n_containers, st.tie_key
+    return st.cold_rank, cost, wall_s, st.n_containers, st.tie_key
 
 
 def _batch_fits_budget(
@@ -412,38 +461,37 @@ def _batch_fits_budget(
         nodes[i].has_unpredicted_symbolic and not nodes[i].has_concrete_unknown_xfer
         for i in batch_indices
     )
-    if ev.wan_usd is None:
-        if not allow_cold_unk or remaining_budget <= _ZERO:
-            return False
-        wan_q = _ZERO
-    else:
-        wan_q = quantize_usd(ev.wan_usd)
+    cap = nodes[batch_indices[0]].per_stage_budget_usd
+    if cap is not None:
+        remaining_budget = min(remaining_budget, cap)
+    if ev.wan_usd is None and (not allow_cold_unk or remaining_budget <= _ZERO):
+        return False
+    if ev.cr_target is not None and remaining_budget <= _ZERO:
+        return False
+    return ev.minimum_budget_usd <= remaining_budget
 
-    if ev.cr_target is None:
-        return wan_q <= remaining_budget
 
-    if remaining_budget <= _ZERO:
-        return False
-    compute_budget = remaining_budget - wan_q
-    if compute_budget <= _ZERO:
-        return False
-    if ev.total_cost_usd is not None and quantize_usd(ev.total_cost_usd) > remaining_budget:
-        return False
-    if ev.cr_target.cost_usd_per_hour > _ZERO:
-        if ev.compute_usd is not None:
-            paid_need = quantize_usd(ev.compute_usd + ev.overhead.overhead_usd)
-            if paid_need > compute_budget:
-                return False
-        elif ev.overhead.overhead_usd > _ZERO:
-            if quantize_usd(ev.overhead.overhead_usd) > compute_budget:
-                return False
-        if compute_budget * Decimal(3600) < Decimal(60) * ev.cr_target.cost_usd_per_hour:
-            return False
-    for idx in batch_indices:
-        ce = nodes[idx].cost_estimate_usd
-        if ce is not None and ce > compute_budget:
-            return False
-    return True
+def parallel_batch_caps(
+    requirements: Iterable[tuple[int, bool, Decimal]], budget_usd: Decimal,
+) -> dict[int, Decimal]:
+    """Split a wave's spare budget across cloud launches, keyed by first stage index.
+
+    Protect each local transfer and cloud timeout floor. Distinct containers in
+    one branch each get their own cap, so an earlier job cannot spend a later
+    one's reservation. Both the dry run and dispatcher use the same allocation.
+    """
+    cloud: dict[int, Decimal] = {}
+    remaining = budget_usd
+    for index, is_cloud, minimum in requirements:
+        remaining -= minimum
+        if is_cloud:
+            cloud[index] = minimum
+    if remaining < _ZERO:
+        raise BudgetExceededError("Parallel wave exceeds remaining budget")
+    if not cloud:
+        return {}
+    share = (remaining / len(cloud)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+    return {index: minimum + share for index, minimum in cloud.items()}
 
 
 def _optimize_segment(
@@ -465,17 +513,21 @@ def _optimize_segment(
         return []
 
     target_names = [c.node for c in candidates]
-    layers: list[dict[tuple[tuple[int, str, str], ...], _DpState]] = [
+    # Two prefixes leaving the same CAS locations can have different remaining budgets.
+    # Keep cheaper paths (e.g. L4 and Blackwell sharing a bucket) until the suffix fits.
+    layers: list[dict[
+        tuple[tuple[tuple[int, str, str], ...], Decimal, _WaveProgress], _DpState
+    ]] = [
         {} for _ in range(n_seg + 1)
     ]
     init_sig = _bucket_sig(initial_assignments, live_after_pos[0])
-    layers[0][init_sig] = _DpState(
+    layers[0][init_sig, _ZERO, _WaveProgress()] = _DpState(
         wall_s=0.0,
         cost_usd=_ZERO,
-        overhead_s=0.0,
-        overhead_usd=_ZERO,
         n_containers=0,
-        unknown_cost_nodes=0,
+        busy_gpu_stages=0,
+        cold_rank=0,
+        required_usd=_ZERO,
         tie_key=(),
         batches=(),
         assignments=dict(initial_assignments),
@@ -486,37 +538,40 @@ def _optimize_segment(
         if not states:
             continue
         if len(states) > _MAX_DP_STATES_PER_STEP:
+            cheapest = min(states, key=lambda s: s.required_usd)
             states.sort(key=lambda s: _state_rank_key(s, policy=policy))
             states = states[:_MAX_DP_STATES_PER_STEP]
+            if all(s is not cheapest for s in states):
+                states[-1] = cheapest
 
+        branch = nodes[seg_indices[a]].parallel_branch
+        branch_end = a + 1
+        while branch_end < n_seg and nodes[seg_indices[branch_end]].parallel_branch == branch:
+            branch_end += 1
         for st in states:
-            rem_budget = max(_ZERO, budget_usd - (st.cost_usd + st.overhead_usd))
-            # Determine allowed targets at position `a` (cold stages respect `select_target`!).
-            cold_allowed: dict[int, str] = {}
-            for pos in range(a, n_seg):
+            rem_budget = max(_ZERO, budget_usd - st.required_usd)
+            cold_ranks: dict[int, dict[str, int]] = {}
+            for pos in range(a, branch_end):
                 node_k = nodes[seg_indices[pos]]
-                if not _all_qualified_have_wall(node_k):
-                    pref = _cold_preferred_target(
+                if not _all_qualified_have_wall(node_k, policy):
+                    ranks = _cold_target_ranks(
                         node_k,
                         nodes,
                         st.assignments,
                         policy=policy,
                         remaining_budget=rem_budget,
+                        platform=platform,
+                        io_profiles=io_profiles,
                         link_profiles=link_profiles,
                     )
-                    if pref is not None:
-                        cold_allowed[pos] = pref.node
-                    else:
-                        cold_allowed[pos] = ""
+                    if ranks:
+                        cold_ranks[pos] = ranks
 
             for t_name in target_names:
-                for b in range(a, n_seg):
-                    # If any node in [a..b] is cold, only allow its policy-preferred target!
-                    if any(
-                        pos in cold_allowed and cold_allowed[pos] != t_name
-                        for pos in range(a, b + 1)
-                    ):
-                        break
+                cold_rank = st.cold_rank
+                for b in range(a, branch_end):
+                    if b in cold_ranks:
+                        cold_rank += cold_ranks[b].get(t_name, len(target_names))
                     batch_idxs = [seg_indices[pos] for pos in range(a, b + 1)]
                     ev = _evaluate_batch(
                         nodes,
@@ -538,29 +593,42 @@ def _optimize_segment(
                     for idx in batch_idxs:
                         new_assign[idx] = ev.cr_target
 
-                    add_wall = (
-                        (ev.compute_s or 0.0)
-                        + (ev.wan_s or 0.0)
-                    )
-                    add_cost = (ev.compute_usd or _ZERO) + (ev.wan_usd or _ZERO)
-                    add_ov_s = ev.overhead.total_overhead_s
-                    add_ov_usd = ev.overhead.overhead_usd
+                    add_wall = ev.known_compute_s + (ev.wan_s or 0.0) + ev.overhead.total_overhead_s
+                    add_cost = ev.known_compute_usd + (ev.wan_usd or _ZERO)
                     tier_rank = 0 if ev.cr_target is None else 1
+                    res = nodes[batch_idxs[0]].resources
+                    gpu = res is not None and res.gpu == "required"
+                    busy = gpu and not ev.target.idle
+                    wave = st.wave
+                    wall_s = st.wall_s + add_wall
+                    if branch is not None:
+                        local_gpu = gpu and ev.cr_target is None
+                        branch_s = wave.branch_s + add_wall
+                        gpu_s = wave.local_gpu_s + (ev.known_compute_s if local_gpu else 0.0)
+                        wall_s = max(st.wall_s, branch_s, gpu_s)
+                        more = b + 1 < branch_end
+                        wave = _WaveProgress(
+                            branch_s=branch_s if more else 0.0,
+                            local_gpu_s=gpu_s,
+                            branch_uses_gpu=more and (wave.branch_uses_gpu or local_gpu),
+                            local_gpu_branches=wave.local_gpu_branches
+                            + int(local_gpu and not wave.branch_uses_gpu),
+                        )
                     new_st = _DpState(
-                        wall_s=st.wall_s + add_wall,
-                        cost_usd=st.cost_usd + add_cost,
-                        overhead_s=st.overhead_s + add_ov_s,
-                        overhead_usd=st.overhead_usd + add_ov_usd,
+                        wall_s=wall_s,
+                        cost_usd=st.cost_usd + add_cost + ev.overhead.overhead_usd,
                         n_containers=st.n_containers + ev.n_containers,
-                        unknown_cost_nodes=(
-                            st.unknown_cost_nodes
-                            + (0 if ev.total_cost_usd is not None else len(batch_idxs))
-                        ),
+                        busy_gpu_stages=st.busy_gpu_stages + int(busy),
+                        cold_rank=cold_rank,
+                        required_usd=st.required_usd + ev.planned_charge_usd,
                         tie_key=(*st.tie_key, (tier_rank, ev.target.cost_usd_per_hour, t_name)),
                         batches=(*st.batches, (a, b, ev)),
                         assignments=new_assign,
+                        wave=wave,
                     )
-                    next_sig = _bucket_sig(new_assign, live_after_pos[b + 1])
+                    next_sig = (
+                        _bucket_sig(new_assign, live_after_pos[b + 1]), new_st.required_usd, wave,
+                    )
                     prev_best = layers[b + 1].get(next_sig)
                     if prev_best is None or _state_rank_key(
                         new_st, policy=policy
@@ -687,7 +755,8 @@ def optimize_workflow_plan(
 
     # Split traced nodes into:
     # - passthrough items (cached / dynamic resources=None / already hardware-blocked)
-    # - maximal optimizable uncached segments (never coalescing across parallel_branch changes!)
+    # - serial segments or whole parallel waves. Keep competing prefixes until
+    #   all sibling budgets are known. Coalescing stays inside a single branch.
     batches: list[PlannedExecutionBatch] = []
     out_entries: list[PlannedStageEntry] = list(entries)
     assignments: dict[int, CloudRunTargetSpec | None] = {}
@@ -759,14 +828,17 @@ def optimize_workflow_plan(
                 idx += 1
                 continue
 
-        # Collect maximal segment of uncached hardware-resolvable nodes in same parallel context.
+        # Optimize sibling branches together, without crossing a wave boundary.
         seg_branch = node.parallel_branch
+        seg_wave = seg_branch[0][0] if seg_branch else None
         seg: list[int] = []
         cached_in_seg: list[int] = []
         j = idx
         while j < len(ordered_indices):
             n_j = ordered_indices[j]
             nj = nodes[n_j]
+            if (nj.parallel_branch[0][0] if nj.parallel_branch else None) != seg_wave:
+                break
             if nj.cached:
                 cached_in_seg.append(n_j)
                 cr_spec = (
@@ -777,7 +849,7 @@ def optimize_workflow_plan(
                 assignments[nj.index] = cr_spec
                 j += 1
                 continue
-            if nj.resources is None or nj.parallel_branch != seg_branch:
+            if nj.resources is None:
                 break
             if nj.suppressed_prediction and (
                 sum(
@@ -832,7 +904,7 @@ def optimize_workflow_plan(
                     compute_usd=_ZERO,
                     total_wall_s=0.0,
                     total_cost_usd=_ZERO,
-                    parallel_branch=seg_branch,
+                    parallel_branch=nodes[c_idx].parallel_branch,
                 )
             )
 
@@ -910,12 +982,19 @@ def optimize_workflow_plan(
                         wan_transfer_usd=out_entries[k].transfer_cost_usd,
                         total_cost_usd=out_entries[k].estimated_cost_usd,
                         blocked_error=b_err,
-                        parallel_branch=seg_branch,
+                        parallel_branch=nodes[k].parallel_branch,
                     )
                 )
             idx = j
             continue
 
+        caps = (
+            parallel_batch_caps(
+                ((ids[0], e.cr_target is not None, e.minimum_budget_usd) for ids, e in seg_plan),
+                rem_budget,
+            )
+            if seg_wave is not None else {}
+        )
         for b_idxs, ev in seg_plan:
             saved_s, saved_usd = _compute_split_savings(
                 nodes,
@@ -933,27 +1012,26 @@ def optimize_workflow_plan(
             b_timeout: int | None = None
             b_max_cost: Decimal | None = None
             if ev.cr_target is not None:
-                comp_budget = max(_ZERO, rem_budget - wan_q)
+                cap = nodes[b_idxs[0]].per_stage_budget_usd
+                batch_cap = caps.get(b_idxs[0], rem_budget)
+                if cap is not None:
+                    batch_cap = min(batch_cap, cap)
+                comp_budget = max(_ZERO, batch_cap - wan_q)
                 try:
                     b_timeout = compute_task_timeout_s(ev.cr_target, comp_budget)
+                    # A fractional branch cap can be less than a cent above the
+                    # timeout floor. Never round the displayed ceiling below it.
+                    timeout_cost = ev.cr_target.cost_usd_per_hour * b_timeout / Decimal(3600)
                     b_max_cost = min(
-                        quantize_usd(rem_budget),
-                        quantize_usd(
-                            compute_max_cost_usd(ev.cr_target, comp_budget, b_timeout) + wan_q
-                        ),
+                        batch_cap,
+                        wan_q + timeout_cost.quantize(Decimal("0.01"), rounding=ROUND_CEILING),
                     )
                 except BudgetExceededError:
                     b_timeout = None
                     b_max_cost = None
 
             b_est_q = quantize_usd(ev.total_cost_usd) if ev.total_cost_usd is not None else None
-            deduct: Decimal | None = None
-            if ev.total_cost_usd is not None:
-                deduct = ev.total_cost_usd
-            elif ev.wan_usd is not None and ev.wan_usd > _ZERO:
-                deduct = ev.wan_usd
-            if deduct is not None:
-                rem_budget = max(_ZERO, rem_budget - deduct)
+            rem_budget = max(_ZERO, rem_budget - ev.planned_charge_usd)
 
             batch_id = len(batches)
             batches.append(
@@ -975,7 +1053,8 @@ def optimize_workflow_plan(
                     task_timeout_s=b_timeout,
                     coalesced_saved_s=saved_s,
                     coalesced_saved_usd=saved_usd,
-                    parallel_branch=seg_branch,
+                    parallel_branch=nodes[b_idxs[0]].parallel_branch,
+                    minimum_budget_usd=ev.minimum_budget_usd,
                 )
             )
 
@@ -1029,13 +1108,32 @@ def optimize_workflow_plan(
 
     # Aggregate total wall & cost across all batches when every uncached batch has finite totals.
     active_batches = [b for b in batches if b.kind in ("local", "cloud_batch")]
-    if active_batches and all(b.total_wall_s is not None for b in active_batches):
-        tot_w_raw = sum(float(b.total_wall_s) for b in active_batches if b.total_wall_s is not None)
-        total_wall_s: float | None = tot_w_raw if math.isfinite(tot_w_raw) else None
-    elif not active_batches:
-        total_wall_s = 0.0
+    # A wave's wall time follows the slowest branch. Local GPU work is serialized
+    # by the GPU lock even when the Python branches run on separate threads.
+    branch_times: dict[int, dict[tuple[tuple[int, int], ...], float]] = {}
+    local_gpu_times: dict[int, float] = {}
+    sequential_s = 0.0
+    total_wall_s: float | None = None
+    for batch in batches:
+        if batch.total_wall_s is None:
+            break
+        if batch.parallel_branch is None:
+            sequential_s += batch.total_wall_s
+            continue
+        branch = batch.parallel_branch
+        wave = branch[0][0]
+        times = branch_times.setdefault(wave, {})
+        times[branch] = times.get(branch, 0.0) + batch.total_wall_s
+        res = nodes[batch.node_indices[0]].resources
+        if batch.kind == "local" and res is not None and res.gpu == "required":
+            local_gpu_times[wave] = local_gpu_times.get(wave, 0.0) + (batch.compute_s or 0.0)
     else:
-        total_wall_s = None
+        total_wall_s = sequential_s + sum(
+            max(max(times.values()), local_gpu_times.get(wave, 0.0))
+            for wave, times in branch_times.items()
+        )
+        if not math.isfinite(total_wall_s):
+            total_wall_s = None
 
     if active_batches and all(b.total_cost_usd is not None for b in active_batches):
         total_cost_usd: Decimal | None = quantize_usd(

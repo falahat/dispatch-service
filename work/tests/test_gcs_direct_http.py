@@ -7,14 +7,18 @@ import http.server
 import io
 import json
 import os
+import shutil
 import socket
 import ssl
 import stat
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,7 +39,7 @@ from work import (
     run_parallel,
 )
 from work import gcs_http as gcs_http_mod
-from work.gcs_http import _GcloudCliTokenProvider, _MetadataTokenProvider
+from work.gcs_http import _GcloudCliTokenProvider, _MetadataTokenProvider, stage_weight
 from work.hashing import sha256_bytes, sha256_file
 
 
@@ -68,6 +72,8 @@ class _MockGcsServer:
         self.stat_requests = 0
         self.not_found_requests = 0
         self.range_requests = 0
+        self.range_generations: list[str | None] = []
+        self.generation = "17"
         self.whole_get_requests = 0
         self.upload_requests = 0
         self.list_requests = 0
@@ -283,7 +289,9 @@ class _MockGcsServer:
                 if qs.get("alt") != ["media"]:
                     with parent.lock:
                         parent.stat_requests += 1
-                    body = json.dumps({"name": obj, "size": str(len(data))}).encode("utf-8")
+                    body = json.dumps(
+                        {"name": obj, "size": str(len(data)), "generation": parent.generation}
+                    ).encode("utf-8")
                     self._send(200, body)
                     return
 
@@ -346,6 +354,7 @@ class _MockGcsServer:
                 s_start, s_end = rng[6:].split("-", 1)
                 start, end = int(s_start), int(s_end)
                 with parent.lock:
+                    parent.range_generations.append(qs.get("generation", [None])[0])
                     if parent.force_416_on_range:
                         self._send(416, b"forced 416")
                         return
@@ -605,7 +614,11 @@ class _MockGcsServer:
                     parent.deleted.append(obj)
                 self._send(204 if existed else 404, b"")
 
-        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        class _Server(http.server.ThreadingHTTPServer):
+            # The stdlib backlog of five drops simultaneous connects from the 16-way tests.
+            request_queue_size = gcs_http_mod._POOL_MAX_IDLE
+
+        self._httpd = _Server(("127.0.0.1", 0), _Handler)
         self._httpd.daemon_threads = True
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
@@ -654,6 +667,207 @@ class _MockGcsServer:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+@pytest.fixture
+def weight_backend() -> Iterator[tuple[_MockGcsServer, GcsDirectBlobBackend]]:
+    with _MockGcsServer("demo-bucket") as srv, closing(
+        GcsDirectBlobBackend(
+            srv.bucket, "staging/cas", api_base_url=srv.base_url,
+            metadata_token_url=srv.token_url, retry_base_delay_s=0.0,
+        )
+    ) as backend:
+        yield srv, backend
+
+
+def test_stage_weight_parallel_ranges_generation_and_atomic_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    weight_backend: tuple[_MockGcsServer, GcsDirectBlobBackend],
+) -> None:
+    srv, backend = weight_backend
+    src = tmp_path / "mount" / "folder" / "a + b"
+    src.parent.mkdir(parents=True)
+    dst = tmp_path / "loaded"
+    dst.write_bytes(b"old")
+    data = _pattern_bytes(1025)
+    src.write_bytes(b"0" * len(data))  # detect accidental FUSE usage
+    monkeypatch.setenv("MODELS_ROOT", str(tmp_path / "mount"))
+    monkeypatch.setenv("WORK_WEIGHTS_PREFIX", "custom/assets")
+    srv.objects["custom/assets/folder/a + b"] = data
+    first_pair = threading.Barrier(2, timeout=5)
+
+    def overlap(offset: int) -> None:
+        if offset < 1024:
+            assert dst.read_bytes() == b"old"
+            first_pair.wait()
+
+    srv.on_range_start = overlap
+    assert stage_weight(
+        src, dst, backend=backend, expected_sha256=sha256_bytes(data),
+        max_workers=2, chunk_bytes=512,
+    ) == dst
+    assert dst.read_bytes() == data
+    assert srv.range_generations == ["17"] * 3
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_stage_weight_integrity_errors_never_fall_back_or_clobber(
+    tmp_path: Path, weight_backend: tuple[_MockGcsServer, GcsDirectBlobBackend],
+) -> None:
+    srv, backend = weight_backend
+    src, dst = tmp_path / "source", tmp_path / "out"
+    data = _pattern_bytes(100)
+    src.write_bytes(data)
+    dst.write_bytes(b"previous")
+    srv.objects["weight"] = data
+
+    def check_failure(pattern: str) -> None:
+        with pytest.raises(IntegrityError, match=pattern):
+            stage_weight(
+                src, dst, backend=backend, object_path="weight", expected_sha256=sha256_bytes(data)
+            )
+        assert dst.read_bytes() == b"previous"
+        assert not list(tmp_path.glob("*.part"))
+
+    srv.truncate_range_once = 1
+    check_failure("Truncated")
+    srv.bad_content_range = True
+    check_failure("range/size mismatch")
+    srv.bad_content_range = False
+    srv.corrupt_range_offset = 4
+    check_failure("SHA-256")
+    srv.generation = "invalid"
+    check_failure("generation")
+    srv.objects["weight"] = data[:-1]
+    check_failure("size mismatch")
+
+
+def test_stage_weight_fuse_fallback_and_headroom(
+    tmp_path: Path, weight_backend: tuple[_MockGcsServer, GcsDirectBlobBackend],
+) -> None:
+    srv, backend = weight_backend
+    src, dst = tmp_path / "source", tmp_path / "out"
+    src.write_bytes(b"fuse")
+    assert stage_weight(src, dst, backend=backend, object_path="x", headroom_bytes=2**60) == src
+    assert not dst.exists() and srv.token_requests == 0
+    with pytest.raises(OSError, match="headroom"):
+        backend.download_object("x", dst, size=4, headroom_bytes=2**60)
+    with pytest.warns(RuntimeWarning, match="Staging from mount"):
+        assert stage_weight(src, dst, backend=backend, object_path="missing") == dst
+    assert dst.read_bytes() == b"fuse"
+    with pytest.raises(IntegrityError, match="SHA-256"):
+        stage_weight(src, dst, expected_sha256=sha256_bytes(b"bad"))
+    assert dst.read_bytes() == b"fuse"
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_weight_cancellation_is_per_download_and_workers_join_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    weight_backend: tuple[_MockGcsServer, GcsDirectBlobBackend],
+) -> None:
+    srv, backend = weight_backend
+    data = b"12345678"
+    srv.objects.update(bad=data, good=data)
+    caller = threading.Event()
+    second_read = threading.Event()
+    joined = threading.Event()
+    original = backend._download_range
+
+    def controlled(obj: str, label: str, off: int, length: int, **kwargs: Any) -> bytes:
+        if obj == "good":
+            return original(obj, label, off, length, **kwargs)
+        if off == 0:
+            assert second_read.wait(5)
+            return b""  # short-read should interrupt sibling, never publish sparse output
+        second_read.set()
+        assert kwargs["cancel_event"].wait(5)
+        assert list(tmp_path.glob(".bad.*.part"))
+        joined.set()
+        return data[off:off + length]
+
+    monkeypatch.setattr(backend, "_download_range", controlled)
+    with ThreadPoolExecutor(2) as jobs:
+        bad = jobs.submit(
+            backend.download_object, "bad", tmp_path / "bad",
+            size=8, chunk_bytes=4, cancel_event=caller,
+        )
+        good = jobs.submit(
+            backend.download_object, "good", tmp_path / "good",
+            size=8, chunk_bytes=4, cancel_event=caller,
+        )
+        with pytest.raises(IntegrityError, match="length mismatch"):
+            bad.result(timeout=10)
+        assert joined.is_set() and not caller.is_set()
+        assert good.result(timeout=10).read_bytes() == data
+    assert not list(tmp_path.glob("*.part")) and not (tmp_path / "bad").exists()
+    caller.set()
+    with pytest.raises(CancelledError):
+        backend.download_object("good", tmp_path / "bad", size=8, cancel_event=caller)
+
+
+def test_weight_concurrent_scratch_reservation_and_inflight_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    weight_backend: tuple[_MockGcsServer, GcsDirectBlobBackend],
+) -> None:
+    srv, backend = weight_backend
+    src, dst = tmp_path / "source", tmp_path / "out"
+    srv.objects["weight"] = b"data"
+    src.write_bytes(b"data")
+    active, cancel = threading.Event(), threading.Event()
+
+    def blocked(*args: Any, **kwargs: Any) -> bytes:
+        active.set()
+        assert kwargs["cancel_event"].wait(5)
+        return b"data"
+
+    monkeypatch.setattr(backend, "_download_range", blocked)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=6))
+    with ThreadPoolExecutor(1) as jobs:
+        job = jobs.submit(
+            backend.download_object, "weight", tmp_path / "first",
+            size=4, headroom_bytes=2, cancel_event=cancel,
+        )
+        assert active.wait(5)
+        assert stage_weight(src, dst) == src
+        cancel.set()
+        with pytest.raises(CancelledError):
+            job.result(timeout=10)
+    assert not list(tmp_path.glob("*.part")) and not (tmp_path / "first").exists()
+    assert stage_weight(src, dst, headroom_bytes=2) == dst
+
+
+def test_weight_close_during_stat_drains_accepted_work_before_pool_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    weight_backend: tuple[_MockGcsServer, GcsDirectBlobBackend],
+) -> None:
+    srv, backend = weight_backend
+    started, resume = threading.Event(), threading.Event()
+    original = backend._object_metadata
+    srv.objects["weight"] = b"data"
+
+    def stat_wait(obj: str, **kwargs: Any) -> tuple[int, str] | None:
+        started.set()
+        assert resume.wait(10)
+        return original(obj, **kwargs)
+
+    monkeypatch.setattr(backend, "_object_metadata", stat_wait)
+    with ThreadPoolExecutor(2) as jobs:
+        job = jobs.submit(backend.download_object, "weight", tmp_path / "out", size=4)
+        assert started.wait(5)
+        close = jobs.submit(backend.close)
+        state = backend._dl_pool_state
+        try:
+            deadline = time.monotonic() + 5
+            while not state.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert state.closed and not close.done()
+            with pytest.raises(RuntimeError, match="closed"):
+                backend.download_object("weight", tmp_path / "late", size=4)
+        finally:
+            resume.set()
+        assert job.result(timeout=10).read_bytes() == b"data"
+        close.result(timeout=10)
+    assert state.active_borrows == 0 and state.holder[0] is None
 
 
 def test_metadata_token_caching_coalescing_401_and_error_paths() -> None:

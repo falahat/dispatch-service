@@ -1,20 +1,28 @@
-"""Bounded git dirty-bundle packing and hardened isolated container overlay extraction."""
+"""Bounded Git bundle packing and isolated container overlay extraction."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import re
 import subprocess
 import tarfile
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 
-from .config import validate_git_revision
+from .config import (
+    EnvLockEntry,
+    EnvSpec,
+    compute_env_compat_key,
+    load_env_lock,
+    validate_git_revision,
+)
 from .gcs import GcsCasClient
 from .io import check_manifest_relpath, walk_regular_files
 from .store import _entry_target, _unlink_force, safe_link_or_copy, safe_rmtree
-from .types import ArtifactRef, BundleLimitError, IntegrityError
+from .types import ArtifactRef, BundleLimitError, DirtyTreeError, IntegrityError, validate_digest
 
 _TAR_MT = "application/x-tar"
 _WIN_DRIVE_PREFIX_RE = re.compile(r"\A[A-Za-z]:")
@@ -168,6 +176,171 @@ def _git_dirty_paths(
     return sorted(modified), sorted(deleted - modified)
 
 
+def validate_committed_path(
+    rel: str, *, code_roots: Sequence[str] = (), seen: set[str] | None = None,
+) -> str:
+    """Only unambiguous Python source paths can enter the shared namespace."""
+    check_manifest_relpath(rel)
+    if (
+        not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z_][A-Za-z0-9_]*\.py", rel)
+        or "__pycache__" in rel.split("/")
+        or rel in ("sitecustomize.py", "usercustomize.py")
+    ):
+        raise ValueError(f"Unsafe committed Python overlay path: {rel!r}")
+    if not _matches_code_roots(rel, code_roots):
+        raise ValueError(f"Committed overlay path outside code roots: {rel!r}")
+    if seen is not None:
+        if rel.casefold() in seen:
+            raise ValueError(f"Duplicate committed overlay path: {rel!r}")
+        seen.add(rel.casefold())
+    return rel
+
+
+def _validate_committed_source(rel: str, data: bytes) -> None:
+    try:
+        compile(data.decode("utf-8"), rel, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"Not UTF-8 Python source: {rel}") from exc
+
+
+def _git(root: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(root), *args],
+        capture_output=True, check=True, input=stdin,
+    ).stdout
+
+
+def unverified_index_path(root: Path, code_roots: Sequence[str] = ()) -> str | None:
+    """Find an index entry that git status and git diff cannot reliably report."""
+    for entry in _git(root, "ls-files", "-vz", "--full-name").split(b"\0"):
+        # Lowercase tags mean assume-unchanged. S means skip-worktree.
+        if entry and not entry.startswith(b"H "):
+            rel = entry[2:].decode("utf-8", errors="surrogateescape")
+            if _matches_code_roots(rel, code_roots):
+                return rel
+    return None
+
+
+def _committed_delta(
+    root: Path, base_revision: str, head_sha: str, code_roots: Sequence[str],
+) -> tuple[dict[str, str], tuple[str, ...], bool]:
+    """Read both sides' modes, paths and object IDs from the two immutable trees."""
+    rev = validate_git_revision(base_revision)
+    if not rev or len(validate_git_revision(head_sha)) not in (40, 64):
+        raise ValueError("A committed overlay needs an image revision and full HEAD")
+    # Resolve abbreviated IDs as objects only, never as branch names or tags.
+    matches = _git(root, "rev-parse", f"--disambiguate={rev}").decode().splitlines()
+    if len(matches) != 1:
+        raise ValueError(f"Unknown or ambiguous image revision {rev!r}")
+    return _tree_delta(root, matches[0], head_sha, tuple(code_roots))
+
+
+@lru_cache
+def _tree_delta(
+    root: Path, base: str, head_sha: str, code_roots: tuple[str, ...],
+) -> tuple[dict[str, str], tuple[str, ...], bool]:
+    """Cache only immutable tree metadata across stages, never worktree or lock state."""
+    if _git(root, "cat-file", "-t", base) != b"commit\n":
+        raise ValueError(f"Not an image commit: {base!r}")
+    _git(root, "merge-base", "--is-ancestor", base, head_sha)
+    raw = _git(
+        root, "diff-tree", "--no-commit-id", "--no-abbrev", "--no-renames",
+        "--ignore-submodules=none", "-r", "-z", base, head_sha, "--",
+    )
+    files: dict[str, str] = {}
+    deleted: list[str] = []
+    changed_pin = False
+    seen: set[str] = set()
+    fields = iter(raw.decode("utf-8").removesuffix("\0").split("\0") if raw else ())
+    for header, rel in zip(fields, fields, strict=True):
+        old, new, _, oid, status = header.removeprefix(":").split()
+        if (
+            status not in ("A", "M", "D")
+            or old not in ("100644", "000000")
+            or new not in ("100644", "000000")
+        ):
+            raise ValueError(f"Unsupported committed overlay mode for {rel!r}")
+        # The image pin is necessarily written after the bake. It is checked
+        # separately against the environment and never copied to the worker.
+        if rel == "env.lock.json" and status != "D":
+            changed_pin = True
+            continue
+        validate_committed_path(rel, code_roots=code_roots, seen=seen)
+        if status == "D":
+            deleted.append(rel)
+        else:
+            files[rel] = oid
+    return files, tuple(sorted(deleted)), changed_pin
+
+
+def validate_committed_overlay(
+    root: Path, head_sha: str, spec: EnvSpec, lock: EnvLockEntry,
+) -> None:
+    """Admit only a locked environment and a Python-only delta from its image."""
+    validate_digest(lock.image_digest)
+    if lock.image_ref and not lock.image_ref.endswith(f"@{lock.image_digest}"):
+        raise ValueError("image_ref does not match image_digest")
+    if lock.env_name != spec.name or not spec.base_abi or spec.base_abi != lock.base_abi:
+        raise ValueError("base_abi or environment mismatch")
+    dep_hash = spec.dependency_hash(root)
+    if dep_hash != lock.uv_lock_slice_hash:
+        raise ValueError("uv_lock_slice_hash mismatch")
+    if spec.cache_epoch != lock.cache_epoch or lock.env_compat_key != compute_env_compat_key(
+        spec.base_abi, dep_hash, spec.cache_epoch
+    ):
+        raise ValueError("cache_epoch or env_compat_key mismatch")
+    files, _, changed_pin = _committed_delta(root, lock.image_revision, head_sha, spec.code_roots)
+    if changed_pin and load_env_lock(root / "env.lock.json").get(spec.name) != lock:
+        raise ValueError("Changed env.lock.json does not match the selected image pin")
+    remaining = _DEFAULT_MAX_OVERLAY_BYTES
+    for rel, oid in files.items():
+        source = root / rel
+        _assert_no_symlink_inside(source, root)
+        remaining -= source.stat().st_size
+        if remaining < 0 or not source.is_file():
+            raise ValueError(f"Unsupported or oversized committed source: {rel}")
+        # A smudge filter can change source bytes while git status stays clean.
+        # Permit checkout newline conversion, never arbitrary transformations.
+        data = source.read_bytes()
+        for candidate in (data, data.replace(b"\r\n", b"\n")):
+            h = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+            h.update(f"blob {len(candidate)}\0".encode())
+            h.update(candidate)
+            if h.hexdigest() == oid:
+                break
+        else:
+            raise ValueError(f"Checkout bytes differ from committed source: {rel}")
+        _validate_committed_source(rel, data)
+
+
+def pack_git_committed_bundle(
+    repo_root: Path, *, cas_client: GcsCasClient, base_revision: str, head_sha: str,
+    code_roots: Sequence[str] = (), max_dirty_bundle_mb: int = 25,
+) -> tuple[ArtifactRef | None, tuple[str, ...]]:
+    """Pack exactly the checked commit, never mutable working-tree or index bytes."""
+    root = resolve_git_toplevel(repo_root)
+    files, deleted, _ = _committed_delta(root, base_revision, head_sha, code_roots)
+    if not files:
+        return None, deleted
+    query = "".join(f"{files[path]}\n" for path in sorted(files)).encode()
+    headers = _git(root, "cat-file", "--batch-check", stdin=query).splitlines()
+    if sum(int(h.split()[2]) for h in headers) > max_dirty_bundle_mb * 1024 * 1024:
+        raise BundleLimitError(f"Committed overlay exceeds {max_dirty_bundle_mb} MiB")
+    blobs = io.BytesIO(_git(root, "cat-file", "--batch", stdin=query))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for rel, header in zip(sorted(files), headers, strict=True):
+            oid, kind, size = header.decode().split()
+            if oid != files[rel] or kind != "blob" or blobs.readline() != header + b"\n":
+                raise IntegrityError(f"Unexpected Git object for {rel!r}")
+            info = tarfile.TarInfo(name=rel)
+            info.size = int(size)
+            tf.addfile(info, fileobj=blobs)
+            if blobs.read(1) != b"\n":
+                raise IntegrityError(f"Truncated Git object for {rel!r}")
+    return cas_client.put_bytes(buf.getvalue(), media_type=_TAR_MT), deleted
+
+
 def pack_git_dirty_bundle(
     repo_root: Path,
     *,
@@ -179,6 +352,11 @@ def pack_git_dirty_bundle(
 ) -> tuple[ArtifactRef | None, tuple[str, ...]]:
     """Build deterministic bounded `.tar` of git-modified/untracked files under `code_roots`."""
     root = resolve_git_toplevel(repo_root)
+    if (hidden := unverified_index_path(root, code_roots)) is not None:
+        raise DirtyTreeError(
+            f"Cannot reliably pack {hidden!r}. Clear assume-unchanged or skip-worktree "
+            "flags and resolve any index conflicts before pushing."
+        )
     raw_mod, raw_del = _git_dirty_paths(
         root, respect_gitignore=respect_gitignore, base_revision=base_revision
     )
@@ -242,6 +420,8 @@ def extract_dirty_overlay(
     bundle_bytes: bytes | None = None,
     deleted_paths: Sequence[str] = (),
     max_extract_bytes: int = _DEFAULT_MAX_OVERLAY_BYTES,
+    committed: bool = False,
+    code_roots: Sequence[str] = (),
 ) -> Path:
     """Create isolated `overlay_dir` from `app_src` + dirty tarball without mutating `app_src`."""
     src_root, dst_root = Path(app_src).resolve(), Path(overlay_dir).resolve()
@@ -260,7 +440,17 @@ def extract_dirty_overlay(
         if "__pycache__" not in rel.split("/"):
             safe_link_or_copy(fp, _entry_target(dst_root, rel))
 
+    seen: set[str] = set()
+
+    def check_entry(path: str) -> None:
+        try:
+            validate_committed_path(path, code_roots=code_roots, seen=seen)
+        except ValueError as exc:
+            raise IntegrityError(str(exc)) from exc
+
     for rel in deleted_paths:
+        if committed:
+            check_entry(rel)
         target = _entry_target(dst_root, _assert_safe_tar_relpath(rel, is_dir=False))
         if target.is_file() or target.is_symlink():
             _unlink_force(target)
@@ -269,14 +459,20 @@ def extract_dirty_overlay(
         return dst_root
 
     total_written = 0
-    with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:*") as tf:
-        for member in tf.getmembers():
+    with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:" if committed else "r:*") as tf:
+        for member in tf:
+            if committed:
+                if member.type != tarfile.REGTYPE or member.sparse is not None:
+                    raise IntegrityError(f"Non-regular committed overlay entry: {member.name!r}")
+                check_entry(member.name)
             if member.issym() or member.islnk():
                 raise IntegrityError(f"Link entry not allowed in dirty bundle: {member.name!r}")
             if not (member.isfile() or member.isdir()):
                 raise IntegrityError(f"Special file not allowed in dirty bundle: {member.name!r}")
             rel = _assert_safe_tar_relpath(member.name, is_dir=member.isdir())
             target = _entry_target(dst_root, rel)
+            if committed and target.is_dir():
+                raise IntegrityError(f"Committed overlay would replace directory: {rel!r}")
             cur = target.parent
             while cur != dst_root and cur != cur.parent:
                 if _is_link_or_junction(cur):
@@ -307,5 +503,10 @@ def extract_dirty_overlay(
                             f"Dirty bundle stream exceeded limit ({max_extract_bytes} bytes)"
                         )
                     out_fh.write(chunk)
+            if committed:
+                try:
+                    _validate_committed_source(rel, target.read_bytes())
+                except ValueError as exc:
+                    raise IntegrityError(str(exc)) from exc
             os.chmod(target, 0o644)
     return dst_root

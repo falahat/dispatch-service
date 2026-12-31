@@ -207,6 +207,27 @@ def test_resolve_exec_spec_config_defaults_and_overrides(
     assert cfg_ml.models_lock_explicit is True
 
 
+def test_image_warp_seed_is_versioned_and_never_overwrites_warm_cache(tmp_path: Path) -> None:
+    seed, scratch = tmp_path / "image", tmp_path / "scratch"
+    env = {"WORK_WARP_CACHE_SEED": str(seed), "WARP_CACHE_PATH": str(scratch)}
+    with pytest.raises(FileNotFoundError):
+        prepare_container_environment(env)
+    module = Path("1.20.0/wp_test_1234567")
+    (seed / module).mkdir(parents=True)
+    for ext in (".sm89.cubin", ".sm120.ptx", ".meta", ".cu"):
+        (seed / module / (module.name + ext)).write_text(ext)
+    prepare_container_environment(env)
+    assert sorted(p.read_text() for p in (scratch / module).iterdir()) == [
+        ".meta", ".sm120.ptx", ".sm89.cubin"
+    ]
+    metadata = scratch / module / (module.name + ".meta")
+    metadata.write_text("warm")
+    prepare_container_environment(env)
+    assert metadata.read_text() == "warm"
+    with pytest.raises(ValueError, match="must be outside"):
+        ensure_scratch_dirs({**env, "WARP_CACHE_PATH": str(seed / "scratch")})
+
+
 def test_prepare_container_env_scratch_dirs_and_cuda_guard(tmp_path: Path) -> None:
     env: dict[str, str] = {
         var: str(tmp_path / "scratch" / var.lower()) for var in SCRATCH_DIR_ENV_VARS
@@ -515,6 +536,7 @@ def test_build_cloudrun_job_spec_3_mounts_hardened_env_and_lifecycle() -> None:
     assert any(a.startswith("--set-env-vars=^@^") for a in args)
     for k, expected_v in (
         ("MODELS_ROOT", "/weights"),
+        ("WORK_WEIGHTS_PREFIX", target.weights_prefix),
         ("WORK_ROOT", "/scratch/work"),
         ("CAS_CACHE_DIR", "/scratch/cas"),
         ("WORK_BACKING_CAS_DIR", "/gcs/cas"),

@@ -9,7 +9,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -407,6 +409,19 @@ def default_gcs_transport(
     return GcsHttpTransport(project=project, env=eff_env)
 
 
+# Parallel branches (and different GPU targets sharing a CAS) can see the same
+# miss simultaneously. Serialize only the existence check and write for that object.
+_upload_mutex = threading.Lock()
+_uploads: weakref.WeakValueDictionary[tuple[str, str], threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _upload_lock(bucket: str, obj: str) -> threading.Lock:
+    with _upload_mutex:
+        return _uploads.setdefault((bucket, obj), threading.Lock())
+
+
 class GcsCasClient:
     """Content-addressed GCS CAS + AC client matching `LocalStore(backing_dir=...)` layout."""
 
@@ -446,16 +461,18 @@ class GcsCasClient:
     def put_bytes(self, data: bytes, *, media_type: str = _OCTET) -> ArtifactRef:
         digest = sha256_bytes(data)
         obj = self.blob_object(digest)
-        if not self.transport.exists(self.bucket, obj):
-            self.transport.write_bytes(self.bucket, obj, data, if_not_exists=True)
+        with _upload_lock(self.bucket, obj):
+            if not self.transport.exists(self.bucket, obj):
+                self.transport.write_bytes(self.bucket, obj, data, if_not_exists=True)
         return ArtifactRef(digest, len(data), "blob", media_type)
 
     def put_file(self, src: Path, *, media_type: str = _OCTET) -> ArtifactRef:
         p = Path(src)
         digest, size = sha256_file(p), p.stat().st_size
         obj = self.blob_object(digest)
-        if not self.transport.exists(self.bucket, obj):
-            self.transport.upload_file(p, self.bucket, obj, if_not_exists=True)
+        with _upload_lock(self.bucket, obj):
+            if not self.transport.exists(self.bucket, obj):
+                self.transport.upload_file(p, self.bucket, obj, if_not_exists=True)
         return ArtifactRef(digest, size, "blob", media_type)
 
     def put_dir(self, src: Path) -> ArtifactRef:
@@ -482,16 +499,16 @@ class GcsCasClient:
     def _upload_pinned_blob(
         self, digest: str, local_store: LocalStore
     ) -> None:
-        if self.has_blob(digest):
-            return
-        with local_store.pin_blob(digest) as local_p:
-            if sha256_file(local_p) != digest:
-                raise IntegrityError(
-                    f"Local CAS blob corrupted before GCS upload: expected {digest}"
-                )
-            self.transport.upload_file(
-                local_p, self.bucket, self.blob_object(digest), if_not_exists=True
-            )
+        obj = self.blob_object(digest)
+        with _upload_lock(self.bucket, obj):
+            if self.has_blob(digest):
+                return
+            with local_store.pin_blob(digest) as local_p:
+                if sha256_file(local_p) != digest:
+                    raise IntegrityError(
+                        f"Local CAS blob corrupted before GCS upload: expected {digest}"
+                    )
+                self.transport.upload_file(local_p, self.bucket, obj, if_not_exists=True)
 
     def upload_from_local_store(
         self, ref: ArtifactRef, local_store: LocalStore, *, max_workers: int = 4

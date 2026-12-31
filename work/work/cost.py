@@ -347,12 +347,15 @@ def estimate_container_overhead(
     stage_output_bytes: Sequence[int],
     cost_usd_per_hour: Decimal,
     profile: ContainerIoProfile,
+    stage_hydrate_bytes: Sequence[int] | None = None,
 ) -> ContainerOverheadEstimate:
     """Compute container cold-start, GCS hydration, and async-overlapped mirror flush overhead.
 
-    Each stage's async GCS mirror overlaps concurrently with subsequent stages' compute inside
-    the same container; only the un-overlapped backlog blocks container exit. All container
-    overhead wall seconds are billed at `cost_usd_per_hour`.
+    When supplied, `stage_hydrate_bytes` gives the bytes first needed by each stage.
+    The subgraph prefetcher reads them in order during prior compute. Only foreground
+    stalls count as hydrate_s. Async writes drain during both compute and foreground
+    reads. Only the remaining backlog blocks exit. Without a schedule, charge all
+    reads upfront, e.g. if the working set exceeds the prefetch capacity.
     """
     if len(stage_compute_s) != len(stage_output_bytes):
         raise ValueError(
@@ -366,16 +369,29 @@ def estimate_container_overhead(
 
     read_bps = profile.read_mb_s * 1e6
     write_bps = profile.write_mb_s * 1e6
-    hydrate_s = hydrate_bytes / read_bps if hydrate_bytes > 0 else 0.0
+    if stage_hydrate_bytes is not None and (
+        len(stage_hydrate_bytes) != len(stage_compute_s)
+        or any(b < 0 for b in stage_hydrate_bytes)
+        or sum(stage_hydrate_bytes) != hydrate_bytes
+    ):
+        raise ValueError("stage_hydrate_bytes must partition hydrate_bytes across stages")
+    hydrate_s = hydrate_bytes / read_bps if stage_hydrate_bytes is None else 0.0
+    prefetch_s = 0.0
 
     backlog_s = 0.0
     total_mirror_bytes = 0
-    for comp_s, out_b in zip(stage_compute_s, stage_output_bytes, strict=True):
+    for i, (comp_s, out_b) in enumerate(zip(stage_compute_s, stage_output_bytes, strict=True)):
         if out_b < 0:
             raise ValueError(f"stage_output_bytes entry must be >= 0, got {out_b}")
         if not isfinite(comp_s) or comp_s < 0.0:
             raise ValueError(f"stage_compute_s entry must be finite >= 0, got {comp_s!r}")
-        backlog_s = max(0.0, backlog_s - comp_s)
+        stall_s = 0.0
+        if stage_hydrate_bytes is not None:
+            read_s = stage_hydrate_bytes[i] / read_bps
+            stall_s = max(0.0, read_s - prefetch_s)
+            hydrate_s += stall_s
+            prefetch_s = max(0.0, prefetch_s - read_s) + comp_s
+        backlog_s = max(0.0, backlog_s - comp_s - stall_s)
         if out_b > 0:
             total_mirror_bytes += out_b
             backlog_s += out_b / write_bps

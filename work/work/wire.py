@@ -30,13 +30,14 @@ from typing import (
     get_origin,
 )
 
+from .config import git_revision_matches, load_platform_config, validate_git_revision
 from .executor import LocalInProcExecutor
 from .gcs import GcsCasClient, validate_identity, validate_run_id
 from .gcs_http import backing_gcs_from_env
 from .hashing import canonicalize_param
 from .io import check_manifest_relpath
 from .models import load_models_lock
-from .overlay import extract_dirty_overlay
+from .overlay import extract_dirty_overlay, validate_committed_path
 from .stage import (
     Stage,
     Workflow,
@@ -1318,6 +1319,9 @@ class RunSpec:
     cost_usd_per_hour: str = "0.00"
     git_sha: str = ""
     steps: tuple[SubgraphStepSpec, ...] = ()
+    committed_bundle_ref: ArtifactRef | None = None
+    committed_deleted_paths: tuple[str, ...] = ()
+    overlay_base_revision: str = ""
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
@@ -1336,6 +1340,22 @@ class RunSpec:
         check_manifest_relpath(self.result_relpath)
         if not self.dirty and (self.dirty_bundle_ref is not None or self.dirty_deleted_paths):
             raise ValueError("Clean RunSpec cannot carry dirty_bundle_ref or dirty_deleted_paths")
+        has_overlay = self.committed_bundle_ref is not None or bool(self.committed_deleted_paths)
+        if has_overlay != bool(self.overlay_base_revision):
+            raise ValueError("Committed overlay requires both changes and a base revision")
+        if has_overlay:
+            base = validate_git_revision(self.overlay_base_revision)
+            head = validate_git_revision(self.git_sha)
+            if self.dirty or len(head) not in (40, 64) or git_revision_matches(head, base):
+                raise ValueError("Committed overlay requires a clean, distinct full git_sha")
+            if self.committed_bundle_ref is not None and (
+                self.committed_bundle_ref.kind != "blob"
+                or self.committed_bundle_ref.media_type != "application/x-tar"
+            ):
+                raise ValueError("Committed overlay must be a tar blob")
+            seen_paths: set[str] = set()
+            for path in self.committed_deleted_paths:
+                validate_committed_path(path, seen=seen_paths)
         if self.steps:
             seen_ids: set[str] = set()
             for idx, step in enumerate(self.steps):
@@ -1366,6 +1386,14 @@ class RunSpec:
             "cost_usd_per_hour": self.cost_usd_per_hour,
             "git_sha": self.git_sha,
         }
+        if self.overlay_base_revision:
+            # An old worker must reject this request, never silently run the baked sources.
+            d["kind"] = "work_run_spec/v1"
+            d["overlay_base_revision"] = self.overlay_base_revision
+            d["committed_bundle_ref"] = (
+                self.committed_bundle_ref.to_dict() if self.committed_bundle_ref else None
+            )
+            d["committed_deleted_paths"] = list(self.committed_deleted_paths)
         if self.steps:
             d["steps"] = [s.to_dict() for s in self.steps]
         return d
@@ -1374,8 +1402,12 @@ class RunSpec:
     def from_dict(cls, data: Mapping[str, Any]) -> RunSpec:
         if not isinstance(data, Mapping):
             raise IntegrityError(f"RunSpec must be a mapping, got {type(data).__name__}")
-        if data.get("kind") != "work_run_spec/v0":
+        if data.get("kind") not in ("work_run_spec/v0", "work_run_spec/v1"):
             raise IntegrityError(f"Unsupported RunSpec kind: {data.get('kind')!r}")
+        committed = data.get("kind") == "work_run_spec/v1"
+        base = data.get("overlay_base_revision", "")
+        if not isinstance(base, str) or bool(base) != committed:
+            raise IntegrityError("Inconsistent RunSpec overlay version and base revision")
         inputs_raw = data.get("inputs", {})
         params_raw = data.get("params", {})
         if not isinstance(inputs_raw, Mapping):
@@ -1389,21 +1421,27 @@ class RunSpec:
         dirty_raw = data.get("dirty", False)
         if not isinstance(dirty_raw, bool):
             raise IntegrityError(f"RunSpec.dirty must be a bool, got {dirty_raw!r}")
-        b_raw = data.get("dirty_bundle_ref")
+        if committed:
+            if data.get("dirty_bundle_ref") is not None or data.get("dirty_deleted_paths"):
+                raise IntegrityError("Mixed dirty and committed overlay fields")
+        elif "committed_bundle_ref" in data or "committed_deleted_paths" in data:
+            raise IntegrityError("Committed overlays require RunSpec v1")
+        prefix = "committed" if committed else "dirty"
+        b_raw = data.get(f"{prefix}_bundle_ref")
         if b_raw is not None and not isinstance(b_raw, Mapping):
             raise IntegrityError(
-                f"RunSpec.dirty_bundle_ref must be a mapping or null, got {type(b_raw).__name__}"
+                f"RunSpec.{prefix}_bundle_ref must be a mapping or null, got {type(b_raw).__name__}"
             )
-        del_raw = data.get("dirty_deleted_paths", ())
+        del_raw = data.get(f"{prefix}_deleted_paths", ())
         if isinstance(del_raw, str | bytes) or not isinstance(del_raw, Sequence):
             raise IntegrityError(
-                f"RunSpec.dirty_deleted_paths must be a list of str, got {type(del_raw).__name__}"
+                f"RunSpec.{prefix}_deleted_paths must be a list, got {type(del_raw).__name__}"
             )
         deleted_paths: list[str] = []
         for item in del_raw:
             if not isinstance(item, str):
                 raise IntegrityError(
-                    f"RunSpec.dirty_deleted_paths entries must be str, got {item!r}"
+                    f"RunSpec.{prefix}_deleted_paths entries must be str, got {item!r}"
                 )
             deleted_paths.append(item)
         steps_raw = data.get("steps", ())
@@ -1437,14 +1475,18 @@ class RunSpec:
             )
         ):
             raise IntegrityError("RunSpec string metadata fields must be str")
+        bundle = ArtifactRef.from_dict(b_raw) if b_raw is not None else None
         return cls(
             run_id=run_id_raw,
             target_ref=target_ref_raw,
             inputs=dict(inputs_raw),
             params=dict(params_raw),
             dirty=dirty_raw,
-            dirty_bundle_ref=ArtifactRef.from_dict(b_raw) if b_raw is not None else None,
-            dirty_deleted_paths=tuple(deleted_paths),
+            dirty_bundle_ref=None if committed else bundle,
+            dirty_deleted_paths=() if committed else tuple(deleted_paths),
+            committed_bundle_ref=bundle if committed else None,
+            committed_deleted_paths=tuple(deleted_paths) if committed else (),
+            overlay_base_revision=base,
             env_compat_key=env_key_raw,
             identity_hex=ident_raw,
             result_relpath=res_rel_raw,
@@ -1828,19 +1870,39 @@ def execute_run_spec(
             if pre_exec_hook is not None:
                 pre_exec_hook()
             eff_src = base_src
-            if spec.dirty_bundle_ref is not None or spec.dirty_deleted_paths:
-                b_bytes = (
-                    store.get_bytes(spec.dirty_bundle_ref.digest)
-                    if spec.dirty_bundle_ref is not None
-                    else None
-                )
+            bundle = spec.committed_bundle_ref or spec.dirty_bundle_ref
+            deleted = spec.committed_deleted_paths or spec.dirty_deleted_paths
+            if bundle is not None or deleted:
+                baked = os.environ.get("WORK_IMAGE_REVISION")
+                if spec.overlay_base_revision and (
+                    not baked or len(baked) not in (40, 64)
+                    or not git_revision_matches(
+                        validate_git_revision(baked), spec.overlay_base_revision
+                    )
+                ):
+                    raise IntegrityError(
+                        "Committed overlay requires a matching full WORK_IMAGE_REVISION"
+                    )
+                code_roots: tuple[str, ...] = ()
+                if spec.overlay_base_revision:
+                    try:
+                        platform = load_platform_config(base_src / "platform.toml")
+                        code_roots = platform.env_for(spec.env_name or None).code_roots
+                    except (OSError, KeyError, ValueError, TypeError) as exc:
+                        raise IntegrityError(
+                            "Committed overlay requires its environment in baked platform.toml"
+                        ) from exc
+                b_bytes = store.get_bytes(bundle.digest) if bundle is not None else None
+                if bundle is not None and b_bytes is not None and len(b_bytes) != bundle.size_bytes:
+                    raise IntegrityError("Overlay bundle size mismatch")
                 ov_dir = (
                     Path(scratch_src)
                     if scratch_src is not None
                     else (Path(cas_dir).resolve().parent / f"src_{spec.run_id}")
                 )
                 eff_src = extract_dirty_overlay(
-                    base_src, ov_dir, bundle_bytes=b_bytes, deleted_paths=spec.dirty_deleted_paths
+                    base_src, ov_dir, bundle_bytes=b_bytes, deleted_paths=deleted,
+                    committed=bool(spec.overlay_base_revision), code_roots=code_roots,
                 )
                 overlay_dir = eff_src
                 overlay_created = eff_src if scratch_src is None else None
@@ -1999,7 +2061,8 @@ def execute_run_spec(
                             step_out_refs.append(out_refs)
                             st_outputs, st_meta = serialize_stage_output(val, store)
                             st_prov = (
-                                ex.last_provenance.to_dict() if ex.last_provenance is not None else {}
+                                ex.last_provenance.to_dict()
+                                if ex.last_provenance is not None else {}
                             )
                             if st_spec.return_output:
                                 step_results.append(

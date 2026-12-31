@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -19,9 +20,10 @@ import threading
 import time
 import urllib.parse
 import uuid
+import warnings
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,7 +31,9 @@ from pathlib import Path
 from typing import Any, BinaryIO, Self, TypeVar
 
 from .config import _validate_gcp_ident, _validate_gcs_prefix
+from .hashing import sha256_file
 from .store import (
+    _hydrate_backing_blob,
     _hydrate_chunks_to_temp,
     _HydrationCancelled,
     _ReadyMemBudget,
@@ -43,6 +47,7 @@ __all__ = [
     "GcsHttpTransport",
     "GcsObjectMeta",
     "backing_gcs_from_env",
+    "stage_weight",
 ]
 
 
@@ -811,6 +816,63 @@ def _close_backend_resources(
     pool.close()
 
 
+class _WeightTransportError(RuntimeError):
+    """HTTPS unavailable. Never include data integrity or local I/O errors here."""
+
+
+class _InsufficientHeadroom(OSError):
+    pass
+
+
+_staging_lock = threading.Lock()
+_reservations: dict[int, list[tuple[int, int]]] = {}
+
+
+def _stage_atomic(
+    dst: Path,
+    size: int,
+    headroom_bytes: int,
+    cancel_event: threading.Event | None,
+    expected_sha256: str | None,
+    write: Callable[[Path], str],
+) -> Path:
+    """Reserve scratch before concurrent transfers. Publish only complete, verified files."""
+    if size < 0 or headroom_bytes < 0:
+        raise ValueError("size and headroom_bytes must be non-negative")
+    if expected_sha256 is not None:
+        validate_digest(expected_sha256)
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    device = dst.parent.stat().st_dev
+    part = dst.with_name(f".{dst.name}.{uuid.uuid4().hex}.part")
+    reservation = (size, headroom_bytes)
+    with _staging_lock:
+        # Conservative: outstanding requests may already have written some of their bytes.
+        pending = _reservations.setdefault(device, [])
+        floor = max([headroom_bytes, *(guard for _, guard in pending)])
+        required = size + floor + sum(n for n, _ in pending)
+        if shutil.disk_usage(dst.parent).free < required:
+            raise _InsufficientHeadroom(errno.ENOSPC, "Insufficient staging headroom", dst)
+        pending.append(reservation)
+    try:
+        digest = write(part)
+        if part.stat().st_size != size:
+            raise IntegrityError(f"Staged size mismatch for {dst}, expected {size} bytes")
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise IntegrityError(f"Staged SHA-256 mismatch for {dst}")
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+        _replace_path_retry(part, dst)
+        return dst
+    except _HydrationCancelled as exc:
+        raise CancelledError() from exc
+    finally:
+        with _staging_lock:
+            pending.remove(reservation)
+        part.unlink(missing_ok=True)
+
+
 class GcsDirectBlobBackend:
     """Direct parallel HTTPS GCS blob hydration & composite upload backend."""
 
@@ -863,7 +925,7 @@ class GcsDirectBlobBackend:
 
     def _get_download_pool_locked(self) -> ThreadPoolExecutor:
         st = self._dl_pool_state
-        if st.closed:
+        if st.closed and not self._op_borrow_tls.depth:
             raise RuntimeError("GcsDirectBlobBackend is closed")
         pool = st.holder[0]
         if pool is None:
@@ -928,14 +990,21 @@ class GcsDirectBlobBackend:
     def blob_size(
         self, digest: str, *, cancel_event: threading.Event | None = None
     ) -> int | None:
+        meta = self._object_metadata(self.blob_object(digest), cancel_event=cancel_event)
+        return None if meta is None else meta[0]
+
+    def _object_metadata(
+        self, obj: str, *, cancel_event: threading.Event | None
+    ) -> tuple[int, str] | None:
         if cancel_event is not None and cancel_event.is_set():
             raise _HydrationCancelled()
         with self._borrow_active_op():
-            obj = self.blob_object(digest)
             q_obj = urllib.parse.quote(obj, safe="")
-            path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?fields=size")
+            path = self._api_path(
+                f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?fields=size,generation"
+            )
 
-            def _handle(resp: http.client.HTTPResponse) -> tuple[bool, int | None]:
+            def _handle(resp: http.client.HTTPResponse) -> tuple[bool, tuple[int, str] | None]:
                 if resp.status == 404:
                     if not resp.will_close:
                         resp.read()
@@ -952,20 +1021,20 @@ class GcsDirectBlobBackend:
                     raw = json.loads(body.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise IntegrityError(
-                        f"Malformed GCS metadata JSON for {digest}: {exc}"
+                        f"Malformed GCS metadata JSON for {obj}: {exc}"
                     ) from exc
                 raw_sz = raw.get("size") if isinstance(raw, Mapping) else None
                 if isinstance(raw_sz, bool) or not isinstance(raw_sz, int | str):
-                    raise IntegrityError(f"Malformed GCS object size for {digest}: {raw!r}")
+                    raise IntegrityError(f"Malformed GCS object size for {obj}: {raw!r}")
                 try:
                     sz = int(raw_sz)
                 except ValueError as exc:
                     raise IntegrityError(
-                        f"Non-integer GCS object size for {digest}: {raw_sz!r}"
+                        f"Non-integer GCS object size for {obj}: {raw_sz!r}"
                     ) from exc
                 if sz < 0:
-                    raise IntegrityError(f"Negative GCS object size for {digest}: {sz}")
-                return not resp.will_close, sz
+                    raise IntegrityError(f"Negative GCS object size for {obj}: {sz}")
+                return not resp.will_close, (sz, str(raw.get("generation", "")))
 
             return _http_request_with_retry(
                 self._pool,
@@ -1064,15 +1133,20 @@ class GcsDirectBlobBackend:
         *,
         total_size: int,
         cancel_event: threading.Event | None = None,
+        generation: str | None = None,
     ) -> bytes:
         if cancel_event is not None and cancel_event.is_set():
             raise _HydrationCancelled()
         q_obj = urllib.parse.quote(obj, safe="")
         path = self._api_path(f"/storage/v1/b/{self._quoted_bucket}/o/{q_obj}?alt=media")
+        if generation is not None:
+            path += f"&generation={generation}"
         end_byte = offset + length - 1
         range_hdr = f"bytes={offset}-{end_byte}"
 
         def _handle(resp: http.client.HTTPResponse) -> tuple[bool, bytes | None]:
+            if generation is not None and resp.status in (404, 412):
+                raise IntegrityError(f"GCS object generation {generation} unavailable for {obj}")
             if resp.status == 404:
                 if not resp.will_close:
                     resp.read()
@@ -1101,6 +1175,7 @@ class GcsDirectBlobBackend:
             if (
                 r_start != offset
                 or r_end != end_byte
+                or (r_total == "*" and generation is not None)
                 or (r_total != "*" and int(r_total) != total_size)
             ):
                 raise IntegrityError(
@@ -1147,6 +1222,8 @@ class GcsDirectBlobBackend:
                         f"expected {length} bytes, received > {length} bytes"
                     )
             if got < length:
+                if generation is not None:
+                    raise IntegrityError(f"Truncated GCS range for {obj}: {got} != {length}")
                 raise _RetryableHttpError(
                     f"Truncated GCS range for {digest} ({range_hdr}): "
                     f"expected {length} bytes, got {got}"
@@ -1168,6 +1245,65 @@ class GcsDirectBlobBackend:
         if res is None:
             raise CasMissError(digest)
         return res
+
+    def download_object(
+        self,
+        object_path: str,
+        dst: Path,
+        *,
+        size: int,
+        headroom_bytes: int = 0,
+        expected_sha256: str | None = None,
+        max_workers: int = _DIRECT_DOWNLOAD_WORKERS,
+        chunk_bytes: int = _DIRECT_DOWNLOAD_CHUNK_BYTES,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Atomically download a bucket-relative object in parallel from one GCS generation.
+
+        Requires the expected byte size. Supply a pinned `sha256:<hex>` to also authenticate
+        content. Shares this backend's bounded pool across callers. Raises OSError(ENOSPC)
+        if scratch is too small and CancelledError on cancellation. Never sets caller events.
+        """
+        _, obj = _validate_bucket_and_object(self.bucket, object_path)
+        if max_workers < 1 or chunk_bytes < 1:
+            raise ValueError("max_workers and chunk_bytes must be positive")
+
+        def write(part: Path) -> str:
+            try:
+                meta = self._object_metadata(obj, cancel_event=cancel_event)
+            except (RuntimeError, OSError, http.client.HTTPException) as exc:
+                raise _WeightTransportError(f"GCS stat failed for {obj}: {exc}") from exc
+            if meta is None:
+                raise _WeightTransportError(f"GCS object missing: {obj}")
+            actual, generation = meta
+            if actual != size:
+                raise IntegrityError(f"GCS size mismatch for {obj}: {actual} != {size}")
+            if not re.fullmatch("[1-9][0-9]*", generation):
+                raise IntegrityError(f"Invalid GCS generation for {obj}: {generation!r}")
+            stop = threading.Event()
+
+            def read(offset: int, length: int, _last: bool) -> bytes:
+                try:
+                    data = self._download_range(
+                        obj, obj, offset, length, total_size=size,
+                        generation=generation, cancel_event=stop,
+                    )
+                except (RuntimeError, OSError, http.client.HTTPException) as exc:
+                    raise _WeightTransportError(f"GCS range failed for {obj}: {exc}") from exc
+                if len(data) != length:
+                    raise IntegrityError(f"Range length mismatch for {obj} at {offset}")
+                return data
+
+            with self._borrow_download_pool() as pool:
+                return _hydrate_chunks_to_temp(
+                    part, size, max_workers=max_workers, chunk_bytes=chunk_bytes,
+                    max_inflight_cap=_DIRECT_DOWNLOAD_MAX_INFLIGHT,
+                    read_chunk=read, chunk_pool=pool, cancel_event=cancel_event,
+                    abort_event=stop,
+                )
+
+        with self._borrow_active_op():
+            return _stage_atomic(dst, size, headroom_bytes, cancel_event, expected_sha256, write)
 
     def hydrate_blob_to_temp(
         self,
@@ -2039,6 +2175,63 @@ class GcsHttpTransport:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+def stage_weight(
+    src: Path,
+    dst: Path,
+    *,
+    backend: GcsDirectBlobBackend | None = None,
+    object_path: str | None = None,
+    headroom_bytes: int = 0,
+    expected_sha256: str | None = None,
+    max_workers: int = _DIRECT_DOWNLOAD_WORKERS,
+    chunk_bytes: int = _DIRECT_DOWNLOAD_CHUNK_BYTES,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Stage one immutable mounted weight to a caller-owned local path, returning the path to use.
+
+    Share a backend from `backing_gcs_from_env()` and close it after all callers finish.
+    For files under MODELS_ROOT, use WORK_WEIGHTS_PREFIX unless object_path is explicit.
+    Copy from the mount when HTTPS is unavailable. If scratch cannot fit, return src.
+    Size, generation, optional `sha256:<hex>` or cancellation errors never trigger fallback.
+    """
+    if max_workers < 1 or chunk_bytes < 1:
+        raise ValueError("max_workers and chunk_bytes must be positive")
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+    size = src.stat().st_size
+    if src.resolve() == dst.resolve():
+        raise ValueError("Weight source and destination must differ")
+    if backend is not None and object_path is None:
+        root = os.environ.get("MODELS_ROOT")
+        prefix = os.environ.get("WORK_WEIGHTS_PREFIX")
+        if root and prefix:
+            base = Path(root).resolve()
+            path = src.resolve()
+            if path.is_relative_to(base):
+                prefix = _validate_gcs_prefix("WORK_WEIGHTS_PREFIX", prefix)
+                object_path = f"{prefix}/{path.relative_to(base).as_posix()}"
+    try:
+        if backend is not None and object_path is not None:
+            try:
+                return backend.download_object(
+                    object_path, dst, size=size, headroom_bytes=headroom_bytes,
+                    expected_sha256=expected_sha256, max_workers=max_workers,
+                    chunk_bytes=chunk_bytes, cancel_event=cancel_event,
+                )
+            except _WeightTransportError as exc:
+                warnings.warn(f"{exc}. Staging from mount instead.", RuntimeWarning, stacklevel=2)
+        return _stage_atomic(
+            dst, size, headroom_bytes, cancel_event, expected_sha256,
+            lambda part: _hydrate_backing_blob(
+                src, part, size, max_workers=max_workers, cancel_event=cancel_event
+            ),
+        )
+    except _InsufficientHeadroom:
+        if expected_sha256 is not None and sha256_file(src) != expected_sha256:
+            raise IntegrityError(f"Source SHA-256 mismatch for {src}") from None
+        return src
 
 
 def backing_gcs_from_env(

@@ -21,11 +21,11 @@ from .cloudrun_deploy import (
     GcloudRunDeployTransport,
     reconcile_cloudrun_job,
 )
-from .config import CloudRunTargetSpec, EnvLock, EnvSpec, PlatformConfig
+from .config import CloudRunTargetSpec, EnvLock, EnvSpec, PlatformConfig, git_revision_matches
 from .executor import TargetSpec, compute_cost_usd, quantize_usd, select_target
 from .gcs import GcsCasClient, resolve_gcloud_command, validate_run_id
 from .models import ModelLockEntry
-from .overlay import pack_git_dirty_bundle
+from .overlay import pack_git_committed_bundle, pack_git_dirty_bundle
 from .planner import (
     BudgetLedger,
     CompositeBlobReader,
@@ -747,6 +747,19 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 else (None, ())
             )
 
+            committed_ref, committed_deleted = (
+                pack_git_committed_bundle(
+                    self.repo_root,
+                    cas_client=self.cas_client,
+                    code_roots=env_info.code_roots,
+                    max_dirty_bundle_mb=self.platform.dirty.max_dirty_bundle_mb,
+                    base_revision=env_info.image_rev,
+                    head_sha=head_sha,
+                )
+                if not is_dirty and not git_revision_matches(head_sha, env_info.image_rev)
+                else (None, ())
+            )
+
             run_id = uuid.uuid4().hex
             spec_relpath = f"runs/{run_id}/request.json"
             result_relpath = f"runs/{run_id}/result.json"
@@ -760,6 +773,11 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 dirty=is_dirty,
                 dirty_bundle_ref=dirty_bundle_ref,
                 dirty_deleted_paths=dirty_deleted,
+                committed_bundle_ref=committed_ref,
+                committed_deleted_paths=committed_deleted,
+                overlay_base_revision=(
+                    env_info.image_rev if committed_ref or committed_deleted else ""
+                ),
                 env_compat_key=env_info.env_compat,
                 identity_hex=self.identity_hex,
                 result_relpath=result_relpath,
@@ -780,6 +798,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                     "WORK_RUN_SPEC": container_spec,
                     "WORK_BACKING_GCS_BUCKET": self.target.bucket,
                     "WORK_BACKING_GCS_PREFIX": self.target.cas_prefix,
+                    "WORK_WEIGHTS_PREFIX": self.target.weights_prefix,
                 },
                 task_timeout_s=task_timeout_s,
             )

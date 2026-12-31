@@ -264,6 +264,7 @@ def test_clean_commit_nested_src_cache_and_data_file(
         ex.clean = False
         assert len(gcs.list_objects(target.bucket, f"{target.cas_prefix}/ac/clean/")) == 4
         (pkg / "asset.js").write_bytes(b"dirty")
+        (pkg / "asset.js").chmod(0o755)
         # The pinned tar stays identical even after a worktree edit.
         assert work.pack_git_dirty_bundle(
             repo, cas_client=cas, base_revision=base, committed_head=head, code_roots=("src",),
@@ -275,6 +276,46 @@ def test_clean_commit_nested_src_cache_and_data_file(
         with pytest.raises(work.DirtyTreeError):
             ex.execute_target("crdemo.asset:read", asset, {})
 
+        (repo / ".gitattributes").write_text("*.js text eol=crlf\n")
+        (pkg / "asset.js").write_bytes(b"line\r\n")
+        _commit(repo)
+        before = len(jobs.starts)
+        with pytest.raises(IntegrityError, match="committed data"):
+            ex.execute_target("crdemo.asset:read", asset, {})
+        assert len(jobs.starts) == before
+
+        content = source.read_bytes()
+        source.unlink()
+        (repo / ".gitignore").write_text("__pycache__/\ns2.py\n")
+        _commit(repo)
+        source.write_bytes(content)
+        with pytest.raises(IntegrityError, match="committed source"):
+            ex.execute_target("crdemo.s2:transform", transform, {"mid": mid})
+
+        (pkg / "asset.js").unlink()
+        (repo / ".gitignore").write_text("__pycache__/\n*.js\n")
+        _commit(repo)
+        (pkg / "asset.js").write_bytes(b"new")
+        with pytest.raises(IntegrityError, match="committed data"):
+            ex.execute_target("crdemo.asset:read", asset, {})
+        assert len(jobs.starts) == before
+
+
+def test_python_data_includes_raw_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "dual_use.py"
+    source.write_text("def read(): pass")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entry = importlib.import_module("dual_use")
+    del sys.modules["dual_use"]
+    digest = partial(work.stage_code_digest, entry.read, data_files=[source])
+    before, _ = digest()
+    source.write_text("def read(): pass  # new data")
+    after, _ = digest()
+    assert after != before
+    source.chmod(0o755)
+    if source.stat().st_mode & 0o111:
+        assert digest()[0] != after
+
 
 def test_deleted_package_is_not_a_namespace(tmp_path: Path) -> None:
     pkg = tmp_path / "app/plugins"
@@ -282,6 +323,20 @@ def test_deleted_package_is_not_a_namespace(tmp_path: Path) -> None:
     (pkg / "__init__.py").touch()
     out = work.extract_dirty_overlay(pkg.parent, tmp_path / "out", deleted_paths=["plugins/__init__.py"])
     assert not (out / "plugins").exists()
+
+
+def test_ignored_data_is_not_shippable(tmp_path: Path) -> None:
+    from work.overlay import verify_committed_data
+
+    repo = tmp_path / "repo"
+    head = demo._init_demo_repo(repo)
+    (repo / "assets").mkdir()
+    (repo / "assets/ignored.tmp").touch()
+    (repo / "assets/file").touch()
+    _commit(repo)
+    _assert_ineligible(repo, head, ("assets/ignored.tmp",))
+    with pytest.raises(IntegrityError, match="committed data"):
+        verify_committed_data(repo, head, {"assets"})
 
 
 @pytest.mark.parametrize("changed", ["config/custom.toml", "config/lock.json", "platform.toml"])

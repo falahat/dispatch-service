@@ -263,6 +263,10 @@ def collect_stage_files(
         fn, roots, dynamic_modules=dynamic_modules,
         include_ancestor_inits=True, reject_symlinks=True, module_paths=module_paths,
     )
+    return py_paths, collect_data_files(data_files, roots), roots
+
+
+def collect_data_files(data_files: Sequence[str | Path], roots: Sequence[Path]) -> list[Path]:
     data_out: set[Path] = set()
     for item in data_files:
         p = Path(item)
@@ -280,7 +284,7 @@ def collect_stage_files(
                     data_out.add(fp.resolve())
         elif ".git" not in p.parts:
             data_out.add(p.resolve())
-    return py_paths, sorted(data_out, key=lambda x: x.as_posix()), roots
+    return sorted(data_out, key=lambda x: x.as_posix())
 
 
 def _rel_label(path: Path, roots: Sequence[Path]) -> str:
@@ -305,7 +309,10 @@ def stage_code_digest(
     )
     hashes = {_rel_label(p, roots): hash_python_file(p) for p in py_paths}
     for dp in data_paths:
-        hashes.setdefault(_rel_label(dp, roots), sha256_file(dp))
+        digest = sha256_file(dp)
+        if dp.stat().st_mode & 0o111:
+            digest = sha256_bytes(f"executable:{digest}".encode())
+        hashes[_rel_label(dp, roots)] = digest
     ordered = dict(sorted(hashes.items()))
     # Preserve ordinary cache keys. A noncanonical import can bind the same set of
     # files differently when two import roots trade places.

@@ -16,6 +16,7 @@ from typing import Any
 
 from .config import env_lockfiles, validate_git_revision
 from .gcs import GcsCasClient
+from .hashing import collect_data_files
 from .io import check_manifest_relpath, walk_regular_files
 from .store import _entry_target, _unlink_force, safe_link_or_copy, safe_rmtree
 from .types import ArtifactRef, BundleLimitError, DirtyTreeError, IntegrityError
@@ -235,6 +236,20 @@ def committed_paths(
     # Standard configs are checked by content. Explicit pins always protect the whole file.
     pins.update(sources - {"platform.toml", "env.lock.json"})
     return None if any(pins.intersection(paths) for paths in delta) else delta
+
+
+def verify_committed_data(
+    root: Path, head: str, paths: set[str | Path], code_roots: Sequence[str] = (),
+) -> None:
+    """Require the same declared data bytes in the checkout and the committed overlay."""
+    for path in collect_data_files(tuple(paths), [root]):
+        name = path.relative_to(root).as_posix()
+        if name not in committed_files(root, head) or not _matches_code_roots(name, code_roots):
+            raise IntegrityError(f"Missing committed data in code roots: {name}")
+        oid, _, mode = _blob(root, head, name)
+        actual = _git(root, "hash-object", "--no-filters", "--", name).decode().strip()
+        if actual != oid or bool(mode & 0o111) != bool(path.stat().st_mode & 0o111):
+            raise IntegrityError(f"Checkout differs from committed data: {name}")
 
 
 def _blob(root: Path, head: str, path: str) -> tuple[str, int, int]:

@@ -41,7 +41,7 @@ from .executor import (
 )
 from .gcs import GcsCasClient, resolve_gcloud_command, validate_run_id
 from .models import ModelLockEntry
-from .overlay import pack_git_dirty_bundle
+from .overlay import committed_files, pack_git_dirty_bundle, verify_committed_data
 from .planner import (
     BudgetLedger,
     CompositeBlobReader,
@@ -450,6 +450,13 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             return resolved._replace(is_dirty=dirty, head_sha=head)
         return resolved
 
+    def _submission_env(self, env: EnvSpec, resolved: ResolvedEnv | None) -> ResolvedEnv:
+        if resolved is None:
+            return self.resolve_env_and_dirty(env.name)
+        if not resolved.is_dirty and self.resolve_env_and_dirty(env.name) != resolved:
+            raise IntegrityError("Clean environment changed before submission")
+        return resolved
+
     @property
     def remaining_budget_usd(self) -> Decimal:
         return self._budget_ledger.remaining_usd
@@ -772,6 +779,13 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
         exec_name = ""
         t0 = time.monotonic()
         try:
+            committed_head = _committed_head(env_info)
+            if committed_head:
+                stages = tuple(stages)
+                verify_committed_data(
+                    self.repo_root, committed_head, {p for s in stages for p in s.data_files},
+                    env_info.code_roots,
+                )
             if self.auto_reconcile and self.target.cpu is not None:
                 if self.deploy_transport is None:
                     raise RuntimeError(
@@ -794,7 +808,6 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
 
             # The SDK's built-in smoke test never runs project code.
             application = target_ref != CLOUDRUN_SMOKE_TARGET_REF
-            committed_head = _committed_head(env_info)
             if not is_dirty and env_info.image_rev:
                 if check_git_state(self.repo_root) != (False, head_sha):
                     raise IntegrityError("Git state changed during clean submission")
@@ -808,6 +821,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                     base_revision=env_info.image_rev,
                     committed_head=committed_head,
                     lockfiles=resolved_env_spec.lockfiles,
+                    config_sources=self.platform.config_sources(self.env_lock),
                 )
                 if application and (is_dirty or committed_head)
                 else (None, ())
@@ -1073,21 +1087,23 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
             raise ValueError(f"budget_usd must be finite and >= 0.00, got {budget_usd}")
         env_name = target_obj.env if isinstance(target_obj, Stage) else None
         resolved_env_spec = self.platform.env_for(env_name)
-        env_info = (
-            resolved_env
-            if resolved_env is not None
-            else self.resolve_env_and_dirty(env_name)
-        )
+        env_info = self._submission_env(resolved_env_spec, resolved_env)
         env_compat = env_info.env_compat
         is_dirty = env_info.is_dirty
         head_sha = env_info.head_sha
 
+        if isinstance(target_obj, Stage) and (head := _committed_head(env_info)):
+            verify_committed_data(self.repo_root, head, set(target_obj.data_files), env_info.code_roots)
         probed_digest = None
         if isinstance(target_obj, Stage) and not skip_cache_check:
             ak, _, components = self.compute_stage_action_key(
                 target_obj, (), dict(call_kwargs),
                 env_compat=env_compat, is_dirty=is_dirty,
             )
+            if (head := _committed_head(env_info)) and not set(components["code_files"]).issubset(
+                committed_files(self.repo_root, head)
+            ):
+                raise IntegrityError("Cache key contains uncommitted source or data")
             rec = self.lookup_gcs_ac(ak, is_dirty=is_dirty)
             if rec is not None:
                 prov = dataclasses.replace(rec.provenance, cached=True)
@@ -1203,11 +1219,7 @@ class CloudRunPushExecutor(GcsTargetCacheClient):
                 f"Target {self.target.name!r} egress={self.target.egress!r} "
                 f"does not match env {resolved_env_spec.name!r} egress={resolved_env_spec.egress!r}"
             )
-        env_info = (
-            resolved_env
-            if resolved_env is not None
-            else self.resolve_env_and_dirty(resolved_env_spec.name)
-        )
+        env_info = self._submission_env(resolved_env_spec, resolved_env)
 
         t_spec = TargetSpec.from_cloudrun_target(self.target)
         eff_budget, task_timeout_s, min_charge = self._budget_ledger.reserve(
